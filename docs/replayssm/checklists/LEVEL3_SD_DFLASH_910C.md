@@ -526,3 +526,54 @@ actual FULL replay, and 16/16 C8 outputs passed independent Schema
 validation in each mode. Native accepted 678/1273 (53.26%) and Replay
 accepted 680/1257 (54.10%). Artifacts are
 `dflash-9b-native-k4.sNnaKD` and `dflash-9b-replay-k4.3NrU72`.
+
+### 9B TP1, DFlash K3 on the final metadata fix
+
+Both paths at `0a6771a` used die 13, max-seqs 64, FULL sizes
+4/16/32/64/256 and the same mixed library. Replay used logical
+threshold 20. Both target and draft logged actual FULL replay,
+and every fixed-length case counted three proposed tokens per
+draft iteration. No per-row flush trace was collected.
+
+| Concurrency | Native tok/s | Replay tok/s | Native TPOT p50 (ms) | Replay TPOT p50 (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 41.53 | 32.37 | 23.01 | 29.89 |
+| 8 | 267.51 | 217.28 | 28.14 | 34.16 |
+| 32 | 653.30 | 558.71 | 44.52 | 51.63 |
+| 64 | 1117.37 | 1020.36 | 51.06 | 56.23 |
+
+| C8 dataset | Native accepted / proposed | Replay accepted / proposed | Passed per mode |
+|---|---:|---:|---:|
+| GSM8K | 7066/8118 (87.04%) | 7100/8184 (86.75%) | 32/32 |
+| General text | 3401/8214 (41.40%) | 3374/8277 (40.76%) | 32/32 |
+| Prompt-only JSON | 648/1107 (58.54%) | 644/1116 (57.71%) | 16/16 |
+| Strict JSON Schema | 640/1084 (59.04%) | 642/1070 (60.00%) | 16/16 |
+
+All JSON outputs parsed and all constrained outputs passed independent
+Schema validation. Native and Replay reported KV capacities of 230,777
+and 300,416 tokens. Artifacts are `dflash-9b-native-k3.2J2uK6`
+and `dflash-9b-replay-k3.wgXLMu`.
+
+### 9B TP1, DFlash K6 Schema follow-up and coverage
+
+Both paths at `0a6771a` used die 10, max-seqs 64 and FULL sizes
+7/28/56/112/448. Both logged actual target and draft FULL replay.
+Native accepted 722/1557 (46.37%) and Replay accepted 724/1533 (47.23%)
+of proposed tokens at C8. Both returned 16/16 independently valid
+Schema outputs. Artifacts are `dflash-9b-native-k6.z6GPK5` and
+`dflash-9b-replay-k6.TFqLNe`.
+
+The combined 9B matrix now has matched Native and Replay results for
+K1–K7. Every window has live FULL logs for both roles, fixed-length
+performance at C1/C8/C32/C64, and C8 acceptance on GSM8K, general text,
+prompt-only JSON and strict JSON Schema. Fixed-length counters match
+the configured K in every test. Each C8 JSON and Schema case passed
+16/16 in each mode. The highest C64 throughput in both paths came
+from K3. Replay was 8.7% below Native at that window. The smallest
+C64 throughput gap was 1.3% at K7, where absolute throughput was
+lower in both modes than at K3.
+
+The K3 Native and K6 Replay service logs include an
+`EngineDeadError` during teardown after the driver sent SIGTERM.
+The last request phase had already completed, and all recorded
+requests and output checks passed before shutdown.
