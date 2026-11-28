@@ -432,6 +432,15 @@ same scheduling cap. K3 had the highest C32 throughput so far among
 the matched K1/2/3/4/6 trials in both paths. Artifacts are
 `dflash-27b-native-k3.XuyTDy` and `dflash-27b-replay-k3.XkkVwV`.
 
+The strict Schema follow-up used `0a6771a` on dies 10 and 13,
+with the same K3 FULL sizes and 32-request cap. Both services began
+with the C8 Schema workload and logged the first actual FULL
+replays for target and draft during that phase. Each path returned
+16/16 independently valid Schema outputs. Native accepted
+663/1037 proposed draft tokens (63.93%), and Replay accepted
+664/1041 (63.78%). Artifacts are `dflash-27b-native-k3.a7RfNK`
+and `dflash-27b-replay-k3.OfXIDo`.
+
 ### 27B TP2, DFlash2 K5
 
 Both runs at `0a6771a` used dies 11 and 15, max-seqs 32 and FULL
