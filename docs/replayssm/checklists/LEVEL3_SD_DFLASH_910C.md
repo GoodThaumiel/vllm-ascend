@@ -82,6 +82,44 @@ The benchmark independently checks Schema conformance with `jsonschema`
 after timing. A JSON parse or Schema validation failure fails the report.
 Save the reports, Prometheus snapshots, and the service log together.
 
+## Cross-window performance summary
+
+Each cell shows Native / Replay in the same software revision and logical
+dies for that window. Throughput is end-to-end output tokens per second.
+The TPOT column is the request-level median at the highest tested concurrency.
+The performance inputs were short text prompts with 128 output tokens at C1
+and 160 elsewhere. The reported KV capacity is the engine estimate.
+
+### 9B TP1, DFlash
+
+| K | C1 tok/s | C8 tok/s | C32 tok/s | C64 tok/s | C64 TPOT p50 (ms) | KV capacity (tokens) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 31.64 / 23.45 | 211.03 / 169.33 | 599.01 / 500.22 | 1071.76 / 938.41 | 54.65 / 62.32 | 275,953 / 300,360 |
+| 2 | 36.70 / 28.15 | 247.09 / 198.18 | 635.26 / 533.94 | 1111.89 / 977.25 | 51.71 / 59.08 | 251,367 / 300,416 |
+| 3 | 41.53 / 32.37 | 267.51 / 217.28 | 653.30 / 558.71 | 1117.37 / 1020.36 | 51.06 / 56.23 | 230,777 / 300,416 |
+| 4 | 41.87 / 31.87 | 260.79 / 218.28 | 611.92 / 553.63 | 1053.08 / 970.12 | 53.98 / 58.02 | 213,305 / 300,402 |
+| 5 | 41.01 / 31.98 | 269.95 / 219.34 | 608.00 / 534.65 | 1004.81 / 943.13 | 56.41 / 58.75 | 198,256 / 300,319 |
+| 6 | 44.69 / 32.90 | 259.96 / 214.91 | 559.09 / 513.51 | 930.52 / 916.72 | 60.71 / 60.67 | 185,254 / 300,388 |
+| 7 | 44.57 / 32.95 | 264.11 / 220.52 | 526.34 / 499.97 | 870.17 / 859.04 | 64.76 / 66.04 | 173,824 / 300,388 |
+
+### 27B TP2, DFlash2
+
+| K | C1 tok/s | C8 tok/s | C32 tok/s | C32 TPOT p50 (ms) | KV capacity (tokens) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 33.24 / 19.35 | 203.47 / 154.94 | 615.97 / 579.30 | 46.66 / 50.09 | 217,444 / 250,029 |
+| 2 | 42.49 / 37.76 | 239.39 / 221.29 | 691.67 / 674.24 | 40.58 / 41.75 | 189,919 / 249,977 |
+| 3 | 45.23 / 40.79 | 248.37 / 228.02 | 708.19 / 690.08 | 39.14 / 38.52 | 168,580 / 249,977 |
+| 4 | 47.53 / 43.22 | 238.39 / 236.96 | 617.73 / 631.76 | 43.81 / 43.48 | 151,552 / 250,029 |
+| 5 | 52.11 / 46.24 | 250.04 / 220.28 | 599.33 / 622.02 | 46.01 / 43.41 | 137,648 / 249,977 |
+| 6 | 49.40 / 44.91 | 236.02 / 233.67 | 564.40 / 575.12 | 48.85 / 44.66 | 126,081 / 249,977 |
+| 7 | 52.05 / 44.68 | 240.86 / 238.78 | 566.67 / 610.83 | 47.72 / 43.98 | 116,307 / 249,977 |
+
+In these short-prompt runs, K3 gave the highest output throughput at
+C64 for 9B and C32 for 27B in both paths. At K3, Replay was 8.7%
+below Native for 9B and 2.6% below for 27B. The largest measured
+relative gain at 27B C32 was K7 at 7.8%. These comparisons cover one
+run per test cell on the stated devices and workload.
+
 ## Blue2 results
 
 Blue2 uses Ascend910_9362, CANN 9.2.1, torch_npu 2.10.0.post7 and vLLM
