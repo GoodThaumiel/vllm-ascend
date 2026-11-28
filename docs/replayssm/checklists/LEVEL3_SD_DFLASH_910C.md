@@ -128,9 +128,18 @@ trace was collected in these service runs.
 Both paths returned parseable JSON for 16/16 prompt-only JSON requests.
 The Native schema-constrained test hit
 `aclnnRecurrentGatedDeltaRuleGetWorkspaceSize: 561103` after requests entered
-the engine. All 16 requests failed, so its partial counters are excluded.
-The Replay schema-constrained test is pending. Artifact directories are
+the engine. All 16 requests failed in that run, so its partial counters
+are excluded. The Native retest below confirms the fix. Artifact directories are
 `dflash-27b-native-k7.BKCgn8` and `dflash-27b-replay-k7.8KokLw` on Blue2.
+
+The Native K7 retest at `0a6771a` on dies 11 and 15 passed the same
+16-request strict Schema workload with independent validation on every
+output. It accepted 762/1672 drafts (45.57%). The schema phase ran
+11:55:43–11:55:51 UTC on November 28, 2026 before regular traffic.
+The target and draft first replayed their FULL graphs at 11:55:44 and
+11:55:45 respectively. The suite also completed all C1/C8/C32 fixed-length,
+GSM8K, general-text and prompt-only JSON cases. The retest artifact is
+`dflash-27b-native-k7.zbju6W`.
 
 ### 27B TP2, DFlash2 K4
 
