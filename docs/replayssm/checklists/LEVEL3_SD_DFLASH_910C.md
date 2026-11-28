@@ -78,6 +78,8 @@ python3 scripts/replayssm/benchmark_dflash_serve.py --url http://127.0.0.1:18145
 
 Each JSONL row has a `prompt`. Set `expect_json` to count parseable output.
 Supply a `json_schema` object to request server-side structured generation.
+The benchmark independently checks Schema conformance with `jsonschema`
+after timing. A JSON parse or Schema validation failure fails the report.
 Save the reports, Prometheus snapshots, and the service log together.
 
 ## Blue2 results
@@ -362,20 +364,35 @@ same scheduling cap. K3 had the highest C32 throughput so far among
 the matched K1/2/3/4/6 trials in both paths. Artifacts are
 `dflash-27b-native-k3.XuyTDy` and `dflash-27b-replay-k3.XkkVwV`.
 
-### 27B TP2, DFlash2 K5 structured graph replay
+### 27B TP2, DFlash2 K5
 
-The K5 Replay run at `0a6771a` used dies 11 and 15, max-seqs 32
-and FULL sizes 6/24/48/96/192. It served the C8 strict Schema phase
-before any regular warmup or performance traffic. The phase ran
-11:45:10–11:45:18 UTC on November 28, 2026. Both target and draft
-logged their first actual FULL replay at 11:45:12. This establishes
-that structured traffic itself exercised both graph paths at K5.
+Both runs at `0a6771a` used dies 11 and 15, max-seqs 32 and FULL
+sizes 6/24/48/96/192. Replay used logical threshold 22. Each service
+ran the C8 strict Schema phase before ordinary traffic. On November
+28, 2026, Native ran Schema during 11:50:22–11:50:29 UTC and recorded
+the first target and draft FULL replays at 11:50:23. Replay ran
+Schema during 11:45:10–11:45:18 UTC and logged both at 11:45:12.
+No per-row flush trace was collected.
 
-All 16 requests passed independent Schema validation and Replay
-accepted 727/1353 (53.73%) of the proposed draft tokens. Artifact
-`dflash-27b-replay-k5.O4ojIP` includes `phases.tsv` and
-`serve.log`. The matched performance comparison and Native Schema
-result are reported separately once both services finish.
+| Concurrency | Native tok/s | Replay tok/s | Native TPOT p50 (ms) | Replay TPOT p50 (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 52.11 | 46.24 | 17.95 | 20.43 |
+| 8 | 250.04 | 220.28 | 28.15 | 30.84 |
+| 32 | 599.33 | 622.02 | 46.01 | 43.41 |
+
+| C8 dataset | Native accepted / proposed | Replay accepted / proposed | Passed per mode |
+|---|---:|---:|---:|
+| GSM8K | 7809/9585 (81.47%) | 7823/9575 (81.70%) | 32/32 |
+| General text | 3778/11870 (31.83%) | 3796/11755 (32.29%) | 32/32 |
+| Prompt-only JSON | 731/1450 (50.41%) | 732/1425 (51.37%) | 16/16 |
+| Strict JSON Schema | 730/1362 (53.60%) | 727/1353 (53.73%) | 16/16 |
+
+All JSON outputs parsed and all constrained outputs passed independent
+Schema validation. At C32, throughput improved 3.8% and TPOT p50
+improved 5.7% in this run. Native and Replay reported KV capacities of
+137,648 and 249,977 tokens at the same 32-request cap. Artifacts are
+`dflash-27b-native-k5.vOWh7e` and `dflash-27b-replay-k5.O4ojIP`.
+Each includes `phases.tsv` and `serve.log` for the Schema-first proof.
 
 ### Native ragged state-slot diagnostic
 
@@ -453,3 +470,50 @@ test. Native and Replay reported KV capacity of 275,953 and 300,360
 tokens. These values measure cache capacity, with identical max-seqs
 limits in both services. Artifacts are `dflash-9b-native-k1.0qBOe4`
 and `dflash-9b-replay-k1.bHzj44`.
+
+### 9B TP1, DFlash K2 and K5 on the final metadata fix
+
+Both pairs used `0a6771a`, max-seqs 64 and the same mixed library.
+K2 used die 13, FULL sizes 3/12/24/48/192 and logical threshold 19.
+K5 used die 10, FULL sizes 6/24/48/96/384 and threshold 22. Both
+target and draft logged actual FULL replay. The fixed-length cases
+completed at the requested token limit with K proposed tokens per
+counted iteration. No per-row flush trace was collected.
+
+| K | Concurrency | Native tok/s | Replay tok/s | Native TPOT p50 (ms) | Replay TPOT p50 (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 1 | 36.70 | 28.15 | 26.25 | 34.56 |
+| 2 | 8 | 247.09 | 198.18 | 30.70 | 37.61 |
+| 2 | 32 | 635.26 | 533.94 | 46.90 | 55.81 |
+| 2 | 64 | 1111.89 | 977.25 | 51.71 | 59.08 |
+| 5 | 1 | 41.01 | 31.98 | 23.25 | 30.25 |
+| 5 | 8 | 269.95 | 219.34 | 27.89 | 33.88 |
+| 5 | 32 | 608.00 | 534.65 | 48.04 | 53.22 |
+| 5 | 64 | 1004.81 | 943.13 | 56.41 | 58.75 |
+
+| K | C8 dataset | Native accepted / proposed | Replay accepted / proposed |
+|---:|---|---:|---:|
+| 2 | GSM8K | 6326/6948 (91.05%) | 6324/6950 (90.99%) |
+| 2 | General text | 3161/5946 (53.16%) | 3162/5942 (53.21%) |
+| 2 | Prompt-only JSON | 589/850 (69.29%) | 592/868 (68.20%) |
+| 2 | Strict JSON Schema | 580/845 (68.64%) | 582/848 (68.63%) |
+| 5 | GSM8K | 7820/10190 (76.74%) | 7768/10080 (77.06%) |
+| 5 | General text | 3543/13000 (27.25%) | 3545/13080 (27.10%) |
+| 5 | Prompt-only JSON | 721/1520 (47.43%) | 722/1525 (47.34%) |
+| 5 | Strict JSON Schema | 707/1385 (51.05%) | 707/1363 (51.87%) |
+
+All requests completed. Each JSON case passed 16/16 parse checks,
+including independent checks for the constrained outputs. The Native
+and Replay KV capacities were 251,367 / 300,416 tokens at K2 and
+198,256 / 300,319 at K5. Artifacts are
+`dflash-9b-native-k2.mxYr4P`, `dflash-9b-replay-k2.SyiScN`,
+`dflash-9b-native-k5.99VtU9` and `dflash-9b-replay-k5.o0d1hZ`.
+
+### 9B TP1, DFlash K4 Schema follow-up
+
+The follow-up ran both paths at `0a6771a` on die 10 with K4, max-seqs
+64 and the original graph sizes 5/20/40/80/320. Both paths logged
+actual FULL replay, and 16/16 C8 outputs passed independent Schema
+validation in each mode. Native accepted 678/1273 (53.26%) and Replay
+accepted 680/1257 (54.10%). Artifacts are
+`dflash-9b-native-k4.sNnaKD` and `dflash-9b-replay-k4.3NrU72`.

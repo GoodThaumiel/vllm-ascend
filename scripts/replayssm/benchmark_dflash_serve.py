@@ -125,6 +125,20 @@ def percentiles(values: list[float]) -> dict[str, float | None]:
     return {"p50": statistics.median(values), "p90": sorted(values)[math.ceil(0.9 * len(values)) - 1]}
 
 
+def schema_counts(cases: list[dict], rows: list[dict]) -> tuple[int, int]:
+    constrained = [(schema, row) for item, row in zip(cases, rows, strict=True) if (schema := item.get("json_schema"))]
+    if not constrained:
+        return 0, 0
+
+    from jsonschema.validators import validator_for
+
+    for schema, row in constrained:
+        row["valid_schema"] = bool(
+            row.get("valid_json") and validator_for(schema)(schema).is_valid(json.loads(row["text"]))
+        )
+    return len(constrained), sum(row["valid_schema"] for _, row in constrained)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:18145")
@@ -169,8 +183,13 @@ def main() -> int:
         and 0 <= accepted <= proposed <= args.draft_tokens * drafts
         and sum(per_position) == accepted
     )
+    json_valid = sum(row.get("valid_json", False) for row in rows)
+    json_requested = sum(bool(item.get("json_schema") or item.get("expect_json")) for item in cases)
+    schema_requested, schema_valid = schema_counts(cases, rows)
     summary = {
-        "status": "PASSED" if len(valid) == len(rows) and counts_ok else "FAILED",
+        "status": "PASSED"
+        if len(valid) == len(rows) and counts_ok and json_valid == json_requested and schema_valid == schema_requested
+        else "FAILED",
         "dataset_sha256": hashlib.sha256(raw).hexdigest(),
         "requests": len(rows),
         "passed": len(valid),
@@ -190,8 +209,10 @@ def main() -> int:
         "per_position_acceptance_rate": [value / drafts for value in per_position]
         if drafts and proposed == args.draft_tokens * drafts
         else None,
-        "json_valid": sum(row.get("valid_json", False) for row in rows),
-        "json_requested": sum(bool(item.get("json_schema") or item.get("expect_json")) for item in cases),
+        "json_valid": json_valid,
+        "json_requested": json_requested,
+        "json_schema_valid": schema_valid,
+        "json_schema_requested": schema_requested,
         "json_expected_matches": sum(row.get("expected_json_match", False) for row in rows),
     }
     args.output.write_text(json.dumps({**summary, "rows": rows}, ensure_ascii=False, indent=2) + "\n")
