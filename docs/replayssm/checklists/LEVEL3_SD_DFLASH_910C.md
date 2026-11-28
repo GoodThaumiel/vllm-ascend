@@ -138,6 +138,57 @@ below Native for 9B and 2.6% below for 27B. The largest measured
 relative gain at 27B C32 was K7 at 7.8%. These comparisons cover one
 run per test cell on the stated devices and workload.
 
+## Cross-window acceptance summary
+
+Each cell shows Native / Replay accepted draft tokens as a percentage of
+proposed draft tokens. C8 used the same 32 GSM8K, 32 general-text, 16
+prompt-only JSON and 16 strict Schema requests per mode and window. All
+JSON outputs parsed and all constrained outputs passed independent Schema
+validation. Detailed sections and the machine-readable report retain the
+integer numerators, denominators and raw run IDs.
+
+### 9B TP1, DFlash
+
+| K | GSM8K | General text | Prompt-only JSON | Strict JSON Schema |
+|---:|---:|---:|---:|---:|
+| 1 | 95.07% / 95.38% | 68.73% / 67.82% | 77.58% / 76.61% | 78.42% / 78.00% |
+| 2 | 91.05% / 90.99% | 53.16% / 53.21% | 69.29% / 68.20% | 68.64% / 68.63% |
+| 3 | 87.04% / 86.75% | 41.40% / 40.76% | 58.54% / 57.71% | 59.04% / 60.00% |
+| 4 | 81.09% / 81.21% | 32.82% / 33.07% | 51.57% / 51.65% | 53.26% / 54.10% |
+| 5 | 76.74% / 77.06% | 27.25% / 27.10% | 47.43% / 47.34% | 51.05% / 51.87% |
+| 6 | 71.79% / 72.07% | 22.93% / 23.44% | 41.72% / 41.89% | 46.37% / 47.23% |
+| 7 | 67.99% / 69.28% | 19.72% / 20.01% | 37.64% / 37.64% | 44.52% / 43.43% |
+
+### 27B TP2, DFlash2
+
+| K | GSM8K | General text | Prompt-only JSON | Strict JSON Schema |
+|---:|---:|---:|---:|---:|
+| 1 | 96.35% / 96.39% | 72.37% / 71.57% | 82.28% / 82.61% | 82.66% / 82.97% |
+| 2 | 92.79% / 92.66% | 58.20% / 57.68% | 71.86% / 72.15% | 73.50% / 73.74% |
+| 3 | 89.04% / 89.34% | 46.52% / 46.92% | 61.96% / 62.04% | 63.93% / 63.78% |
+| 4 | 85.23% / 84.74% | 38.37% / 38.71% | 54.48% / 55.16% | 57.36% / 56.72% |
+| 5 | 81.47% / 81.70% | 31.83% / 32.29% | 50.41% / 51.37% | 53.60% / 53.73% |
+| 6 | 77.66% / 77.76% | 27.15% / 27.09% | 44.18% / 43.41% | 47.67% / 47.16% |
+| 7 | 72.94% / 74.45% | 23.68% / 23.89% | 43.31% / 42.97% | 45.57% / 45.99% |
+
+## Validation coverage
+
+The final result includes 28 primary service runs across the two models,
+seven K values and two modes, with 14 matched pairs. The audit covers
+98 fixed-length performance cases, 84 acceptance cases and 28 strict
+Schema cases, totaling 4,984 checked requests. This includes 448 independently
+Schema-validated responses. Each performance pair matched source
+revision, logical dies, draft configuration and request dataset hashes.
+Every fixed-length case produced its requested length and recorded
+exactly K proposals per counted draft iteration.
+
+Every benchmark run recorded actual FULL replay for both target and
+draft. Every 27B strict Schema run began with structured requests and
+recorded both FULL replay markers during that phase. For every Replay
+benchmark, the startup log identified the packed mixed verify and
+fused compact entry point with physical window 8 and an independent
+request ring. Only logical dies 10, 11, 13 and 15 were used.
+
 ## Blue2 results
 
 Blue2 uses Ascend910_9362, CANN 9.2.1, torch_npu 2.10.0.post7 and vLLM
@@ -262,6 +313,16 @@ At C8, Native / Replay acceptance was 77.66% / 77.76% on GSM8K,
 27.15% / 27.09% on text and 44.18% / 43.41% on prompt-only JSON.
 Both modes returned 16/16 parseable JSON responses. Artifacts are
 `dflash-27b-native-k6.OWGdG1` and `dflash-27b-replay-k6.jlJGBl`.
+
+The strict Schema follow-up used `0a6771a` on dies 10 and 13, with
+the same K6 capture sizes and 32-request cap. Both services first
+replayed their target and draft FULL graphs during the initial C8
+Schema workload. Native and Replay each returned 16/16 independently
+valid outputs. Native accepted 737/1546 proposed draft tokens (47.67%),
+and Replay accepted 730/1548 (47.16%). Artifacts are
+`dflash-27b-native-k6.Sawko4` and `dflash-27b-replay-k6.G2nsOp`.
+A redundant run on dies 11 and 15 was stopped after this matched pair
+passed.
 
 ### 9B TP1 mixed attention preflight
 
