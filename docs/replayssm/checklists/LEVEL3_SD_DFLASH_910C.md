@@ -237,6 +237,14 @@ At C8, Native / Replay acceptance was 85.23% / 84.74% on GSM8K,
 JSON. Both modes returned parseable JSON for all 16 samples. Artifacts
 are `dflash-27b-native-k4.nq1DX5` and `dflash-27b-replay-k4.Z0Z9ZN`.
 
+The strict Schema follow-up used `0a6771a` on dies 10 and 13
+with the same K4 capture sizes and 32-request cap. Both target and
+draft first replayed FULL graphs during the initial C8 Schema workload.
+Native and Replay each returned 16/16 independently valid outputs.
+Native accepted 701/1222 proposed draft tokens (57.36%), and Replay
+accepted 696/1227 (56.72%). Artifacts are
+`dflash-27b-native-k4.9FwhXX` and `dflash-27b-replay-k4.ojmrqX`.
+
 ### 27B TP2, DFlash2 K6
 
 Both modes at `6b02f37` passed the same six cases and independently
@@ -429,6 +437,14 @@ prompt-only JSON. All requests completed and both returned 16/16
 parseable JSON responses. K2 delivered higher absolute C32 throughput
 than K1, K4 and K6 in both modes. Artifacts are
 `dflash-27b-native-k2.J63b9J` and `dflash-27b-replay-k2.Xm63ZH`.
+
+The strict Schema follow-up used `0a6771a` on dies 11 and 15 with
+the same K2 capture sizes and 32-request cap. Both services first
+replayed the target and draft FULL graphs during the C8 Schema phase.
+Both returned 16/16 independently valid outputs. Native accepted
+599/815 proposed draft tokens (73.50%), and Replay accepted 598/811
+(73.74%). Artifacts are `dflash-27b-native-k2.Lv3FVM` and
+`dflash-27b-replay-k2.Qm4Ejd`.
 
 ### 27B TP2, DFlash2 K3
 
