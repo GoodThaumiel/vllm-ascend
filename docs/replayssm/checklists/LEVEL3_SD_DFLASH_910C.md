@@ -132,14 +132,35 @@ the engine. All 16 requests failed in that run, so its partial counters
 are excluded. The Native retest below confirms the fix. Artifact directories are
 `dflash-27b-native-k7.BKCgn8` and `dflash-27b-replay-k7.8KokLw` on Blue2.
 
-The Native K7 retest at `0a6771a` on dies 11 and 15 passed the same
-16-request strict Schema workload with independent validation on every
-output. It accepted 762/1672 drafts (45.57%). The schema phase ran
-11:55:43–11:55:51 UTC on November 28, 2026 before regular traffic.
-The target and draft first replayed their FULL graphs at 11:55:44 and
-11:55:45 respectively. The suite also completed all C1/C8/C32 fixed-length,
-GSM8K, general-text and prompt-only JSON cases. The retest artifact is
-`dflash-27b-native-k7.zbju6W`.
+#### Matched K7 rerun on the final metadata fix
+
+Both services ran at `0a6771a` on dies 11 and 15, max-seqs 32 and
+FULL sizes 8/32/64/128/256. Replay used logical threshold 24. The
+first workload was C8 strict Schema. On November 28, 2026, Native
+ran Schema at 11:55:43–11:55:51 UTC and logged the first target
+and draft FULL replays at 11:55:44 and 11:55:45. Replay ran Schema
+at 12:01:25–12:01:33 UTC and logged both at 12:01:27.
+
+| Concurrency | Native tok/s | Replay tok/s | Native TPOT p50 (ms) | Replay TPOT p50 (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 52.05 | 44.68 | 17.99 | 21.12 |
+| 8 | 240.86 | 238.78 | 28.53 | 28.35 |
+| 32 | 566.67 | 610.83 | 47.72 | 43.98 |
+
+| C8 dataset | Native accepted / proposed | Replay accepted / proposed | Passed per mode |
+|---|---:|---:|---:|
+| GSM8K | 8169/11200 (72.94%) | 8193/11004 (74.45%) | 32/32 |
+| General text | 3840/16219 (23.68%) | 3845/16093 (23.89%) | 32/32 |
+| Prompt-only JSON | 761/1757 (43.31%) | 764/1778 (42.97%) | 16/16 |
+| Strict JSON Schema | 762/1672 (45.57%) | 768/1670 (45.99%) | 16/16 |
+
+All fixed-length responses matched their requested output length,
+and the counters confirm K7 in each performance case. Every JSON
+response parsed and every constrained response passed independent
+Schema validation. C32 throughput improved 7.8%, and TPOT p50
+improved 7.8%. Native and Replay KV capacity was 116,307 and 249,977
+tokens. No per-row flush trace was collected. Final K7 artifacts are
+`dflash-27b-native-k7.zbju6W` and `dflash-27b-replay-k7.ymnFpW`.
 
 ### 27B TP2, DFlash2 K4
 
