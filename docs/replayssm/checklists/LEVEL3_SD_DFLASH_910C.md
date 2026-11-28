@@ -13,6 +13,24 @@ physical width 8 and uses packed token offsets for the logical window.
 | Qwen3.5-9B | Qwen3.5-9B-DFlash | TP1, 16 key / 32 value heads | 13 |
 | Qwen3.8-27B | Qwen3.8-27B-DFlash2 | TP2, 8 key / 24 value heads | 11, 15 |
 
+## Integration surface
+
+- ReplaySSM SD uses the existing independent request ring and dispatches
+  the target GDN verification window through the packed mixed verify and
+  compact library. The binding admits the 27B TP2 head geometry and the
+  library is built with an eight-token physical window for K1–K7.
+- The Ascend MRv1 proposer and runner maintain a block table and context
+  slot mapping for each draft KV group. The Ascend plugin patches vLLM's
+  MRv1 capability check and draft layer attention resolver so the mixed
+  sliding/full draft keeps its configured per-layer attention. Per-layer
+  context slots are bound before FULL capture.
+- Captured noncausal draft queries use dense FIA, consistent with eager.
+  Target and draft report their first actual FULL graph replay separately.
+- For the Native GDR comparison, a grammar-shortened query keeps its
+  previous accepted-state slot. The Ascend wrapper pads ragged queries
+  with inert tokens to satisfy the native fixed-width state-index ABI
+  and compacts the output. Dense queries still use the direct call.
+
 ## Build and serve
 
 Run in the CANN 9.2.1 environment after importing the vLLM Ascend checkout
@@ -383,6 +401,14 @@ and 16/16 JSON responses parsed in both modes. Compared with K4 and K6,
 Replay at K1 lost throughput at C32 for this prompt suite. No per-row
 flush trace was collected. Artifacts are `dflash-27b-native-k1.rM6O1W`
 and `dflash-27b-replay-k1.3pe2dj`.
+
+The strict Schema follow-up at `0a6771a` used the same dies and K1
+graph sizes. Both services logged target and draft FULL replay
+during their initial C8 Schema phase. Each path returned 16/16
+independently valid outputs. Native accepted 453/548 proposed
+draft tokens (82.66%), and Replay accepted 453/546 (82.97%).
+Artifacts are `dflash-27b-native-k1.gD4ILP` and
+`dflash-27b-replay-k1.AHjEwu`.
 
 ### 27B TP2, DFlash2 K2
 
