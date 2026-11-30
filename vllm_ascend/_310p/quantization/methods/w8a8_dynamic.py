@@ -20,8 +20,21 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_ep_group
+from vllm.distributed import get_ep_group, get_tensor_model_parallel_rank
+from vllm.logger import logger
 
+from vllm_ascend import envs
+from vllm_ascend._310p.fused_moe.token_dispatcher import TokenDispatcherWithAllGather310
+from vllm_ascend._310p.ops.prefill_gmm import (
+    EXPERTS,
+    GMM1_MIN_PREFILL_TOKENS,
+    TOP_K,
+    prefill_gmm_ops,
+    supports_device,
+    supports_rows,
+    supports_weights,
+    target_prefill,
+)
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -53,6 +66,12 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         self.ep_group = get_ep_group()
         vllm_config = get_current_vllm_config()
         self.in_dtype = vllm_config.model_config.dtype
+        parallel = vllm_config.parallel_config
+        self.prefill_gmm_tp2 = (
+            parallel.tensor_parallel_size == 2
+            and parallel.data_parallel_size == 1
+            and not parallel.enable_expert_parallel
+        )
 
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -94,6 +113,34 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         topk_weights = topk_weights.to(self.in_dtype)
 
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        activation = getattr(layer, "activation", "silu")
+        prequantize_gmm1 = (
+            envs.VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT
+            and self.prefill_gmm_tp2
+            and isinstance(moe_comm_method.token_dispatcher, TokenDispatcherWithAllGather310)
+            and self.supports_fused_activation(activation)
+            and getattr(layer, "_ascend_moe_lora_context", None) is None
+            and layer.ascend_expert_map is None
+            and layer.global_redundant_expert_num == 0
+            and layer.ascend_pertoken_scale is None
+            and not layer.apply_router_weight_on_input
+            and x.ndim == 2
+            and x.shape[0] >= GMM1_MIN_PREFILL_TOKENS
+            and x.shape[1] == 2048
+            and x.dtype == torch.float16
+            and x.is_contiguous()
+            and x.storage_offset() == 0
+            and topk_ids.shape == (x.shape[0], TOP_K)
+            and topk_ids.dtype == torch.int32
+            and topk_ids.device == x.device
+            and topk_ids.is_contiguous()
+            and supports_rows(x.shape[0] * TOP_K)
+            and supports_device(x.device)
+            and target_prefill()
+            and supports_weights(layer.w13_weight, layer.w13_weight_scale, k=2048, n=512)
+        )
+        if prequantize_gmm1:
+            prefill_gmm_ops()
 
         final_hidden_states = moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
@@ -108,7 +155,8 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
                 mc2_mask=layer.ascend_mc2_mask,
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
                 pertoken_scale=layer.ascend_pertoken_scale,
-                activation=getattr(layer, "activation", "silu"),
+                activation=activation,
+                prequantize_gmm1=prequantize_gmm1,
             ),
             quant_method=self,
         )
@@ -151,13 +199,20 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         layer = mlp_compute_input.layer
         assert layer is not None
         w1, w1_scale, _, _ = self._get_mlp_weights(layer)
-        hidden_states = torch_npu.npu_quant_grouped_matmul_dequant(
-            x=mlp_compute_input.hidden_states,
-            quantized_weight=w1,
-            weight_scale=w1_scale,
-            group_list=self._get_group_list(mlp_compute_input),
-            quant_mode="pertoken",
-        )
+        x = mlp_compute_input.hidden_states
+        group_list = self._get_group_list(mlp_compute_input)
+        token_scale = mlp_compute_input.dynamic_scale
+        if token_scale is not None and x.dtype == torch.int8 and envs.VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT:
+            logger.info_once(
+                "310P prefill GMM1 prequant/epi8 active on TP rank %d",
+                get_tensor_model_parallel_rank(),
+                scope="process",
+            )
+            hidden_states = prefill_gmm_ops().gmm1(x, w1, w1_scale, group_list, token_scale)
+        else:
+            hidden_states = torch_npu.npu_quant_grouped_matmul_dequant(
+                x=x, quantized_weight=w1, weight_scale=w1_scale, group_list=group_list, quant_mode="pertoken"
+            )
         hidden_states = torch_npu.npu_swiglu(hidden_states)
         return hidden_states, None
 
@@ -166,11 +221,37 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         layer = mlp_compute_input.layer
         assert layer is not None
         _, _, w2, w2_scale = self._get_mlp_weights(layer)
+        group_list = self._get_group_list(mlp_compute_input)
+        if (
+            envs.VLLM_ASCEND_310P_PREFILL_GMM2_EPI16
+            and self.prefill_gmm_tp2
+            and mlp_compute_input.lora_context is None
+            and layer.ascend_expert_map is None
+            and layer.global_redundant_expert_num == 0
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 256
+            and hidden_states.dtype == torch.float16
+            and hidden_states.is_contiguous()
+            and hidden_states.storage_offset() == 0
+            and supports_rows(hidden_states.shape[0])
+            and group_list.shape == (EXPERTS,)
+            and group_list.dtype == torch.int64
+            and group_list.device == hidden_states.device
+            and group_list.is_contiguous()
+            and group_list.storage_offset() == 0
+            and supports_device(hidden_states.device)
+            and target_prefill()
+            and supports_weights(w2, w2_scale, k=256, n=2048)
+        ):
+            logger.info_once(
+                "310P prefill GMM2 epi16 active on TP rank %d", get_tensor_model_parallel_rank(), scope="process"
+            )
+            return prefill_gmm_ops().gmm2(hidden_states, w2, w2_scale, group_list)
         return torch_npu.npu_quant_grouped_matmul_dequant(
             x=hidden_states,
             quantized_weight=w2,
             weight_scale=w2_scale,
-            group_list=self._get_group_list(mlp_compute_input),
+            group_list=group_list,
             quant_mode="pertoken",
         )
 

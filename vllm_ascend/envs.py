@@ -95,6 +95,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Absolute path to the experimental 310P MRv1 prefill compute WY Torch library.
     # Unset uses Torch WY. The path is local and is not sensitive.
     "VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY"),
+    # Optional 310P3 prefill GMM Torch extension path (default unset, non-sensitive).
+    "VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY"),
+    # Quantize W8A8 GMM1 tokens before top-8 expansion on 310P3 (0/1, default 0, non-sensitive).
+    "VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT": lambda: _strict_binary_env("VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT"),
+    # Batch the W8A8 GMM2 FP32 epilogue on 310P3 (0/1, default 0, non-sensitive).
+    "VLLM_ASCEND_310P_PREFILL_GMM2_EPI16": lambda: _strict_binary_env("VLLM_ASCEND_310P_PREFILL_GMM2_EPI16"),
     # Use TopK on logits followed by selected softmax in the 310P prefill router.
     # Default: 0. Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_310P_PREFILL_SELECTED_SOFTMAX": lambda: _strict_binary_env(

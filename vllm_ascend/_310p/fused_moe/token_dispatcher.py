@@ -26,6 +26,7 @@ import torch
 import torch_npu
 from vllm.distributed.parallel_state import get_ep_group
 
+from vllm_ascend._310p.ops.prefill_gmm import dispatch_prequantized
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoEAllGatherCombineMetadata, MoETokenDispatchInput
 from vllm_ascend.ops.fused_moe.token_dispatcher import MoETokenDispatchOutput, TokenDispatcherWithAllGather
 
@@ -63,21 +64,28 @@ class TokenDispatcherWithAllGather310(TokenDispatcherWithAllGather):
         assert hidden_states.shape[-1] % 16 == 0, (
             f"The last dim of hidden_states {hidden_states.shape[-1]} should be aligned with 16."
         )
-        sorted_hidden_states, expanded_row_idx, expert_tokens, _ = torch_npu.npu_moe_init_routing_v2(
-            hidden_states,
-            topk_ids,
-            active_num=num_tokens * self.top_k,
-            expert_num=self.num_experts_local,
-            drop_pad_mode=0,
-            active_expert_range=[first_expert_idx, last_expert_idx],
-            quant_mode=-1,
-            row_idx_type=0,
-        )
+        dynamic_scale = None
+        if token_dispatch_input.routing.prequantize_gmm1:
+            sorted_hidden_states, dynamic_scale, expanded_row_idx, expert_tokens = dispatch_prequantized(
+                hidden_states, topk_ids
+            )
+        else:
+            sorted_hidden_states, expanded_row_idx, expert_tokens, _ = torch_npu.npu_moe_init_routing_v2(
+                hidden_states,
+                topk_ids,
+                active_num=num_tokens * self.top_k,
+                expert_num=self.num_experts_local,
+                drop_pad_mode=0,
+                active_expert_range=[first_expert_idx, last_expert_idx],
+                quant_mode=-1,
+                row_idx_type=0,
+            )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 0  # `cumsum` mode
 
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,
+            dynamic_scale=dynamic_scale,
             group_list=expert_tokens,
             group_list_type=group_list_type,
             combine_metadata=MoEAllGatherCombineMetadata(
