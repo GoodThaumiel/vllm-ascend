@@ -56,6 +56,7 @@ from vllm.forward_context import BatchDescriptor, ForwardContext, get_forward_co
 from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 from vllm.model_executor.offloader.base import get_offloader, set_offloader
@@ -184,10 +185,17 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 from vllm_ascend.models.glm5next.cache_views import view_glm5_next_cache
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.ops.fused_moe.force_eplb import build_force_eplb_topk
+from vllm_ascend.ops.replayssm.align import (
+    accepted_at_boundary,
+    history_at_boundary,
+    publish_checkpoints,
+    replay_checkpoint_copy_spec,
+)
 from vllm_ascend.ops.replayssm.cache import (
     ReplaySSMSDRingSlots,
     prepare_replayssm_decode_base_cpu,
     replayssm_sd_enabled,
+    replayssm_sd_logical_limit,
     replayssm_sd_ring_capacity,
     replayssm_sd_ring_len,
 )
@@ -407,6 +415,12 @@ class NPUModelRunner(GPUModelRunner):
             else None
         )
         self._replayssm_sd_ring_bytes = 0
+        self._replayssm_sd_align = (
+            self._replayssm_sd_ring_slots is not None and self.cache_config.mamba_cache_mode == "align"
+        )
+        self._replayssm_sd_align_accepted: torch.Tensor | None = None
+        if self._replayssm_sd_align:
+            logger.info("ReplaySSM SD align enabled for local prefix caching")
         self.lookback_token_ids: CpuGpuBuffer | None = None
 
         self.device_metadata_executor: DeviceMetadataExecutor | None = None
@@ -980,6 +994,10 @@ class NPUModelRunner(GPUModelRunner):
         ).unsqueeze(1)
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
+        if self._replayssm_sd_align and self.num_accepted_tokens_event is not None:
+            # Boundary publication runs on the state-update stream. Finish
+            # those writes before the next scheduler step copies or zeros KV.
+            torch.npu.current_stream().wait_event(self.num_accepted_tokens_event)
         # Temporary rewind guard for KV-load-failure recompute.
         # This can be removed after the upstream fix is merged.
         req_data = scheduler_output.scheduled_cached_reqs
@@ -1081,7 +1099,93 @@ class NPUModelRunner(GPUModelRunner):
 
     def _get_ascend_mamba_state_copy_funcs(self):
         """Bridge the copy-func tuple-to-mapping contract from vLLM #53896."""
-        return self._get_mamba_state_copy_funcs()
+        copy_funcs = self._get_mamba_state_copy_funcs()
+        if not self._replayssm_sd_align:
+            return copy_funcs
+        return {
+            mamba_type: (funcs[0], replay_checkpoint_copy_spec)
+            for mamba_type, funcs in copy_funcs.items()
+        }
+
+    def _publish_replayssm_sd_boundaries(
+        self,
+        output_token_ids: torch.Tensor,
+        valid_sampled_token_ids: list[list[int]],
+        attn_metadata: dict,
+    ) -> None:
+        """Finish reusable GDN states before the scheduler publishes hashes."""
+        num_reqs = output_token_ids.size(0)
+        accepted_counts = self.num_accepted_tokens.gpu[:num_reqs]
+        accepted_counts.copy_((output_token_ids != -1).sum(dim=1))
+        block_size = self.cache_config.mamba_block_size or self.cache_config.block_size
+        logical_limit = replayssm_sd_logical_limit(self.vllm_config, self.num_spec_tokens)
+        ring_len = replayssm_sd_ring_len(self.cache_config.replayssm_buffer_len, self.num_spec_tokens)
+        context = self.compilation_config.static_forward_context
+
+        for group_ids in mamba_utils.get_mamba_groups(self.kv_cache_config).values():
+            for group_id in group_ids:
+                layer_names = self.kv_cache_config.kv_cache_groups[group_id].layer_names
+                meta = attn_metadata.get(layer_names[0])
+                rows_cpu = getattr(meta, "replayssm_sd_align_rows_cpu", None)
+                if rows_cpu is None:
+                    continue
+                copies = []
+                meta_rows = []
+                reset_rows = []
+                reset_meta_rows = []
+                for i, row in enumerate(rows_cpu.tolist()):
+                    start = int(self.input_batch.num_computed_tokens_cpu[row])
+                    accepted = accepted_at_boundary(start, len(valid_sampled_token_ids[row]), block_size)
+                    if not accepted:
+                        continue
+                    req_id = self.input_batch.req_ids[row]
+                    blocks = self.requests[req_id].block_ids[group_id]
+                    source_idx = self.mamba_state_idx[req_id]
+                    dest_idx = (start + accepted) // block_size - 1
+                    source, dest = blocks[source_idx], blocks[dest_idx]
+                    if not source or not dest:
+                        raise RuntimeError("ReplaySSM SD align cannot publish to or from a null block")
+                    copies.append((source, dest, accepted))
+                    meta_rows.append(i)
+                    if source_idx == dest_idx:
+                        reset_rows.append(row)
+                        reset_meta_rows.append(i)
+                if not copies:
+                    continue
+                selected = torch.tensor(meta_rows, dtype=torch.int32, device=self.device)
+                checkpoint_slots = torch.tensor([dest for _, dest, _ in copies], dtype=torch.int32, device=self.device)
+                accepted_at_cut = torch.tensor([n for _, _, n in copies], dtype=torch.int32, device=self.device)
+                lengths, bases = history_at_boundary(
+                    meta.replayssm_sd_positions.index_select(0, selected),
+                    meta.replayssm_sd_bases.index_select(0, selected),
+                    meta.replayssm_sd_flush.index_select(0, selected),
+                    accepted_at_cut,
+                    ring_len,
+                )
+                publish_checkpoints(
+                    (context[name] for name in layer_names),
+                    copies,
+                    checkpoint_slots,
+                    meta.replayssm_sd_ring_slots.index_select(0, selected),
+                    lengths,
+                    bases,
+                    ring_len,
+                    logical_limit,
+                    conv_dim_first=is_conv_state_dim_first(),
+                )
+                if reset_rows:
+                    selected = torch.tensor(reset_meta_rows, dtype=torch.int32, device=self.device)
+                    ring_slots = meta.replayssm_sd_ring_slots.index_select(0, selected).to(torch.int64)
+                    meta.replayssm_sd_align_reset.index_fill_(0, ring_slots, 1)
+                    accepted_counts.index_fill_(
+                        0,
+                        torch.tensor(reset_rows, dtype=torch.int64, device=self.device),
+                        1,
+                    )
+
+        self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(accepted_counts, non_blocking=True)
+        assert self.num_accepted_tokens_event is not None
+        self.num_accepted_tokens_event.record()
 
     def _sync_num_accepted_tokens(self, num_reqs: int, has_prev_mapping: bool) -> None:
         """Publish accepted counts in current request order after the D2H event."""
@@ -2478,6 +2582,8 @@ class NPUModelRunner(GPUModelRunner):
                         deferred_state_corrections_fn = None
                     mamba_bufs = self._get_mamba_bufs()
                     preprocess_bufs = mamba_bufs.preprocess
+                    if self._replayssm_sd_align:
+                        self._replayssm_sd_align_accepted = self.num_accepted_tokens.gpu[:num_reqs].clone()
                     mamba_utils.preprocess_mamba(
                         scheduler_output,
                         self.kv_cache_config,
@@ -2498,7 +2604,7 @@ class NPUModelRunner(GPUModelRunner):
                     )
                     self.num_accepted_tokens.copy_to_gpu(num_reqs)
 
-                    if mamba_bufs.postprocess_align is not None:
+                    if mamba_bufs.postprocess_align is not None and not self._replayssm_sd_align:
                         mamba_utils.stage_postprocess_inputs_to_gpu(
                             mamba_bufs.postprocess_align,
                             scheduler_output,
@@ -3002,7 +3108,12 @@ class NPUModelRunner(GPUModelRunner):
                 torch.npu.stream(global_stream()),
             ):
                 global_stream().wait_event(self.sampling_done_event)
-                self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
+                if self._replayssm_sd_align:
+                    self._publish_replayssm_sd_boundaries(
+                        sampler_output.sampled_token_ids, valid_sampled_token_ids, attn_metadata
+                    )
+                else:
+                    self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
 
         if not self.use_async_scheduling:
             return model_runner_output
@@ -3411,6 +3522,10 @@ class NPUModelRunner(GPUModelRunner):
                 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
             ):
                 done_prefilling |= num_computed_tokens == num_prompt_tokens - 1
+            if self._replayssm_sd_align:
+                # Resumed requests may still be recomputing previously
+                # sampled tokens. Such a window needs the prefill state path.
+                done_prefilling &= num_computed_tokens >= self.input_batch.replayssm_decode_base[:num_reqs]
             has_initial_state = has_initial_state and np.all(done_prefilling)
         uniform_decode = (
             (
@@ -3741,6 +3856,7 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_cpu_upper_bound=self.optimistic_seq_lens_cpu[:num_reqs_padded],
             replayssm_decode_base_cpu=replayssm_decode_base_cpu,
             replayssm_sd_ring_slots_cpu=replayssm_sd_ring_slots_cpu,
+            replayssm_sd_accepted=self._replayssm_sd_align_accepted if not offload_dummy else None,
             # TODO
             seq_lens_cpu=seq_lens_cpu,
             # TODO

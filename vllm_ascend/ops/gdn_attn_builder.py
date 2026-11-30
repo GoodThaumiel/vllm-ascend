@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from vllm.config import VllmConfig
@@ -403,6 +403,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
             )
         self.use_replayssm_sd = replayssm_sd_enabled(self.vllm_config)
+        self.replayssm_sd_align = self.use_replayssm_sd and self.vllm_config.cache_config.mamba_cache_mode == "align"
         self.use_replayssm_ar = self.vllm_config.cache_config.use_replayssm and not self.use_replayssm_sd
         self.replayssm_buffer_len = self.vllm_config.cache_config.replayssm_buffer_len
         if self.use_replayssm_sd:
@@ -421,6 +422,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self.sd_flush = torch.empty_like(self.sd_positions)
             self.sd_lengths = torch.empty_like(self.sd_positions)
             self.sd_cursor_status = torch.empty_like(self.sd_positions)
+            if self.replayssm_sd_align:
+                self.sd_aligned_resets = torch.zeros(self.sd_ring_capacity + 1, dtype=torch.int32, device=device)
+                self.sd_cursor_accepted = torch.ones_like(self.sd_positions)
             self.sd_pack_indices = None
             if replayssm_sd_mixed_library(self.vllm_config) is None:
                 self.sd_pack_indices = torch.empty(
@@ -513,6 +517,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         reset = first_decode.index_select(0, spec_sequence_indices)
         if rows > reset.numel():
             reset = torch.cat((reset, reset.new_zeros(rows - reset.numel())))
+        if self.replayssm_sd_align:
+            selected = self.sd_ring_slots[:rows].to(torch.int64)
+            reset = torch.logical_or(reset, self.sd_aligned_resets.index_select(0, selected)).to(torch.int8)
+            self.sd_aligned_resets.index_fill_(0, selected, 0)
+            if m.replayssm_sd_accepted is not None:
+                counts = m.replayssm_sd_accepted.index_select(0, spec_sequence_indices)
+                self.sd_cursor_accepted[: counts.numel()].copy_(counts)
+                self.sd_cursor_accepted[counts.numel() : rows].fill_(1)
+                accepted = self.sd_cursor_accepted
+            attn_metadata.replayssm_sd_align_reset = self.sd_aligned_resets
+            attn_metadata.replayssm_sd_align_rows_cpu = self.spec_sequence_indices_cpu[: selected_ring_slots.numel()]
         cursor_status = self.sd_cursor_status[:rows]
         replayssm_sd_cursor(
             self.sd_write_pos,
@@ -861,7 +876,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 num_accepted_tokens = num_accepted_tokens[:num_actual_reqs]
             if num_decode_draft_tokens_cpu is not None:
                 num_decode_draft_tokens_cpu = num_decode_draft_tokens_cpu[:num_actual_reqs]
-        m = _treat_single_token_prefills_with_state_as_decodes(m)
+        if self.replayssm_sd_align and m.replayssm_decode_base_cpu is not None and m.is_prefilling is not None:
+            computed = m.num_computed_tokens_cpu
+            if computed is not None:
+                # A cache hit or a resumed request can leave one token to
+                # recompute. Initialize the live checkpoint before using its ring.
+                m = replace(m, is_prefilling=m.is_prefilling | (computed < m.replayssm_decode_base_cpu))
+        else:
+            m = _treat_single_token_prefills_with_state_as_decodes(m)
 
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu

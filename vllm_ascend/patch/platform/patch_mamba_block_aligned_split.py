@@ -39,6 +39,7 @@ import inspect
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
+from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
@@ -170,3 +171,26 @@ if current_parameters != _EXPECTED_PARAMETERS:
     )
 
 Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
+
+_original_update_request_with_output = Scheduler._update_request_with_output
+
+
+@functools.wraps(_original_update_request_with_output)
+def _update_request_with_output(self: Scheduler, request: Request, new_token_ids: list[int], *args, **kwargs):
+    is_stale = args[0] if args else kwargs.get("is_stale", False)
+    if is_stale or not self.need_mamba_block_aligned_split or not replayssm_sd_enabled(self.vllm_config):
+        return _original_update_request_with_output(self, request, new_token_ids, *args, **kwargs)
+
+    previous_tokens = request.num_tokens
+    tokens, stopped = _original_update_request_with_output(self, request, new_token_ids, *args, **kwargs)
+    # allocate_slots caps cache publication at the known (pre-verify)
+    # tokens. A block completed by accepted drafts must be hashed now,
+    # while the exact boundary snapshot is still resident.
+    confirmed = min(request.num_computed_tokens, request.num_tokens)
+    block_size = self.cache_config.mamba_block_size or self.cache_config.block_size
+    if confirmed // block_size > previous_tokens // block_size:
+        self.kv_cache_manager.cache_blocks(request, confirmed)
+    return tokens, stopped
+
+
+Scheduler._update_request_with_output = _update_request_with_output

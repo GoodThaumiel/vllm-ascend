@@ -542,8 +542,15 @@ class NPUPlatform(Platform):
                 raise ValueError("Ascend ReplaySSM SD currently requires V1 model runner")
             if vllm_config.cache_config.use_replayssm:
                 raise ValueError("Use additional_config.replayssm_sd without --use-replayssm on vLLM 0.30")
-            if vllm_config.cache_config.mamba_cache_mode != "none":
-                raise ValueError("Ascend ReplaySSM SD currently requires --mamba-cache-mode none")
+            cache_mode = vllm_config.cache_config.mamba_cache_mode
+            if cache_mode not in ("none", "align"):
+                raise ValueError("Ascend ReplaySSM SD requires --mamba-cache-mode none or align")
+            if cache_mode == "align" and (
+                not vllm_config.cache_config.enable_prefix_caching
+                or vllm_config.scheduler_config.async_scheduling
+                or vllm_config.kv_transfer_config is not None
+            ):
+                raise ValueError("Ascend ReplaySSM SD align requires local prefix caching and --no-async-scheduling")
             logical_limit = replayssm_sd_logical_limit(vllm_config, spec.num_speculative_tokens)
             if mixed_library is not None:
                 # Include the resolved defaults in the config that workers and
