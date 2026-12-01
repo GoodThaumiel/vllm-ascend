@@ -54,12 +54,15 @@ separate_arguments(torch_cxx_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(dflash_310p_torch PRIVATE ${torch_cxx_flags} -O2 -Wall)
 target_link_libraries(dflash_310p_torch PRIVATE
     dflash_310p_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}")
+# The proposer loads the binding from build/. CANN's helper can put the
+# kernel next to it or in build/lib, depending on the generator and toolkit.
 set_target_properties(dflash_310p_torch PROPERTIES
-    BUILD_RPATH "$ORIGIN/lib"
-    INSTALL_RPATH "$ORIGIN/lib"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:>"
+    BUILD_RPATH "$ORIGIN/lib;$ORIGIN"
+    INSTALL_RPATH "$ORIGIN/lib;$ORIGIN"
     BUILD_RPATH_USE_ORIGIN TRUE
     SKIP_BUILD_RPATH FALSE
     BUILD_WITH_INSTALL_RPATH FALSE)
 target_link_options(dflash_310p_torch PRIVATE
-    "LINKER:-rpath,\$ORIGIN/lib"
+    "LINKER:-rpath,\$ORIGIN/lib:\$ORIGIN"
     "LINKER:--enable-new-dtags")

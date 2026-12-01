@@ -13,10 +13,12 @@ cmake -S "$op_dir" -B "$op_dir/build" \
 cmake --build "$op_dir/build" -j 8
 readelf -d "$op_dir/build/libdflash_310p_torch.so" | grep -E 'RUNPATH|NEEDED'
 ldd "$op_dir/build/libdflash_310p_torch.so"
+python3 -c 'import sys, torch, torch_npu; torch.ops.load_library(sys.argv[1]); assert hasattr(torch.ops.dflash_310p, "prepare_")' \
+  "$(realpath "$op_dir/build/libdflash_310p_torch.so")"
 python3 -m unittest experimental.dflash_310p_ascendc.test_reference
 ```
 
-确认 RUNPATH 包含 `$ORIGIN/lib`，且 AscendC kernel 库从本次构建的 `build/lib` 加载。编译失败时回传首个编译错误和构建配置。
+Torch 绑定库固定输出到 `build/`。确认 RUNPATH 包含 `$ORIGIN/lib:$ORIGIN`，且 `ldd` 从本次构建的 `build/lib/` 或 `build/` 找到 `libdflash_310p_kernel.so`。用启动服务时的同一容器验证加载。编译失败时回传首个编译错误和构建配置。
 
 ## 2. 输入准备算子
 
