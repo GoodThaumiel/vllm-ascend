@@ -144,6 +144,40 @@ class DFlash310PServiceContractTest(unittest.TestCase):
             with self.subTest(offsets=offsets), self.assertRaisesRegex(ValueError, "packed context bounds"):
                 check(offsets, 2, 2_008)
 
+    def test_prefix_block_alignment_matches_target_gdn_and_draft(self):
+        target = SimpleNamespace(get_num_kv_heads=lambda parallel: 1, get_head_size=lambda: 256)
+        draft = SimpleNamespace(get_num_kv_heads=lambda parallel: 4, get_head_size=lambda: 128)
+        cache = SimpleNamespace(
+            enable_prefix_caching=True,
+            mamba_cache_mode="align",
+            block_size=640,
+            prefix_match_unit=None,
+        )
+        spec = SimpleNamespace(method="dflash", draft_model_config=draft)
+        config = SimpleNamespace(model_config=target, speculative_config=spec, cache_config=cache, parallel_config=None)
+        self.assertTrue(CONTRACT["dflash_prefix_align_enabled"](spec, cache))
+        CONTRACT["pad_dflash_prefix_pages"](config)
+        self.assertEqual((cache.block_size, cache.mamba_block_size, cache.mamba_page_size_padded), (768, 768, 786432))
+        cache.prefix_match_unit = 384
+        with self.assertRaisesRegex(ValueError, "automatic hash sizing"):
+            CONTRACT["pad_dflash_prefix_pages"](config)
+
+    def test_context_only_writes_private_suffix_and_masks_rejected_tokens(self):
+        # Rows share an initial page. Both have a private suffix; one also
+        # contains a rejected position without an allocated page.
+        table = torch.tensor([[3, 7, -1], [3, 9, -1]])
+        positions = torch.tensor([128, 255, 256, 128, 129, 130])
+        live = torch.tensor([True, True, False, True, True, False])
+        rows = torch.tensor([0, 0, 0, 1, 1, 1])
+        locate = CONTRACT["draft_context_slots"]
+        kwargs = {"page_size": 128, "page_count": 16, "null_pages": 3}
+        self.assertEqual(locate(positions, rows, live, table, **kwargs).tolist(), [896, 1023, -1, 1152, 1153, -1])
+        live[2] = True
+        with self.assertRaisesRegex(RuntimeError, "outside its allocated"):
+            locate(positions, rows, live, table, **kwargs)
+        table[0, 2] = 0
+        self.assertEqual(locate(positions, rows, live, table, **kwargs)[2].item(), -1)
+
 
 if __name__ == "__main__":
     unittest.main()

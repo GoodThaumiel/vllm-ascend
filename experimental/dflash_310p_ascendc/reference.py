@@ -133,3 +133,17 @@ def large_prefill_cases(rows: int, max_model_len: int):
         positions.extend([0] * (capacity - active))
         result[f"prefill_{rows}_{active}"] = (requests, positions, tables, group_info)
     return result
+
+
+def prefix_reuse_cases():
+    """Schedule only suffix tokens after sharing twelve 128-token pages."""
+    info = [[128, 64, 0, 0, 0, 0, 0, 0] for _ in range(2)]
+    requests = [[0, 5, 0, 107, 0, 0, 0, 0], [5, 10, 2, 108, 0, 0, 0, 0]]
+    positions = [*range(1536, 1541), *range(1536, 1541), *([0] * 6)]
+    result = {}
+    for start in (18, 25):
+        tables = [
+            [[*range(3, 15), start + group * 4 + row, -1, -1, -1] for row in range(2)] for group in range(2)
+        ]
+        result[f"prefix_reuse_{start}"] = requests, positions, tables, info
+    return result

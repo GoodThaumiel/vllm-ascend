@@ -234,3 +234,51 @@ export VLLM_USE_V2_MODEL_RUNNER=0
 ```
 
 随后用原来失败的 K 和服务参数重启，图尺寸继续使用 `K+1` 的倍数。先确认 `/health` 返回 200，再跑 §9 的 C1、C10 和 C48。回传本次 commit、K、完整启动命令、各 rank 的 draft KV group 与 target/draft replay 日志；若仍有错误，保留首次完整堆栈。
+
+## 11. DFlash + prefix cache + Mamba align
+
+沿用 35B-A3B W8A8 target、匹配的 DFlash drafter、TP2/DP1/PP1、FP16 KV 和 GDN state、MRv1、greedy、同步调度。先跑 K=5，再回归 K=7。使用同一 CANN 9.2.1 容器和已构建的 DFlash prepare、grouped RGDR、WY/Conv/GMM 库。
+
+将启动参数中的 `--no-enable-prefix-caching --mamba-cache-mode none` 替换为以下选项，保留已有的 prefill 优化开关及 capture sizes。服务采用本地 KV 池，使用默认 hash 配置。
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_ASCEND_310P_DFLASH_SHARED_KV=1
+# Add to the existing serving command:
+# --enable-prefix-caching --mamba-cache-mode align --enable-chunked-prefill
+# --enable-prompt-tokens-details --max-model-len 4096
+```
+
+预期 target attention 与 GDN block 是 768 tokens，两组 draft manager block 是 384 tokens，设备 draft attention 继续用 128-token kernel page。hash 可按 384 token 生成，全组缓存命中和 GDN 状态接续以 768 token 为单位。共享组的容量预估按 `2+K` 份峰值 GDN state 计。显式 budget 与 v24 budget 各自继续按已选的模式定容。保留启动日志中的 pool blocks、每 block 的物理 backing、各组页大小和 rank。
+
+### 单请求预热与命中验证
+
+准备约 1600-token 的公共前缀作为 `$WARMUP_PROMPT`。用与正式请求相同的 tokenizer 和模板。正式数据每行一个 `{"prompt":"公共前缀+独立后缀"}`，tokenize 后逐条核对至少共享前 1536 个 ID，输入总长约 3600 tokens。公共前缀应与后缀分隔，避免连接处合并 token。先使用单条请求生成少量 token，等 HTTP 请求结束再发正式负载。脚本每次执行会发送一次预热，并在完成后读取起点 metrics。
+
+```bash
+python3 scripts/replayssm/validate_sd_serve.py \
+  --url http://127.0.0.1:18083 --model dflash310 \
+  --warmup-prompt-file "$WARMUP_PROMPT" --warmup-max-tokens 16 \
+  --prompts-jsonl "$PREFIX_PROMPTS" --concurrency 1 --repetitions 2 \
+  --min-cached-tokens 1536 --max-tokens 128 --logprobs 5 \
+  --output "$RESULTS/align-c1.json"
+```
+
+首轮可先用原生 RGDR eager。用关闭 prefix cache 的同 prompt 数据作为精度基线，在热缓存轮加 `--compare`。记录第一处分叉、top-2 margin、实际缓存命中长度。再用两组不同后缀并发补入持续验证共享 KV 与 GDN state 的私有写回。用接近 `max-model-len` 的请求和短请求混批，覆盖 draft 剩余 query 容量不足、只提交已确认 context KV 的分支。之后仍需检查约定的前缀边界可命中。
+
+### 双图与性能
+
+- 切换 `FULL_DECODE_ONLY`，分别核对两个 rank 的 target/draft replay。K=5 的 decode descriptor 是 `6×请求数`。先保留原生 RGDR，再用已构建的 grouped RGDR 库回归同样的输入、接收 token 和状态跨 768 边界。
+- 逐项检查 WY、legacy H/O、RMSNorm pad16、Selected Softmax、GMM1/GMM2、Conv tile32、Checkpoint IndexCopy 的算子命中。重点对比第一次公共前缀复用、混合冷热 batch、前缀跨块后的 GDN 状态。GMM 仍按当前未缓存 suffix 合批后的真实 token 数分派。
+- 对照 `2k/400` 无共享和 `3.6k/400` 共享约 1.6k，C1 后跑 C52，分别用 6144/8192。每次先预热一条，使用独立后缀；记录逐请求 `cached_tokens`、吞吐、TTFT、TPOT、peak running/waiting 和 KV cache usage。NPU profiling 需核对两 rank 实际算子与图模式。
+- 此级使用原生 GDN checkpoint 生命周期及可选 grouped RGDR，保持 `additional_config.replayssm_sd` 关闭。ReplaySSM SD 的 ring 需要在 768 边界物化可共享的已接受 checkpoint，并在前缀命中、抢占和槽复用时初始化独立 ring，现有 guard 继续拒绝该组合。
+
+DFlash prepare 的独立回归可在单卡运行。它比较两组 draft page table 共享 1536-token 前缀、各行使用独立后续页的场景，包含 rejected lane、重用不同后续页和 32B 哨兵。
+
+```bash
+for stage in eager graph; do
+  python3 -m experimental.dflash_310p_ascendc.run \
+    --prefix-reuse --stage "$stage" --device 0 --k 5 7 \
+    --output "$RESULTS/prepare-prefix-$stage.json"
+done
+```

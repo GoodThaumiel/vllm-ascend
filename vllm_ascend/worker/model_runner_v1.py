@@ -1976,6 +1976,8 @@ class NPUModelRunner(GPUModelRunner):
         aux_hidden_states: torch.Tensor = None,
         sample_hidden_states: torch.Tensor = None,
         target_model_batch_desc: BatchDescriptor = None,
+        *,
+        draft_context_only: bool = False,
     ) -> list[list[int]] | None:
         self._log_propose_draft_token_ids_entry(spec_decode_metadata, num_scheduled_tokens)
 
@@ -2180,6 +2182,7 @@ class NPUModelRunner(GPUModelRunner):
                 scheduler_output=scheduler_output,
                 num_scheduled_tokens=num_scheduled_tokens,
                 num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                **({"context_only": True} if draft_context_only else {}),
             )
             if hasattr(self.drafter, "take_last_draft_probs"):
                 draft_probs = self.drafter.take_last_draft_probs()
@@ -2895,7 +2898,12 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         def propose_draft_token_ids(sampled_token_ids):
-            if not input_fits_in_drafter:
+            draft_context_only = (
+                not input_fits_in_drafter
+                and spec_decode_common_attn_metadata is not None
+                and getattr(self.drafter, "store_context_on_skip", False)
+            )
+            if not input_fits_in_drafter and not draft_context_only:
                 self._skip_drafting(
                     scheduler_output,
                     sampled_token_ids if use_padded_batch else None,
@@ -2914,7 +2922,13 @@ class NPUModelRunner(GPUModelRunner):
                 aux_hidden_states,
                 sample_hidden_states,
                 batch_desc,
+                draft_context_only=draft_context_only,
             )
+            if draft_context_only:
+                # Preserve the no-draft scheduler protocol after storing the
+                # evaluated context for future prefix-cache consumers.
+                self._skip_drafting(scheduler_output)
+                return
             self._copy_draft_token_ids_to_cpu(scheduler_output)
 
         output_spec_token_ids = None

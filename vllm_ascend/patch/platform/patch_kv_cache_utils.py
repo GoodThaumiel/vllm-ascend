@@ -24,7 +24,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_kind,
 )
 
-from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS
+from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
 from vllm_ascend._310p.dflash_kv_layout import make_dflash_shared_kv_groups
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -610,6 +610,11 @@ def _get_dflash_bucket_kv_cache_groups(
     if shared_groups := make_dflash_shared_kv_groups(vllm_config, kv_cache_spec):
         cache_utils._annotate_eagle_groups(vllm_config, kv_cache_spec, shared_groups)
         return shared_groups
+    if dflash_prefix_align_enabled(spec, vllm_config.cache_config):
+        raise ValueError(
+            "310P DFlash prefix caching requires aligned target, draft and GDN pages "
+            "with VLLM_ASCEND_310P_DFLASH_SHARED_KV=1."
+        )
     common_page_size = max(layer_spec.page_size_bytes for layer_spec in kv_cache_spec.values())
     # The runner may already have padded target attention to the Mamba page.
     # Upstream may scale block_size using that padded size, but the old
@@ -693,6 +698,14 @@ def _ascend_get_kv_cache_config_from_groups(
         )
     kv_cache_config.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     speculative_config = getattr(vllm_config, "speculative_config", None)
+    if (
+        dflash_prefix_align_enabled(speculative_config, getattr(vllm_config, "cache_config", None))
+        and not vllm_config.use_v2_model_runner
+        and get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY)
+    ):
+        # Draft pages may be smaller than target/GDN pages. Keep their fine
+        # hashes, but publish and reuse state at whole scheduler boundaries.
+        kv_cache_config.dflash_310p_prefix_align = True
     if speculative_config is not None and speculative_config.method == "dspark":
         from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids
 

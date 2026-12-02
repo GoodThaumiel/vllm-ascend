@@ -400,6 +400,13 @@ class NPUPlatform(Platform):
             return
 
         super()._align_hybrid_block_size(vllm_config, backend_cls)
+        if not vllm_config.use_v2_model_runner and get_current_hardware_profile().supports(
+            HardwareCapability.GDN_COMPATIBILITY
+        ):
+            from vllm_ascend._310p.dflash_config import dflash_prefix_align_enabled, pad_dflash_prefix_pages
+
+            if dflash_prefix_align_enabled(vllm_config.speculative_config, vllm_config.cache_config):
+                pad_dflash_prefix_pages(vllm_config)
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:

@@ -191,6 +191,28 @@ def test_310p_dflash_grouping_reuses_slots_and_preserves_draft_attention(monkeyp
     groups = make_dflash_shared_kv_groups(config, specs)
     assert groups is not None and dflash_shared_kv_layout(config, groups) is not None
     assert dflash_blocks_per_request(groups, 2453) == 52
+
+    config.cache_config = SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align", block_size=768)
+    specs = {
+        name: replace(spec, mamba_cache_mode="align", block_size=768)
+        if isinstance(spec, MambaSpec)
+        else replace(spec, block_size=768)
+        if spec is target
+        else spec
+        for name, spec in specs.items()
+    }
+    groups = make_dflash_shared_kv_groups(config, specs)
+    assert groups is not None and dflash_shared_kv_layout(config, groups) is not None
+    assert sorted(name for group in groups for name in group.layer_names) == sorted(specs)
+    mamba = [group for group in groups if isinstance(group.kv_cache_spec, MambaSpec)]
+    assert all(group.kv_cache_spec.block_size == 768 for group in mamba)
+    assert [group.kv_cache_spec.block_size for group in groups[-2:]] == [384, 384]
+    # Active align state grows with K, independently of absolute position.
+    assert dflash_blocks_per_request(mamba, 700) == dflash_blocks_per_request(mamba, 4080) == 7 * len(mamba)
+    unaligned_specs = {
+        name: replace(spec, block_size=640) if isinstance(spec, MambaSpec) else spec for name, spec in specs.items()
+    }
+    assert make_dflash_shared_kv_groups(config, unaligned_specs) is None
     monkeypatch.setenv("VLLM_ASCEND_310P_DFLASH_SHARED_KV", "0")
     assert make_dflash_shared_kv_groups(config, specs) is None
     assert dflash_shared_kv_layout(config, groups) is None

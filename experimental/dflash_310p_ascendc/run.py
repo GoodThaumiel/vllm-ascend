@@ -6,7 +6,7 @@ import json
 import traceback
 from pathlib import Path
 
-from .reference import LANES, QUERY_FIELDS, cases, large_prefill_cases, prepare_reference
+from .reference import LANES, QUERY_FIELDS, cases, large_prefill_cases, prefix_reuse_cases, prepare_reference
 
 GUARD = -20261116
 MASK_ID = 248077
@@ -19,8 +19,15 @@ def run_device(args, report):
 
     torch.npu.set_device(args.device)
     torch.ops.load_library(str(args.library.resolve()))
-    max_len = 4608 if args.prefill_rows is not None else MAX_LEN
-    inputs = large_prefill_cases(args.prefill_rows, max_len) if args.prefill_rows is not None else cases()
+    if args.prefix_reuse:
+        max_len = 4096
+        inputs = prefix_reuse_cases()
+    elif args.prefill_rows is not None:
+        max_len = 4608
+        inputs = large_prefill_cases(args.prefill_rows, max_len)
+    else:
+        max_len = MAX_LEN
+        inputs = cases()
     first = next(iter(inputs))
     requests, positions, tables, _ = inputs[first]
     groups = len(tables)
@@ -88,7 +95,9 @@ def main():
     parser.add_argument("--stage", choices=("eager", "graph"), required=True)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--k", type=int, choices=range(1, 8), nargs="+", default=[7])
-    parser.add_argument("--prefill-rows", type=int, choices=(10, 48), help="Stress 8192-token packed prefill")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--prefill-rows", type=int, choices=(10, 48), help="Stress 8192-token packed prefill")
+    workload.add_argument("--prefix-reuse", action="store_true", help="Write private suffixes after a shared prefix")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     report = {"stage": args.stage, "device": args.device, "library": str(args.library.resolve()), "cases": []}

@@ -33,16 +33,19 @@ with ``__new__`` and drive it through recording fake managers, and the
 scheduler wrapper is exercised against one-off scheduler double classes.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm.v1.core.kv_cache_coordinator import SpecGroup
+from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
+    SlidingWindowSpec,
 )
 
 from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
@@ -144,6 +147,57 @@ def test_no_eagle_group_when_speculative_decoding_disabled(monkeypatch):
     coordinator = _make_coordinator(monkeypatch, use_eagle=False)
     assert coordinator.eagle_group_ids == set()
     assert all(not manager.use_eagle for manager in coordinator.single_type_managers)
+
+
+def test_310p_dflash_warm_hit_requires_both_draft_groups_and_an_aligned_checkpoint():
+    target = replace(FA_SPEC, block_size=768)
+    state = replace(MAMBA_SPEC, block_size=768, num_speculative_blocks=5)
+    draft_full = replace(FA_SPEC, block_size=384, non_causal=True)
+    draft_swa = SlidingWindowSpec(block_size=384, num_kv_heads=1, head_size=8, dtype=torch.float32, sliding_window=4096)
+    specs = (target, state, draft_full, draft_swa)
+    groups = [KVCacheGroupSpec([str(i)], spec) for i, spec in enumerate(specs)]
+    config = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
+    config.dflash_310p_prefix_align = True
+    coordinator = AscendHybridKVCacheCoordinator(
+        kv_cache_config=config,
+        max_model_len=4096,
+        use_eagle=True,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        pcp_world_size=1,
+        hash_block_size=384,
+        scheduler_block_size=768,
+    )
+    assert coordinator._cache_hit_alignment_tokens == 768
+    hashes = [BlockHash(bytes([i])) for i in range(4)]
+    pool = coordinator.block_pool
+    for group_id, spec in enumerate(specs):
+        stride = spec.block_size // 384
+        for index in range(stride - 1, len(hashes), stride):
+            (block,) = pool.get_new_blocks(1)
+            key = make_block_hash_with_group_id(hashes[index], group_id)
+            block.set_block_hash(key, num_tokens=spec.block_size)
+            pool.cached_block_hash_to_block.insert(key, block)
+    blocks, hit, _ = coordinator.find_longest_cache_hit(hashes, 1600)
+    assert hit == 1536
+    assert [len(group) for group in blocks] == [2, 2, 4, 4]
+    assert blocks[1][0].is_null and not blocks[1][1].is_null
+
+    state_manager = coordinator.single_type_managers[1]
+    for request_id in ("warm-a", "warm-b"):
+        state_manager.add_local_computed_blocks(request_id, blocks[1], hit, 0)
+        state_manager.allocate_new_blocks(request_id, hit + 32, hit + 32)
+        assert state_manager.last_state_block_idx[request_id] == 1
+        assert state_manager.req_to_blocks[request_id][1] is blocks[1][1]
+    first = state_manager.req_to_blocks["warm-a"][2]
+    second = state_manager.req_to_blocks["warm-b"][2]
+    assert len({first.block_id, second.block_id, blocks[1][1].block_id}) == 3
+
+    # A target-only cache hit must shrink if either drafter group lacks a page.
+    pool.cached_block_hash_to_block.pop(make_block_hash_with_group_id(hashes[3], 3), blocks[3][-1].block_id)
+    _, hit, _ = coordinator.find_longest_cache_hit(hashes, 1600)
+    assert hit == 768
 
 
 def test_explicit_eagle_group_marker_takes_precedence(monkeypatch):

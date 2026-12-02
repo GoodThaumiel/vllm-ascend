@@ -46,6 +46,7 @@ def run_request(
         choice = result["choices"][0]
         ids = choice.get("token_ids")
         usage = result.get("usage", {})
+        prompt_details = usage.get("prompt_tokens_details") or {}
         if not isinstance(ids, list) or not ids:
             raise ValueError("completion lacks nonempty token_ids")
         if usage.get("completion_tokens") != len(ids):
@@ -56,6 +57,7 @@ def run_request(
             "token_ids": ids,
             "text": choice.get("text", ""),
             "usage": usage,
+            "cached_tokens": prompt_details.get("cached_tokens"),
         }
         if logprobs:
             row["logprobs"] = choice.get("logprobs")
@@ -136,11 +138,16 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--logprobs", type=int, default=0, help="Top candidates per token for numerical triage")
     parser.add_argument("--compare", type=Path, help="Baseline JSON from the same prompt and request count")
+    parser.add_argument("--warmup-prompt-file", type=Path, help="Send one request before the measured workload")
+    parser.add_argument("--warmup-max-tokens", type=int, default=16)
+    parser.add_argument("--min-cached-tokens", type=int, help="Require this prefix hit length per measured request")
     args = parser.parse_args()
     if args.concurrency < 1 or args.repetitions < 1 or args.max_tokens < 1 or args.timeout <= 0 or args.logprobs < 0:
         parser.error("concurrency, repetitions, max-tokens and timeout must be positive")
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
+    if args.warmup_max_tokens < 1 or (args.min_cached_tokens is not None and args.min_cached_tokens < 0):
+        parser.error("warmup-max-tokens must be positive and min-cached-tokens must be nonnegative")
     if not args.url.startswith("http://127.0.0.1:") and not args.url.startswith("http://localhost:"):
         parser.error("only a local vllm serve URL is accepted")
     if args.prompts_jsonl is not None:
@@ -167,6 +174,19 @@ def main() -> int:
         parser.error(f"server is not ready: {exc}")
     if args.model not in {item.get("id") for item in models.get("data", [])}:
         parser.error(f"served model {args.model!r} is absent from /v1/models")
+
+    warmup = None
+    if args.warmup_prompt_file is not None:
+        try:
+            warmup_prompt = args.warmup_prompt_file.read_text()
+        except OSError as exc:
+            parser.error(str(exc))
+        if not warmup_prompt.strip():
+            parser.error("warmup prompt file is empty")
+        warmup = run_request(args.url, args.model, warmup_prompt, args.warmup_max_tokens, 42, args.timeout)
+        if warmup["status"] != "PASSED":
+            parser.error(f"warmup request failed: {warmup['error']}")
+        warmup = {key: warmup[key] for key in ("status", "latency_s", "usage")}
 
     stop_polling = threading.Event()
     waiting_samples: list[float] = []
@@ -219,8 +239,15 @@ def main() -> int:
             i for i, (old, new) in enumerate(zip(expected, results)) if old.get("token_ids") != new.get("token_ids")
         ]
         divergences = [{"request_index": i, **first_divergence(expected[i], results[i])} for i in mismatches]
+    prefix_cache_misses = [
+        i
+        for i, row in enumerate(results)
+        if args.min_cached_tokens is not None
+        and (row.get("cached_tokens") is None or row["cached_tokens"] < args.min_cached_tokens)
+    ]
+    passed = all(row.get("status") == "PASSED" for row in results) and not mismatches and not prefix_cache_misses
     report = {
-        "status": "PASSED" if all(row.get("status") == "PASSED" for row in results) and not mismatches else "FAILED",
+        "status": "PASSED" if passed else "FAILED",
         "model": args.model,
         "concurrency": args.concurrency,
         "repetitions": args.repetitions,
@@ -233,6 +260,11 @@ def main() -> int:
         "first_divergences": divergences,
         "results": results,
     }
+    if warmup is not None:
+        report["warmup"] = warmup
+    if args.min_cached_tokens is not None:
+        report["min_cached_tokens"] = args.min_cached_tokens
+        report["prefix_cache_misses"] = prefix_cache_misses
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     args.output.with_suffix(".metrics.before.txt").write_text(before)
     args.output.with_suffix(".metrics.after.txt").write_text(after)

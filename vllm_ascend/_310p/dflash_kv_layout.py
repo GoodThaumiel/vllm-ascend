@@ -11,7 +11,7 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
 from vllm_ascend import envs
-from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS
+from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
 
 
 def dflash_shared_kv_enabled(config) -> bool:
@@ -25,7 +25,7 @@ def dflash_shared_kv_enabled(config) -> bool:
         and config.parallel_config.tensor_parallel_size == 2
         and config.parallel_config.pipeline_parallel_size == 1
         and config.model_config.original_max_model_len != -1
-        and not config.cache_config.enable_prefix_caching
+        and (not config.cache_config.enable_prefix_caching or dflash_prefix_align_enabled(spec, config.cache_config))
         and config.kv_transfer_config is None
     )
 
@@ -65,7 +65,13 @@ def dflash_shared_kv_layout(config, groups) -> DFlashSharedKV | None:
     ):
         return None
     state_spec = next(iter(state_specs))
-    if state_spec.mamba_cache_mode != "none":
+    if state_spec.mamba_cache_mode not in ("none", "align"):
+        return None
+    if state_spec.mamba_cache_mode == "align" and (
+        not dflash_prefix_align_enabled(config.speculative_config, config.cache_config)
+        or state_spec.block_size != config.cache_config.block_size
+        or any(state_spec.block_size % group.kv_cache_spec.block_size for group in attention_groups)
+    ):
         return None
     state_slots = {name: slot for group in state_groups for slot, name in enumerate(group.layer_names)}
     attention_slots = {name: slot for group in attention_groups for slot, name in enumerate(group.layer_names)}
@@ -75,13 +81,16 @@ def dflash_shared_kv_layout(config, groups) -> DFlashSharedKV | None:
     return DFlashSharedKV(state_slots, attention_slots, physical_bytes)
 
 
+def _blocks_per_request(spec, length: int) -> int:
+    if isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
+        return 2 + spec.num_speculative_blocks + spec.num_prefill_checkpoint_blocks
+    if isinstance(spec, SlidingWindowSpec):
+        return cdiv(min(length, spec.sliding_window + spec.block_size - 1), spec.block_size)
+    return cdiv(length, spec.block_size) + getattr(spec, "num_speculative_blocks", 0)
+
+
 def dflash_blocks_per_request(groups, length: int) -> int:
-    return sum(
-        cdiv(min(length, spec.sliding_window + spec.block_size - 1), spec.block_size)
-        if isinstance(spec, SlidingWindowSpec)
-        else cdiv(length, spec.block_size) + getattr(spec, "num_speculative_blocks", 0)
-        for spec in (group.kv_cache_spec for group in groups)
-    )
+    return sum(_blocks_per_request(group.kv_cache_spec, length) for group in groups)
 
 
 def make_dflash_shared_kv_groups(config, specs) -> list[KVCacheGroupSpec] | None:
@@ -107,7 +116,11 @@ def make_dflash_shared_kv_groups(config, specs) -> list[KVCacheGroupSpec] | None
         return None
     state_spec, state_names = next(iter(state.items()))
     target_spec, target_names = next(iter(target.items()))
-    if state_spec.mamba_cache_mode != "none" or config.model_config.max_model_len > state_spec.block_size:
+    align = dflash_prefix_align_enabled(config.speculative_config, config.cache_config)
+    if align:
+        if state_spec.mamba_cache_mode != "align" or state_spec.block_size != target_spec.block_size:
+            return None
+    elif state_spec.mamba_cache_mode != "none" or config.model_config.max_model_len > state_spec.block_size:
         return None
 
     # Pages from different groups can alias only if an ID has the same byte
@@ -124,12 +137,14 @@ def make_dflash_shared_kv_groups(config, specs) -> list[KVCacheGroupSpec] | None
         spec: replace(spec, block_size=attention_page // size, page_size_padded=planner_page)
         for spec, size in bytes_per_token.items()
     }
+    if align and any(state_spec.block_size % spec.block_size for spec in normalized.values()):
+        return None
     state_spec = replace(state_spec, page_size_padded=planner_page)
     draft_groups = [KVCacheGroupSpec(names, normalized[spec]) for spec, names in draft.items()]
     length = config.model_config.max_model_len
     draft_blocks = dflash_blocks_per_request(draft_groups, length)
     draft_width = max(len(names) for names in draft.values())
-    state_blocks = 1 + state_spec.num_speculative_blocks
+    state_blocks = _blocks_per_request(state_spec, length)
     target_blocks = cdiv(length, normalized[target_spec].block_size)
 
     # v24 reuses equal-sized slots across groups. More groups reduce backing

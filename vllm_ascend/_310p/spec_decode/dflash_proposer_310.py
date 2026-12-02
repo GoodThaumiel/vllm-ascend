@@ -18,6 +18,8 @@ from vllm_ascend._310p.dflash_config import (
     DFLASH_MAX_DRAFT_TOKENS,
     DFLASH_MRV1_LOADING,
     DFLASH_QUERY_DMA_LANES,
+    dflash_prefix_align_enabled,
+    draft_context_slots,
     pack_query_lanes,
     retained_page_range,
     usable_decode_sizes,
@@ -84,6 +86,16 @@ class AscendDFlashProposer310(AscendDflashProposer):
         parallel = vllm_config.parallel_config
         cache = vllm_config.cache_config
         mode = vllm_config.compilation_config.cudagraph_mode
+        self.store_context_on_skip = dflash_prefix_align_enabled(spec, cache)
+        if cache.enable_prefix_caching and not self.store_context_on_skip:
+            raise ValueError("310P DFlash prefix caching requires --mamba-cache-mode align")
+        if self.store_context_on_skip and (
+            not vllm_config.scheduler_config.enable_chunked_prefill
+            or self.max_model_len > spec.draft_model_config.max_model_len
+        ):
+            raise ValueError(
+                "310P DFlash prefix caching requires chunked prefill and a drafter covering the target model length"
+            )
         if (
             not 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS
             or spec.draft_sample_method != "greedy"
@@ -98,7 +110,6 @@ class AscendDFlashProposer310(AscendDflashProposer):
             or self.uses_mrope
             or self.use_async_scheduling
             or self.dynamic_spec is not None
-            or cache.enable_prefix_caching
             or self.dtype != torch.float16
             or cache.use_replayssm
             or mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
@@ -316,6 +327,48 @@ class AscendDFlashProposer310(AscendDflashProposer):
         for target, source in zip(rope_tables, self._rope.tables(self.positions[:total], self.dtype)):
             target.copy_(source)
 
+    def _store_context(self, hidden_states, positions, slots):
+        context = self.model.combine_hidden_states(hidden_states)
+        with set_ascend_forward_context(
+            None, self.vllm_config, num_tokens=context.shape[0], is_draft_model=True, skip_compiled=True
+        ):
+            self.model.precompute_and_store_context_kv(context, positions, slots)
+
+    def _store_context_without_drafting(self, cad, positions, rejected, hidden_states):
+        # At the length limit there may be no allocated query pages. Only
+        # resolve slots for target tokens already evaluated in this forward.
+        host_positions = (positions[0] if positions.ndim == 2 else positions).cpu()
+        rows = cad.num_reqs
+        count = host_positions.numel()
+        offsets = cad.query_start_loc_cpu[: rows + 1].to(torch.int64)
+        validate_packed_context(offsets.tolist(), rows, count)
+        token_indices = torch.arange(count)
+        row_indices = torch.bucketize(token_indices, offsets[1:], right=True)
+        ends = offsets[1:]
+        if rejected is not None:
+            rejected = rejected[:rows].cpu()
+            if torch.any((rejected < 0) | (rejected > offsets.diff())):
+                raise RuntimeError("310P DFlash rejected context length is outside the evaluated span")
+            ends = ends - rejected
+        live = token_indices < ends[row_indices]
+        group_slots = []
+        for group, table in zip(self._groups, self._host_tables(rows)):
+            slots = draft_context_slots(
+                host_positions,
+                row_indices,
+                live,
+                table,
+                page_size=group.page_size,
+                page_count=group.page_count,
+                null_pages=group.null_pages,
+            )
+            group_slots.append(slots.to(self.device))
+        self._store_context(
+            hidden_states,
+            host_positions.to(self.device),
+            [group_slots[index] for index in self._layer_group_indices],
+        )
+
     def _run_merged_draft(self, num_input_tokens):
         return self.model(
             input_ids=self.input_ids[:num_input_tokens],
@@ -356,9 +409,15 @@ class AscendDFlashProposer310(AscendDflashProposer):
         target_model_batch_desc,
         sampling_metadata,
         num_rejected_tokens_gpu=None,
+        context_only=False,
         **kwargs,
     ):
         self._last_draft_probs = None
+        if self.store_context_on_skip and (context_only or num_speculative_tokens == 0):
+            self._store_context_without_drafting(
+                common_attn_metadata, target_positions, num_rejected_tokens_gpu, target_hidden_states
+            )
+            return torch.empty((common_attn_metadata.num_reqs, 0), dtype=torch.long, device=self.device)
         if num_speculative_tokens == 0:
             return torch.empty((common_attn_metadata.num_reqs, 0), dtype=torch.long, device=self.device)
         if num_speculative_tokens != self.num_speculative_tokens:
@@ -381,11 +440,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
         context_positions = self._context_out[0, 0, :count]
         context_slots = [self._context_out[index, 1, :count] for index in self._layer_group_indices]
         self.runner._trace_dflash("draft_context_kv_begin")
-        context = self.model.combine_hidden_states(target_hidden_states)
-        with set_ascend_forward_context(
-            None, self.vllm_config, num_tokens=count, is_draft_model=True, skip_compiled=True
-        ):
-            self.model.precompute_and_store_context_kv(context, context_positions, context_slots)
+        self._store_context(target_hidden_states, context_positions, context_slots)
         self.runner._trace_dflash("draft_context_kv_enqueued")
         self.runner._trace_dflash("draft_stage_begin")
         self._stage(prepared, tables)

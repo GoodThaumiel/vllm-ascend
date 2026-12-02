@@ -48,6 +48,7 @@ from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_ascend import envs as ascend_envs
 from vllm_ascend._310p.block_table import MultiGroupBlockTable as MultiGroupBlockTable310
+from vllm_ascend._310p.dflash_config import dflash_prefix_align_enabled
 from vllm_ascend._310p.dflash_kv_layout import dflash_blocks_per_request, dflash_shared_kv_layout
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_dflash_private_page_bytes, get_310p_shared_cache_slots
@@ -125,10 +126,14 @@ class NPUModelRunner310(NPUModelRunner):
                 or self.speculative_config.method not in ("mtp", "dflash")
                 or not 1 <= self.num_spec_tokens <= 7
                 or self.parallel_config.tensor_parallel_size != 2
-                or self.cache_config.mamba_cache_mode != "none"
+                or (
+                    self.cache_config.mamba_cache_mode != "none"
+                    and not dflash_prefix_align_enabled(self.speculative_config, self.cache_config)
+                )
             ):
                 raise ValueError(
-                    "310P grouped RGDR requires TP2, MTP or DFlash with K=1–7, and --mamba-cache-mode none"
+                    "310P grouped RGDR requires TP2 and MTP or DFlash with K=1–7. "
+                    "Use --mamba-cache-mode none, or align with DFlash prefix caching."
                 )
             library = Path(grouped_library).expanduser()
             if not library.is_absolute() or not library.is_file():

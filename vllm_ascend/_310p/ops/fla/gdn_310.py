@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend import envs as ascend_envs
+from vllm_ascend._310p.dflash_config import dflash_prefix_align_enabled
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
@@ -297,12 +298,14 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
         activation_num = 1 if self.activation else 0
-        # Without prefix sharing the scheduler supplies a distinct state slot
-        # per packed request. Only the eager non-spec prefill slice uses it.
+        # At a whole-block DFlash prefix hit, align preprocessing copies the
+        # shared checkpoint to a private running slot before the forward.
         prefill_updates = (
             attn_metadata.num_prefills > 0
-            and self.cache_config.mamba_cache_mode == "none"
-            and not self.cache_config.enable_prefix_caching
+            and (
+                (self.cache_config.mamba_cache_mode == "none" and not self.cache_config.enable_prefix_caching)
+                or dflash_prefix_align_enabled(self.speculative_config, self.cache_config)
+            )
             and not _EXTRA_CTX.capturing
         )
 
