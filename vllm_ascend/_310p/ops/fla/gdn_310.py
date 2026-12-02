@@ -28,6 +28,7 @@ from vllm_ascend import envs as ascend_envs
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
+from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkpoint
 from vllm_ascend._310p.ops.replayssm_sd import replayssm_sd_310p_decode
 from vllm_ascend._310p.ops.replayssm_sd_trace import active_trace
 from vllm_ascend._310p.ops.rgdr_grouped import grouped_rgdr_launch_config
@@ -296,6 +297,14 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
         activation_num = 1 if self.activation else 0
+        # Without prefix sharing the scheduler supplies a distinct state slot
+        # per packed request. Only the eager non-spec prefill slice uses it.
+        prefill_updates = (
+            attn_metadata.num_prefills > 0
+            and self.cache_config.mamba_cache_mode == "none"
+            and not self.cache_config.enable_prefix_caching
+            and not _EXTRA_CTX.capturing
+        )
 
         # 1.1: Process the multi-query part
         if spec_sequence_masks is not None:
@@ -333,19 +342,32 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
             if mixed_qkv_non_spec is not None:
-                mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(
-                    mixed_qkv_non_spec,
-                    conv_weights,
-                    bias=self.conv1d.bias,
-                    conv_states=conv_state,
-                    query_start_loc=non_spec_query_start_loc,
-                    cache_indices=non_spec_state_indices_tensor,
-                    initial_state_mode=has_initial_state,
-                    num_accepted_tokens=None,
-                    activation_mode=activation_num,
-                    pad_slot_id=PAD_SLOT_ID,
-                    run_mode=0,
-                )
+                tiled_out = None
+                if prefill_updates and self.activation in ("silu", "swish") and self.conv1d.bias is None:
+                    tiled_out = prefill_conv(
+                        mixed_qkv_non_spec,
+                        conv_weights,
+                        conv_state,
+                        non_spec_query_start_loc,
+                        non_spec_state_indices_tensor,
+                        has_initial_state,
+                    )
+                if tiled_out is not None:
+                    mixed_qkv_non_spec = tiled_out
+                else:
+                    mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(
+                        mixed_qkv_non_spec,
+                        conv_weights,
+                        bias=self.conv1d.bias,
+                        conv_states=conv_state,
+                        query_start_loc=non_spec_query_start_loc,
+                        cache_indices=non_spec_state_indices_tensor,
+                        initial_state_mode=has_initial_state,
+                        num_accepted_tokens=None,
+                        activation_mode=activation_num,
+                        pad_slot_id=PAD_SLOT_ID,
+                        run_mode=0,
+                    )
         elif attn_metadata.num_decodes > 0:
             num_decodes = attn_metadata.num_decodes
             mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(
@@ -440,7 +462,9 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
 
                 # Init cache
                 checkpoint = last_recurrent_state.to(ssm_state.dtype)
-                ssm_state[non_spec_state_indices_tensor] = checkpoint
+                store_prefill_checkpoint(
+                    ssm_state, non_spec_state_indices_tensor, checkpoint, allow_index_copy=prefill_updates
+                )
                 trace = active_trace()
                 if trace is not None:
                     trace.layer(self.prefix, gdn_out=core_attn_out_non_spec.squeeze(0), state_after=checkpoint)

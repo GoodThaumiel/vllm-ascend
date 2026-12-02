@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ATen/ops/empty_like.h>
+#include <acl/acl.h>
+#include <tiling/platform/platform_ascendc.h>
+#include <torch/library.h>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+
+#include <algorithm>
+
+#include "aclrtlaunch_prefill_310p_conv_tile32.h"
+
+namespace {
+at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
+               const at::Tensor& slots, const at::Tensor& hasState)
+{
+    TORCH_CHECK(x.dim() == 2 && x.size(1) % 256 == 0 && x.size(1) <= 8192 && x.size(0) <= 16384,
+                "310P prefill Conv expects [tokens, channels] with channels divisible by 256");
+    TORCH_CHECK(x.size(0) > 0 && x.size(1) > 0, "310P prefill Conv requires nonempty input");
+    const auto channels = x.size(1);
+    const auto batch = slots.numel();
+    TORCH_CHECK(batch > 0 && batch <= 128 && weight.sizes() == at::IntArrayRef({4, channels}),
+                "310P prefill Conv expects width four and between 1 and 128 sequences");
+    TORCH_CHECK(state.dim() == 3 && state.size(1) >= 3 && state.size(2) == channels,
+                "310P prefill Conv expects [slots, history >= 3, channels]");
+    TORCH_CHECK(slots.dim() == 1 && offsets.sizes() == at::IntArrayRef({batch + 1}) && hasState.sizes() == slots.sizes(),
+                "310P prefill Conv expects packed offsets and per-sequence slots and state masks");
+    for (const auto& tensor : {x, weight, state, offsets, slots, hasState}) {
+        TORCH_CHECK(tensor.device() == x.device() && tensor.is_contiguous(),
+                    "310P prefill Conv inputs must be contiguous and on the same device");
+    }
+    for (const auto& tensor : {x, weight, state}) {
+        TORCH_CHECK(tensor.storage_offset() % 16 == 0, "310P prefill Conv requires aligned FP16 views");
+    }
+    TORCH_CHECK(x.scalar_type() == at::kHalf && weight.scalar_type() == at::kHalf &&
+                    state.scalar_type() == at::kHalf && offsets.scalar_type() == at::kInt &&
+                    slots.scalar_type() == at::kInt && hasState.scalar_type() == at::kInt,
+                "310P prefill Conv expects FP16 data and INT32 metadata");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    TORCH_CHECK(platform != nullptr && platform->GetCoreNumAiv() > 0, "could not query Vector cores");
+    const auto cores = std::min<uint32_t>(platform->GetCoreNumAiv(), batch * (channels / 256));
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    auto y = at::empty_like(x);
+    const auto status = aclrtlaunch_prefill_310p_conv_tile32(cores, stream, x.data_ptr(), weight.data_ptr(),
+        state.data_ptr(), offsets.data_ptr(), slots.data_ptr(), hasState.data_ptr(), y.data_ptr(), channels,
+        batch, state.size(1), x.size(0), state.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "310P prefill Conv launch failed: ", status);
+    return y;
+}
+}
+
+TORCH_LIBRARY(prefill_310p_conv, m) {
+    m.def("conv_tile32(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots, Tensor has_state) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(prefill_310p_conv, PrivateUse1, m) {
+    m.impl("conv_tile32", &run);
+}

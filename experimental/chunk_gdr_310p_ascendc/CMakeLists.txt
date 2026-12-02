@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(SOC_VERSION "Ascend310P3" CACHE STRING "AscendC compiler SoC")
 set(ASCEND_CANN_PACKAGE_PATH "/usr/local/Ascend/cann-9.2.1" CACHE PATH "CANN root")
+option(REPLAYSSM_WY_PAIRED "Solve the WY right-hand sides together in FP32" OFF)
+option(REPLAYSSM_BUILD_PREFILL_CONV "Build the tiled 310P prefill convolution" OFF)
 if(NOT SOC_VERSION MATCHES "^[Aa]scend310[Pp]3$")
   message(FATAL_ERROR "Compute WY targets Ascend310P3")
 endif()
@@ -18,6 +20,9 @@ include("${ASCENDC_CMAKE}")
 ascendc_library(replayssm_310p_compute_wy_kernel SHARED
   kernels/replayssm_310p_compute_wy.cpp)
 ascendc_compile_definitions(replayssm_310p_compute_wy_kernel PRIVATE HAVE_WORKSPACE HAVE_TILING)
+if(REPLAYSSM_WY_PAIRED)
+  ascendc_compile_definitions(replayssm_310p_compute_wy_kernel PRIVATE REPLAYSSM_WY_PAIRED)
+endif()
 ascendc_compile_options(replayssm_310p_compute_wy_kernel PRIVATE --cce-auto-sync=off)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -40,34 +45,43 @@ find_library(REGISTER_LIB register PATHS ${cann_lib_paths} NO_DEFAULT_PATH REQUI
 find_library(ASCENDALOG_LIB ascendalog PATHS ${cann_lib_paths} NO_DEFAULT_PATH REQUIRED)
 separate_arguments(torch_cxx_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 
-add_library(replayssm_310p_compute_wy SHARED binding.cpp)
-add_dependencies(replayssm_310p_compute_wy replayssm_310p_compute_wy_kernel)
-target_include_directories(replayssm_310p_compute_wy PRIVATE
-  "${CMAKE_CURRENT_BINARY_DIR}/include"
-  "${CMAKE_CURRENT_BINARY_DIR}/include/replayssm_310p_compute_wy_kernel"
-  "${ASCEND_CANN_PACKAGE_PATH}/include"
-  "${cann_arch_root}/include"
-  "${cann_arch_root}/ascendc/include"
-  "${cann_arch_root}/ascendc/include/highlevel_api"
-  "${cann_arch_root}/ascendc/include/highlevel_api/lib"
-  "${cann_arch_root}/ascendc/include/highlevel_api/impl"
-  "${cann_arch_root}/ascendc/include/highlevel_api/tiling"
-  "${torch_npu_root}/include"
-  "${torch_npu_root}/.."
-  ${TORCH_INCLUDE_DIRS})
-target_compile_options(replayssm_310p_compute_wy PRIVATE ${torch_cxx_flags})
-target_link_libraries(replayssm_310p_compute_wy PRIVATE
-  replayssm_310p_compute_wy_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}"
-  "${TILING_API_LIB}" "${PLATFORM_LIB}" "${REGISTER_LIB}" "${ASCENDALOG_LIB}")
-set_target_properties(replayssm_310p_compute_wy PROPERTIES
-  # CANN places the kernel in build/lib. Keep the Torch library at build/.
-  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:>"
-  BUILD_RPATH "$ORIGIN/lib"
-  INSTALL_RPATH "$ORIGIN/lib"
-  BUILD_RPATH_USE_ORIGIN TRUE
-  SKIP_BUILD_RPATH FALSE
-  BUILD_WITH_INSTALL_RPATH FALSE)
-# Emit the kernel search path even if CANN or the build cache sets CMAKE_SKIP_RPATH.
-target_link_options(replayssm_310p_compute_wy PRIVATE
-  "LINKER:--enable-new-dtags"
-  "LINKER:-rpath,$ORIGIN/lib")
+function(add_prefill_torch_library target binding)
+  add_library(${target} SHARED "${binding}")
+  add_dependencies(${target} ${target}_kernel)
+  target_include_directories(${target} PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/include/${target}_kernel"
+    "${ASCEND_CANN_PACKAGE_PATH}/include"
+    "${cann_arch_root}/include"
+    "${cann_arch_root}/ascendc/include"
+    "${cann_arch_root}/ascendc/include/highlevel_api"
+    "${cann_arch_root}/ascendc/include/highlevel_api/lib"
+    "${cann_arch_root}/ascendc/include/highlevel_api/impl"
+    "${cann_arch_root}/ascendc/include/highlevel_api/tiling"
+    "${torch_npu_root}/include"
+    "${torch_npu_root}/.."
+    ${TORCH_INCLUDE_DIRS})
+  target_compile_options(${target} PRIVATE ${torch_cxx_flags})
+  target_link_libraries(${target} PRIVATE
+    ${target}_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}"
+    "${TILING_API_LIB}" "${PLATFORM_LIB}" "${REGISTER_LIB}" "${ASCENDALOG_LIB}")
+  set_target_properties(${target} PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:>"
+    BUILD_RPATH "$ORIGIN/lib;$ORIGIN"
+    INSTALL_RPATH "$ORIGIN/lib;$ORIGIN"
+    BUILD_RPATH_USE_ORIGIN TRUE
+    SKIP_BUILD_RPATH FALSE
+    BUILD_WITH_INSTALL_RPATH FALSE)
+  # Emit the kernel search path even if CANN or the build cache sets CMAKE_SKIP_RPATH.
+  target_link_options(${target} PRIVATE
+    "LINKER:--enable-new-dtags"
+    "LINKER:-rpath,$ORIGIN/lib:$ORIGIN")
+endfunction()
+
+add_prefill_torch_library(replayssm_310p_compute_wy binding.cpp)
+
+if(REPLAYSSM_BUILD_PREFILL_CONV)
+  ascendc_library(prefill_310p_conv_kernel SHARED conv_kernel.cpp)
+  ascendc_compile_options(prefill_310p_conv_kernel PRIVATE --cce-auto-sync=off)
+  add_prefill_torch_library(prefill_310p_conv conv_binding.cpp)
+endif()

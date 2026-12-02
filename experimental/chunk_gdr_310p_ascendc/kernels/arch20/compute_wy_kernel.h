@@ -126,6 +126,9 @@ class KernelComputeWy {
       pipe_->InitBuffer(halfBuf_, halfBytes);
     }
     pipe_->InitBuffer(rhsBuf_, FIXED_CHUNK_SIZE * maxAlign * sizeof(float));
+#ifdef REPLAYSSM_WY_PAIRED
+    pipe_->InitBuffer(pairedRhsBuf_, FIXED_CHUNK_SIZE * maxAlign * sizeof(float));
+#endif
     // Dedicated output staging: W/U casts land here so their MTE3 stores drain
     // underneath the next phase instead of serializing on halfBuf_.
     pipe_->InitBuffer(storeBuf_, FIXED_CHUNK_SIZE * maxAlign * sizeof(half));
@@ -626,6 +629,34 @@ class KernelComputeWy {
     }
   }
 
+#ifdef REPLAYSSM_WY_PAIRED
+  __aicore__ inline void SolvePair(
+      const LocalTensor<float> matrix, LocalTensor<float> w, LocalTensor<float> u,
+      LocalTensor<float> coefficients, LocalTensor<float> broadcast) {
+    const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(alignK_ / FLOAT_PER_BLOCK), 0, 1};
+    const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(alignV_ / FLOAT_PER_BLOCK), 0, 1};
+    for (uint32_t col = 0; col + 1 < FIXED_CHUNK_SIZE; ++col) {
+      Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>(),
+             col * static_cast<uint32_t>(sizeof(float)), FIXED_CHUNK_SIZE);
+      PipeBarrier<PIPE_V>();
+      Brcb(broadcast, coefficients, FIXED_CHUNK_SIZE / FLOAT_PER_BLOCK,
+           {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
+      PipeBarrier<PIPE_V>();
+      auto scales = broadcast[(col + 1) * FLOAT_PER_BLOCK];
+      const uint8_t rows = static_cast<uint8_t>(FIXED_CHUNK_SIZE - col - 1);
+      for (uint32_t offset = 0; offset < kHeadDim_; offset += FLOAT_VEC_LEN) {
+        MulAddDst(w[(col + 1) * alignK_ + offset], w[col * alignK_ + offset],
+                  scales, static_cast<uint64_t>(FLOAT_VEC_LEN), rows, wParams);
+      }
+      for (uint32_t offset = 0; offset < vHeadDim_; offset += FLOAT_VEC_LEN) {
+        MulAddDst(u[(col + 1) * alignV_ + offset], u[col * alignV_ + offset],
+                  scales, static_cast<uint64_t>(FLOAT_VEC_LEN), rows, uParams);
+      }
+      PipeBarrier<PIPE_V>();
+    }
+  }
+#endif
+
   __aicore__ inline void ProcessOneTask(uint32_t b, uint32_t kHeadIdx, uint32_t vHeadIdx, uint32_t chunkIdx) {
     const uint32_t tokenStart = chunkIdx * FIXED_CHUNK_SIZE;
     if (tokenStart + FIXED_CHUNK_SIZE > seqlen_ || kHeadIdx >= kNumHead_ || vHeadIdx >= vNumHead_) {
@@ -682,6 +713,25 @@ class KernelComputeWy {
 
     // Pass-1 RHS: rhs already holds βK; apply γ = exp(a) in place → W RHS.
     BroadcastMulRowsFloat(rhs, rhs, expGLocal, scratch, FIXED_CHUNK_SIZE, kHeadDim_, alignK_, alignK_);
+#ifdef REPLAYSSM_WY_PAIRED
+    auto u = pairedRhsBuf_.Get<float>();
+    SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+    LoadBthdChunk(vGm_, halfLocal, b, tokenStart, vHeadIdx, vNumHead_, vHeadDim_, alignV_);
+    SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+    Cast(u, halfLocal, RoundMode::CAST_NONE, chunkVElems_);
+    PipeBarrier<PIPE_V>();
+    BroadcastMulRowsFloat(u, u, betaLocal, scratch, FIXED_CHUNK_SIZE, vHeadDim_, alignV_, alignV_);
+    SolvePair(attnLocal, rhs, u, expGLocal, scratch);
+
+    auto store = storeBuf_.Get<half>();
+    Cast(store, rhs, RoundMode::CAST_NONE, chunkKElems_);
+    SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    StoreBhtdChunk(wKernelGm_, store, b, vHeadIdx, tokenStart, vNumHead_, kHeadDim_, alignK_);
+    SyncEvent<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+    Cast(store, u, RoundMode::CAST_NONE, chunkVElems_);
+    SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    StoreBhtdChunk(uKernelGm_, store, b, vHeadIdx, tokenStart, vNumHead_, vHeadDim_, alignV_);
+#else
     // expGLocal is dead after γ was applied and can hold the 64 row sums;
     // betaLocal must survive for the pass-2 βV product.
     const bool useFp32ForwardSubstitution =
@@ -731,6 +781,7 @@ class KernelComputeWy {
       SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
       StoreBhtdChunk(uKernelGm_, storeLocal, b, vHeadIdx, tokenStart, vNumHead_, vHeadDim_, alignV_);
     }
+#endif
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
 
     if ((vHeadIdx % headGroups_) == 0) {
@@ -741,6 +792,9 @@ class KernelComputeWy {
 
   TPipe* pipe_{nullptr};
   bool valid_{false};
+#ifdef REPLAYSSM_WY_PAIRED
+  TBuf<TPosition::VECCALC> pairedRhsBuf_;
+#endif
   uint32_t batch_{0}, seqlen_{0}, kNumHead_{0}, vNumHead_{0}, kHeadDim_{0}, vHeadDim_{0};
   uint32_t chunkSize_{0}, numChunks_{0}, headGroups_{0}, alignK_{0}, alignV_{0}, chunkKElems_{0}, chunkVElems_{0};
   uint32_t maxAlign_{0};

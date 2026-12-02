@@ -95,6 +95,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Absolute path to the experimental 310P MRv1 prefill compute WY Torch library.
     # Unset uses Torch WY. The path is local and is not sensitive.
     "VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY"),
+    # Absolute path to the optional tiled 310P3 prefill Conv1d Torch library.
+    # Default: unset (native convolution). The local path is not sensitive.
+    "VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY"),
+    # Use index_copy_ for FP16 GDN prefill checkpoint writeback on 310P3.
+    # Default: 0. Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_310P_PREFILL_GDN_CKPT_INDEX_COPY": lambda: _strict_binary_env(
+        "VLLM_ASCEND_310P_PREFILL_GDN_CKPT_INDEX_COPY"
+    ),
     # Optional 310P3 prefill GMM Torch extension path (default unset, non-sensitive).
     "VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY"),
     # Quantize W8A8 GMM1 tokens before top-8 expansion on 310P3 (0/1, default 0, non-sensitive).
