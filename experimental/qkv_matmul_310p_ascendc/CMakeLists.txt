@@ -7,6 +7,8 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(SOC_VERSION "Ascend310P3" CACHE STRING "AscendC compiler SoC")
 set(ASCEND_CANN_PACKAGE_PATH "/usr/local/Ascend/cann-9.2.1" CACHE PATH "CANN root")
 option(QKV_COMBINE_ND_STORE "Ablate row-wide FP32-to-FP16 output stores" OFF)
+option(QKV_WIDE_PANEL "Use a 192x192 output tile instead of 256x128" OFF)
+option(QKV_CONTIG_A_LOAD "Read contiguous A1 fractals into strided L0A destinations" OFF)
 if(NOT SOC_VERSION MATCHES "^[Aa]scend310[Pp]3$")
   message(FATAL_ERROR "This experiment targets Ascend310P3")
 endif()
@@ -19,6 +21,10 @@ include("${ASCENDC_CMAKE}")
 ascendc_library(qkv_matmul_310p_kernel SHARED qkv_matmul.cpp)
 if(QKV_COMBINE_ND_STORE)
   ascendc_compile_definitions(qkv_matmul_310p_kernel PRIVATE QKV_COMBINE_ND_STORE)
+endif()
+
+if(QKV_CONTIG_A_LOAD)
+  ascendc_compile_definitions(qkv_matmul_310p_kernel PRIVATE QKV_CONTIG_A_LOAD)
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -52,6 +58,10 @@ target_include_directories(qkv_matmul_310p_torch PRIVATE
   "${torch_npu_root}/include"
   "${torch_npu_root}/.."
   ${TORCH_INCLUDE_DIRS})
+if(QKV_WIDE_PANEL)
+  ascendc_compile_definitions(qkv_matmul_310p_kernel PRIVATE QKV_WIDE_PANEL)
+  target_compile_definitions(qkv_matmul_310p_torch PRIVATE QKV_WIDE_PANEL)
+endif()
 target_compile_options(qkv_matmul_310p_torch PRIVATE ${torch_cxx_flags})
 target_link_libraries(qkv_matmul_310p_torch PRIVATE
   qkv_matmul_310p_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}"

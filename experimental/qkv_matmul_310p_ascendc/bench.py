@@ -21,7 +21,7 @@ NZ = 29
 ND = 2
 MAX_ROWS = 8192
 PROFILE_ROWS = (3981, 4001, 4080, 4095, 4096)
-TAIL_ROWS = (1, 15, 16, 17, 255, 256, 257, 3981, 4095, 4096, 8191, 8192)
+TAIL_ROWS = (1, 15, 16, 17, 191, 192, 193, 255, 256, 257, 3981, 4095, 4096, 8191, 8192)
 DEFAULT_LIBRARY = Path(__file__).parent / "build-c921" / "libqkv_matmul_310p_torch.so"
 
 
@@ -94,6 +94,17 @@ def check_error(actual: torch.Tensor, expected: torch.Tensor, name: str) -> dict
     return {"relative_l2": relative_l2, "max_abs": max_abs}
 
 
+def peak_mib(call, device):
+    torch.npu.synchronize()
+    before = torch.npu.memory_allocated(device)
+    torch.npu.reset_peak_memory_stats(device)
+    out = call()
+    torch.npu.synchronize()
+    peak = torch.npu.max_memory_allocated(device) - before
+    del out
+    return peak / (1024 * 1024)
+
+
 def run_perf(call, warmup: int, repeats: int, *, clock: str) -> dict:
     for _ in range(warmup):
         call()
@@ -142,7 +153,10 @@ def native_linear_from_nd(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
 
 
 def run_rows(args: argparse.Namespace, device: torch.device) -> list[dict]:
-    implementations = ("native", "custom") if args.impl == "both" else (args.impl,)
+    implementations = {
+        "both": ("native", "custom"),
+        "compare-online": ("native", "native-from-nd", "custom-from-nd"),
+    }.get(args.impl, (args.impl,))
     fp32_accum = args.accum_dtype == "fp32"
     need_nz = "custom" in implementations or ("native" in implementations and args.native_input_format == "nz")
     generator = torch.Generator().manual_seed(args.seed)
@@ -158,6 +172,7 @@ def run_rows(args: argparse.Namespace, device: torch.device) -> list[dict]:
         native_linear = native_linear_from_nd if args.native_input_format == "nz-from-nd" else F.linear
         calls = {
             "native": partial(native_linear, native_x, weight_nz),
+            "native-from-nd": partial(native_linear_from_nd, x, weight_nz),
             "custom": partial(custom_linear, x_nz, weight_nz, args.cores, fp32_accum, pack=False),
             "custom-from-nd": partial(custom_linear, x, weight_nz, args.cores, fp32_accum, pack=True),
         }
@@ -178,8 +193,10 @@ def run_rows(args: argparse.Namespace, device: torch.device) -> list[dict]:
             case["output_formats"][name] = out_format
             print(f"  {name} output_format={out_format}", flush=True)
             if args.stage == "perf":
+                del out
                 case[name] = run_perf(call, args.warmup, args.repeats, clock=args.clock)
                 if args.clock != "disabled":
+                    case[name]["peak_allocated_mib"] = peak_mib(call, device)
                     case[name]["tflops_p50"] = 2 * rows * K * N / (case[name]["p50_us"] * 1e6)
                 print(json.dumps(case[name]), flush=True)
             else:
@@ -196,6 +213,12 @@ def run_rows(args: argparse.Namespace, device: torch.device) -> list[dict]:
                 ).hexdigest()
             if args.impl == "both":
                 case["custom_vs_native"] = check_error(outputs["custom"], outputs["native"], "custom vs native")
+            if args.impl == "compare-online":
+                baseline_hash = case["native"]["output_sha256"]
+                for name in ("native-from-nd", "custom-from-nd"):
+                    if case[name]["output_sha256"] != baseline_hash:
+                        raise AssertionError(f"{name} M={rows} differs bitwise from native ND")
+                case["online_bitwise_match"] = True
         cases.append(case)
     return cases
 
@@ -204,7 +227,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--stage", choices=("check", "perf"), default="check")
-    parser.add_argument("--impl", choices=("both", "native", "custom", "custom-from-nd"), default="both")
+    parser.add_argument(
+        "--impl", choices=("both", "native", "custom", "custom-from-nd", "compare-online"), default="both"
+    )
     parser.add_argument(
         "--native-input-format",
         choices=("nd", "nz", "nz-from-nd"),
@@ -236,6 +261,8 @@ def main() -> None:
     args = parser.parse_args()
     if min(args.rows) < 1 or max(args.rows) > MAX_ROWS:
         parser.error(f"--rows must be in [1,{MAX_ROWS}]")
+    if args.impl == "compare-online" and args.native_input_format != "nd":
+        parser.error("compare-online uses native ND as the baseline")
     if args.cores < 0 or args.warmup < 0 or args.repeats < 1:
         parser.error("--cores and --warmup must be nonnegative and --repeats must be positive")
     args.clock = "disabled" if args.no_timing else "wall" if args.wall_timing else "npu_event"

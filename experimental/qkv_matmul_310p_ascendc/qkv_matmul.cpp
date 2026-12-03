@@ -41,7 +41,7 @@ public:
 
     __aicore__ inline void Run()
     {
-        // One core owns a disjoint set of 128-column panels of the ND output.
+        // One core owns a disjoint set of column panels of the ND output.
         for (uint32_t tile = GetBlockIdx(); tile < N_TILES; tile += GetBlockNum()) {
             const uint32_t col = tile * TILE_N;
             auto panel = LoadWeightPanel(col);
@@ -87,13 +87,7 @@ private:
 
             auto a = a2_.AllocTensor<half>();
             auto b = b2_.AllocTensor<half>();
-            LoadData2DParams loadA{};
-            loadA.repeatTimes = TILE_K / C0;
-            loadA.srcStride = mBlocks;
-            // A: NZ to ZZ, reorder the outer fractals.
-            for (uint32_t m = 0; m < mBlocks; ++m) {
-                LoadData(a[m * (TILE_K / C0) * FRACTAL], xSlice[m * FRACTAL], loadA);
-            }
+            LoadActivationFractals(a, xSlice, mBlocks);
             // W[N,K] NZ bytes already represent ZN for B=W^T[K,N].
             LoadData2DParams loadB{};
             loadB.repeatTimes = (TILE_K / C0) * (TILE_N / C0);
@@ -112,6 +106,27 @@ private:
         }
         c1_.EnQue(acc);
         StoreTile(row, col, validRows, mBlocks);
+    }
+
+    __aicore__ inline void LoadActivationFractals(LocalTensor<half> a, LocalTensor<half> xSlice, uint16_t mBlocks)
+    {
+        constexpr uint16_t kBlocks = TILE_K / C0;
+        LoadData2DParams load{};
+        // A: preserve the inner fractals and reorder [K0,M0] into [M0,K0].
+#ifdef QKV_CONTIG_A_LOAD
+        load.repeatTimes = mBlocks;
+        load.srcStride = 1;
+        load.dstGap = kBlocks - 1;
+        for (uint32_t k = 0; k < kBlocks; ++k) {
+            LoadData(a[k * FRACTAL], xSlice[k * mBlocks * FRACTAL], load);
+        }
+#else
+        load.repeatTimes = kBlocks;
+        load.srcStride = mBlocks;
+        for (uint32_t m = 0; m < mBlocks; ++m) {
+            LoadData(a[m * kBlocks * FRACTAL], xSlice[m * FRACTAL], load);
+        }
+#endif
     }
 
     __aicore__ inline void StoreTile(uint32_t row, uint32_t col, uint16_t validRows,

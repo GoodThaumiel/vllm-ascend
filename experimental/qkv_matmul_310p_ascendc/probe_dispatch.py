@@ -15,18 +15,7 @@ from vllm_ascend._310p.ops import prefill_qkvz
 from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
-from .bench import ND, NZ, K, N, run_perf
-
-
-def peak_mib(call, device):
-    torch.npu.synchronize()
-    before = torch.npu.memory_allocated(device)
-    torch.npu.reset_peak_memory_stats(device)
-    out = call()
-    torch.npu.synchronize()
-    peak = torch.npu.max_memory_allocated(device) - before
-    del out
-    return peak / (1024 * 1024)
+from .bench import ND, NZ, K, N, peak_mib, run_perf
 
 
 def check_dispatch(method, layer, x, baseline, candidate, device, warmup, repeats):

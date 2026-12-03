@@ -70,3 +70,66 @@ done
 用 `--impl native --native-input-format nz-from-nd` 另外测
 显式转换激活后调用原生的完整路径，与直接 ND 调用和预先手工转好 NZ
 分别对照。输出仍需核对格式、参考精度和指纹。
+
+## 宽权重面板与临时显存
+
+在开启整行写回的基础上，以 `-DQKV_WIDE_PANEL=ON` 对比
+192×192 与 256×128 输出 tile，两者的 K tile 都是 128。192×192
+把列面板从 48 个减至 32 个，满批激活读量约降三分之一。L1 的完整
+权重面板和活跃 A 分片合计 816 KiB，L0A/L0B 各 48 KiB，L0C
+144 KiB，FP32 写回继续使用 216 KiB UB。所有容量由绑定从实际
+设备配置校验。按列并行的 8 核各处理 4 个等宽面板。
+
+```bash
+for variant in OFF ON; do
+  build="$RESULTS/qkv-panel-$variant"
+  cmake -S experimental/qkv_matmul_310p_ascendc -B "$build" \
+    -DCMAKE_BUILD_TYPE=Release -DQKV_COMBINE_ND_STORE=ON -DQKV_WIDE_PANEL="$variant"
+  cmake --build "$build" -j2
+done
+
+python3 -m experimental.qkv_matmul_310p_ascendc.bench --stage check \
+  --impl compare-online --rows 8192 --library "$RESULTS/qkv-panel-ON/libqkv_matmul_310p_torch.so" \
+  --output "$RESULTS/qkv-panel-check.json"
+
+for run in OFF-1 ON-1 ON-2 OFF-2; do
+  build="$RESULTS/qkv-panel-${run%-*}"
+  python3 -m experimental.qkv_matmul_310p_ascendc.bench --stage perf \
+    --impl compare-online --rows 6144 7680 8192 --wall-timing --warmup 5 --repeats 25 \
+    --library "$build/libqkv_matmul_310p_torch.so" --output "$RESULTS/qkv-panel-$run.json"
+done
+```
+
+三路共用 ND 激活与 NZ 权重，原生在线转 NZ 和自研均包含输入转换，
+输出需为 ND。精度检查对 CPU FP32 参考记录误差，并核对三路输出的
+位模式哈希。allocator 峰值单独测量，每次以输入和权重已就绪为
+起点，统计一次投影上额外分配的显存。
+
+310P3 / CANN 9.2.1 的两组交错采样结果见下表。每个时延为两轮
+同步 wall p50 的中位数，原生两列取宽面板运行中的同进程对照。
+
+| M | 原生 ND | 原生在线 NZ | 256×128 自研 | 192×192 自研 | 临时峰值 ND / 在线 NZ / 自研 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 6144 | 5.936 ms | 5.497 ms | 5.146 ms | 5.139 ms | 72 / 168 / 96 MiB |
+| 7680 | 6.732 ms | 5.801 ms | 6.376 ms | 6.232 ms | 90 / 210 / 120 MiB |
+| 8192 | 7.796 ms | 6.165 ms | 6.689 ms | 6.495 ms | 96 / 224 / 128 MiB |
+
+192×192 通过 30 个布局和哨兵检查，8192 行三路输出 SHA256
+一致，CPU FP32 参考相对 L2 为 2.07e−5。8192 行的宽面板
+相比原生 ND 节省约 1.30 ms，比原生在线 NZ 少分配 96 MiB。
+7680 行原生在线 NZ 更快，实际服务中应核对各种输入形状占比。
+
+### L0A 连续源分形
+
+在 192×192 控制组上加 `-DQKV_CONTIG_A_LOAD=ON`，仅替换 A1→L0A
+的 `LoadData2DParams`。原版每个 M 分形一次发射，沿 K 读取，
+写入连续目的分形。候选每个 K 分形一次发射，连续读 A1，按
+`dstGap = 7` 写入 L0A。满 M tile 的发射次数从每个 K slice
+12 次减到 8 次，字节数、矩阵乘顺序和 UB 分配相同。重新跑同一组
+布局、精度和编译后的交错性能对照，baseline 用 192×192 原版。
+
+该变体的 30 个布局与哨兵检查也全部通过，8192 行输出哈希
+与原生一致。新的同卡交错采样下，6144/7680/8192 的 p50
+分别为 5.228→5.146、6.299→6.315、6.921→6.952 ms。
+8192 两对的变化方向相反，减少指令发射未带来可复现的时延收益。
+低峰值候选保留原版 A1→L0A 搬运。
