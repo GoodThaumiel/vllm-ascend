@@ -2487,6 +2487,7 @@ class NPUModelRunner(GPUModelRunner):
                 pad_attn = cudagraph_mode == CUDAGraphMode.FULL
 
                 # postprocess_mamba runs later in _update_states_after_model_execute.
+                replayssm_sd_cursor_accepted_cpu = None
                 if self.cache_config.mamba_cache_mode == "align":
                     # preprocess_mamba reads req_state.num_computed_tokens (CPU)
                     # to decide copy operations, so we must apply deferred
@@ -2496,6 +2497,10 @@ class NPUModelRunner(GPUModelRunner):
                         deferred_state_corrections_fn = None
                     mamba_bufs = self._get_mamba_bufs()
                     preprocess_bufs = mamba_bufs.preprocess
+                    if self._replayssm_sd_ring_slots is not None:
+                        replayssm_sd_cursor_accepted_cpu = self.input_batch.num_accepted_tokens_cpu_tensor[
+                            :num_reqs
+                        ].clone()
                     mamba_utils.preprocess_mamba(
                         scheduler_output,
                         self.kv_cache_config,
@@ -2516,7 +2521,7 @@ class NPUModelRunner(GPUModelRunner):
                     )
                     self.num_accepted_tokens.copy_to_gpu(num_reqs)
 
-                    if mamba_bufs.postprocess_align is not None:
+                    if mamba_bufs.postprocess_align is not None and replayssm_sd_cursor_accepted_cpu is None:
                         mamba_utils.stage_postprocess_inputs_to_gpu(
                             mamba_bufs.postprocess_align,
                             scheduler_output,
@@ -2577,6 +2582,7 @@ class NPUModelRunner(GPUModelRunner):
                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     cudagraph_runtime_mode=cudagraph_mode,
                     batch_descriptor=batch_desc,
+                    replayssm_sd_cursor_accepted_cpu=replayssm_sd_cursor_accepted_cpu,
                 )
 
                 self._sanitize_placeholder_input_ids_for_forward(
@@ -3552,6 +3558,7 @@ class NPUModelRunner(GPUModelRunner):
         cudagraph_runtime_mode: CUDAGraphMode | None = None,
         batch_descriptor: BatchDescriptor | None = None,
         offload_dummy: bool = False,
+        replayssm_sd_cursor_accepted_cpu: torch.Tensor | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
         :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
@@ -3770,6 +3777,7 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_cpu_upper_bound=self.optimistic_seq_lens_cpu[:num_reqs_padded],
             replayssm_decode_base_cpu=replayssm_decode_base_cpu,
             replayssm_sd_ring_slots_cpu=replayssm_sd_ring_slots_cpu,
+            replayssm_sd_cursor_accepted_cpu=replayssm_sd_cursor_accepted_cpu,
             # TODO
             seq_lens_cpu=seq_lens_cpu,
             # TODO

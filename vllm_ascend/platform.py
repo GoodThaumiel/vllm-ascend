@@ -518,8 +518,9 @@ class NPUPlatform(Platform):
             if spec is None:
                 raise ValueError("additional_config.replayssm_sd requires speculative decoding")
             method = spec.method
+            prefix_align = False
             if is_310p:
-                from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS
+                from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
 
                 if vllm_config.parallel_config.tensor_parallel_size != 2:
                     raise ValueError("310P ReplaySSM SD pilot requires TP2")
@@ -535,8 +536,13 @@ class NPUPlatform(Platform):
                     raise ValueError("310P ReplaySSM SD pilot requires Qwen3.5 MoE")
                 if vllm_config.scheduler_config.async_scheduling is not False:
                     raise ValueError("310P ReplaySSM SD pilot requires --no-async-scheduling")
-                if vllm_config.cache_config.enable_prefix_caching:
-                    raise ValueError("310P ReplaySSM SD pilot requires --no-enable-prefix-caching")
+                prefix_align = (
+                    spec.num_speculative_tokens == 5
+                    and dflash_prefix_align_enabled(spec, vllm_config.cache_config)
+                    and vllm_config.kv_transfer_config is None
+                )
+                if vllm_config.cache_config.enable_prefix_caching and not prefix_align:
+                    raise ValueError("310P ReplaySSM SD prefix caching requires local DFlash K=5 and Mamba align")
                 if enable_sp(vllm_config):
                     raise ValueError("310P ReplaySSM SD pilot requires sequence parallelism disabled")
             elif method != "mtp" or not 1 <= spec.num_speculative_tokens < REPLAYSSM_SD_MAX_TOKENS:
@@ -565,8 +571,8 @@ class NPUPlatform(Platform):
                 raise ValueError("Ascend ReplaySSM SD currently requires V1 model runner")
             if vllm_config.cache_config.use_replayssm:
                 raise ValueError("Use additional_config.replayssm_sd without --use-replayssm on vLLM 0.30")
-            if vllm_config.cache_config.mamba_cache_mode != "none":
-                raise ValueError("Ascend ReplaySSM SD currently requires --mamba-cache-mode none")
+            if vllm_config.cache_config.mamba_cache_mode != "none" and not prefix_align:
+                raise ValueError("Ascend ReplaySSM SD requires Mamba none or the 310P DFlash K=5 prefix-align path")
             logger.info(
                 "Enabled Ascend ReplaySSM SD for %s K=%d with %s checkpoint and %d-entry ring",
                 method,

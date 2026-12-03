@@ -27,9 +27,9 @@ vLLM-Ascend 安装指向 `/vllm-workspace/vllm-ascend`。已有同版本容器�
 启动沿用验证过的 `vllm serve` 命令，删除旧的 `VLLM_ASCEND_310P_*` 优化开关、算子库路径及外置 `VLLM_DFLASH_KV_FIX`。MRv1 已是默认 runner，
 无需 `VLLM_USE_V2_MODEL_RUNNER=0`。保留模型、TP2、DFlash K、
 `--enable-prefix-caching --mamba-cache-mode align --enable-chunked-prefill`、
-`--no-async-scheduling`，以及已测的图尺寸和显存配置。服务使用 grouped RGDR
-与原生 GDN checkpoint 生命周期。独立 ReplaySSM SD Cube 候选沿用单算子入口，
-其共享前缀生命周期另行验收。
+`--no-async-scheduling`，以及已测的图尺寸和显存配置。默认服务使用 grouped RGDR。
+使用已构建的独立 ReplaySSM 扩展测试 K5 Cube verify/compact 与 prefill 前缀复用时，
+参见 [K5 服务清单](LEVEL3_K5_SERVE.md#4-prefix-cache--mamba-align)。
 
 ### 验收
 

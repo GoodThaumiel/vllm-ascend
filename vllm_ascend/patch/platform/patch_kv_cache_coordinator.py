@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
@@ -253,6 +254,13 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         if self.enable_partial_hash_hits:
             return lcm(self.hash_block_size, tail_alignment)
         return lcm(self.scheduler_block_size or self.lcm_block_size, tail_alignment)
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        if getattr(self.kv_cache_config, "dflash_310p_prefill_only_prefix", False):
+            # Generated GDN history can still live only in a private Replay ring.
+            alignment = self._cache_hit_alignment_tokens
+            num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens) // alignment * alignment
+        super().cache_blocks(request, num_computed_tokens)
 
     def _get_effective_block_size(self, kv_cache_spec: KVCacheSpec) -> int:
         block_size = kv_cache_spec.block_size

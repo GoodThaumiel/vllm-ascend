@@ -3,7 +3,7 @@
 在现有 310P 收束镜像中运行 Qwen3.6-35B-A3B W8A8 与匹配的 DFlash drafter。
 TP2、MRv1、CANN 9.2.1、FP16 模型及 GDN checkpoint、同步调度、greedy DFlash，
 K=5，每条完整 verify 窗口 6 token。两条路线共用镜像内的 prefill 优化及 DFlash KV
-规划。首轮服务比较使用无前缀缓存、`mamba-cache-mode none`，组合 align 的接入见 §4。
+规划。用 §4 可以直接验证 ReplaySSM 与本地前缀缓存的组合。无前缀缓存仍可作为对照。
 
 | 路线 | 纯 prefill | Mixed batch | FULL decode |
 | --- | --- | --- | --- |
@@ -63,12 +63,15 @@ python3 "$op/run.py" --library "$lib" --device 0 --stage smoke --mtp 5 --batch 2
 run_serve() {
   local route="$1" label="$2"
   shift 2
-  local -a replay_args=()
+  local -a replay_args=() cache_args=(--no-enable-prefix-caching --mamba-cache-mode none)
   case "$route" in
     grouped) ;;
     replay) replay_args=(--additional-config '{"replayssm_sd":true}' --replayssm-buffer-len 16) ;;
     *) return 2 ;;
   esac
+  if [[ "${PREFIX_CACHE:-0}" == 1 ]]; then
+    cache_args=(--enable-prefix-caching --mamba-cache-mode align --enable-prompt-tokens-details)
+  fi
   local spec comp
   spec=$(python3 -c 'import json,sys; print(json.dumps(dict(method="dflash", model=sys.argv[1], num_speculative_tokens=5, draft_tensor_parallel_size=2, draft_sample_method="greedy")))' "$DRAFT") || return
   comp=$(python3 -c 'import json,sys; sizes=[6*n for n in (*range(1,11),16,24,32,40,48,52,64,72,80,88,96) if n<=int(sys.argv[1])]; print(json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=sizes)))' "${MAX_SEQS:-96}") || return
@@ -76,12 +79,12 @@ run_serve() {
   VLLM_ASCEND_310P_DFLASH_STAGE_TRACE="${TRACE_STEPS:-0}" \
   vllm serve "$TARGET" --host 0.0.0.0 --port 18083 --served-model-name dflash310 \
     --tensor-parallel-size 2 --dtype float16 --quantization ascend \
-    --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 --mamba-cache-mode none \
+    --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
     --max-model-len "${MAX_LEN:-4096}" --max-num-batched-tokens "${MNBT:-6144}" \
     --max-num-seqs "${MAX_SEQS:-96}" --gpu-memory-utilization 0.85 \
-    --no-enable-prefix-caching --enable-chunked-prefill --no-async-scheduling \
+    --enable-chunked-prefill --no-async-scheduling \
     --language-model-only --seed 42 --speculative-config "$spec" --compilation-config "$comp" \
-    "${replay_args[@]}" "$@" 2>&1 | tee "$RESULTS/$route-$label.log"
+    "${replay_args[@]}" "${cache_args[@]}" "$@" 2>&1 | tee "$RESULTS/$route-$label.log"
   return "${PIPESTATUS[0]}"
 }
 
@@ -151,28 +154,42 @@ tokens/s、每 rank KV backing/页数和独立 ring。96 个请求槽加一个�
 再按相同每卡物理预算启动，Replay 的 `--kv-cache-memory-bytes` 取 grouped
 预算减去实报 ring 字节数。记录两边舍入后 backing 与 ring 合计。
 
-## 4. Prefix cache + Mamba align 接入验收
+## 4. Prefix cache + Mamba align
 
-现有 grouped 路线已支持 `--enable-prefix-caching --mamba-cache-mode align`。
-Replay 路线仍由服务配置校验拒绝此组合，§2–3 的结果不能作为组合验收。
+在现有容器同步 Python 源码，复用通过 v2/v4 验证的 Replay 扩展。首版只将原始
+prompt 中的完整对齐页作为共享前缀。Decode 沿用现有 verify/compact，生成的
+历史继续保存在请求私有状态中。本地缓存、TP2、MRv1、K5 和同步调度为本轮范围。
 
-可复用 910 的边界计算、hash 发布时序及探针。310P 需要把这些语义接到
-`GDNAttentionMetadataBuilder310` 的 32B 对齐 metadata、独立 ring、FP16 checkpoint
-及本地 compact binding。保留 310P DFlash 的 target/GDN 768、draft 384 管理页，
-验证实际 block 配置。仅在已接受 token 越过对齐边界时发布精确 checkpoint；
-下一请求从共享 checkpoint 启动时必须重新初始化自己的 ring。需要覆盖下面四组。
+```bash
+PREFIX_CACHE=1 TRACE_STEPS=96 run_serve replay prefix-check
+# 性能轮重新启动。两条路线分别执行。
+# PREFIX_CACHE=1 run_serve grouped prefix-perf
+# PREFIX_CACHE=1 run_serve replay prefix-perf
+```
 
-1. **冷/热前缀** 同输入冷/热、命中 1536 token 与无命中对照，观测首个不同 token。
-2. **decode 跨 768 边界** 让 accepted 前缀在 K5 窗内跨边界，分别覆盖部分接受、
-   全接受、窗口尾被拒绝。在同一实例起第二条请求，直接命中由第一条 decode
-   发布的前缀。核对卷积状态、FP16 checkpoint 和边界 hash。
-3. **共享状态隔离** 同一热前缀的双请求分别用不同后缀，再覆盖短窗、mixed、
-   FULL replay、抢占重算和槽复用。共享页保持不变，独立 ring 正确归属。
-4. **容量** 通过前述检查后，在 grouped+align 与 Replay+align 同预算重复 §3，
-   每轮使用同一条公共前缀 warmup，报告实际 cached tokens、有效并发和吞吐。
+确认两个 rank 打印 `310P ReplaySSM SD align enabled for prefill prefix caching`，
+并核对 target/GDN 768、draft 384 管理页以及 §2 的算子分派。准备约 1600-token
+的 `prefix.txt`，以及 `prefix-mixed.jsonl`，每行用同一模板拼接公共前缀和独立
+后缀。至少共享前 1536 个 token ID，长请求总长约 3.6k token。
 
-910 的 `616d196` 三方试合并在 `platform.py` 和 `ops/gdn_attn_builder.py`
-有文本冲突。改动自动合入的 `worker/model_runner_v1.py` 仍需要复核 310P 的
-accepted 计数、conv 状态切片和事件顺序。Scheduler 应在两 rank 的已接受状态
-写回并可见后发布 hash。保留私有工作 checkpoint，避免 mixed 或 FULL 的后续
-compact 写入已共享的页面。边界发布应单列开销，供容量与 TPOT 对比。
+```bash
+curl -fsS http://127.0.0.1:18083/health
+python3 scripts/replayssm/validate_sd_serve.py --model dflash310 \
+  --warmup-prompt-file "$RESULTS/prefix.txt" --warmup-max-tokens 16 \
+  --prompts-jsonl "$RESULTS/prefix-mixed.jsonl" --concurrency 10 --repetitions 2 \
+  --min-cached-tokens 1536 --max-tokens 400 --timeout 1200 \
+  --output "$RESULTS/replay-prefix-c10.json"
+```
+
+1. **冷/热对照** 使用一个独立后缀做 C1，分别在新实例未预热和同前缀预热后运行。
+   保存 token IDs、首分叉及 top logprobs。热实例的公共前缀命中应达到 1536。
+2. **跨页和状态隔离** 两请求共享热前缀并使用不同后缀，生成到跨过 768-token
+   边界。通过 `phase=replayssm_sd` 核对首轮 `reset=1`、两个 ring ID 不同、
+   两 rank 三类 status 均为 0。在 conv 换页时，`accepted` 可重置为 1，
+   `cursor_accepted` 仍须反映真实提交数。检查抢占重算与槽复用。
+3. **双图和混批** 用 §2 日志口径验证热请求进入 FULL 双图，以及与新增 prefill
+   混批时调用同一套 Replay Cube 算子。再用由生成段拼出的新请求确认命中
+   不超出原 prompt 内最后一个完整对齐边界。
+4. **容量** 通过以上检查后，按 §3 同预算比较 grouped+align 和 Replay+align。
+   每轮从干净缓存开始，等待一次同样的公共前缀预热完成，之后才计时。记录实际
+   cached tokens、有效并发、TTFT、TPOT 和吞吐。

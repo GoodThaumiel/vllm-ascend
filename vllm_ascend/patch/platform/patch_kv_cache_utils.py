@@ -43,6 +43,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -705,6 +706,7 @@ def _ascend_get_kv_cache_config_from_groups(
         # Draft pages may be smaller than target/GDN pages. Keep their fine
         # hashes, but publish and reuse state at whole scheduler boundaries.
         kv_cache_config.dflash_310p_prefix_align = True
+        kv_cache_config.dflash_310p_prefill_only_prefix = replayssm_sd_enabled(vllm_config)
     if speculative_config is not None and speculative_config.method == "dspark":
         from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids
 

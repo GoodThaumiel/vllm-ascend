@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import unittest
+from math import lcm
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -55,6 +56,126 @@ ReplaySSM310PGeometry = _demo.ReplaySSM310PGeometry
 ReplaySSM310PRingDemo = _demo.ReplaySSM310PRingDemo
 estimate_memory = _demo.estimate_memory
 geometry_from_hf_config = _demo.geometry_from_hf_config
+
+
+def _load_prefix_test_class(relative_path, class_name, methods, base, **globals_):
+    root = Path(__file__).resolve().parents[3]
+    path = root / relative_path
+    tree = ast.parse(path.read_text())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
+    cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in methods]
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in methods]
+    namespace = dict(Base=base, torch=torch, **globals_)
+    module = ast.fix_missing_locations(ast.Module(body=[*helpers, cls], type_ignores=[]))
+    exec(compile(module, str(path), "exec"), namespace)
+    return namespace[class_name]
+
+
+class TestReplaySSM310PPrefix(unittest.TestCase):
+    def test_generated_history_is_not_published_in_prefill_only_mode(self):
+        base_publish = Mock()
+        coordinator = _load_prefix_test_class(
+            "vllm_ascend/patch/platform/patch_kv_cache_coordinator.py",
+            "AscendHybridKVCacheCoordinator",
+            {"cache_blocks", "_cache_hit_alignment_tokens"},
+            type("Coordinator", (), {"cache_blocks": base_publish}),
+            Request=object,
+            lcm=lcm,
+        )()
+        request = SimpleNamespace(num_prompt_tokens=1600)
+        coordinator.enable_partial_hash_hits = False
+        coordinator.scheduler_block_size = 768
+        coordinator.kv_cache_config = SimpleNamespace(dflash_310p_prefill_only_prefix=True)
+        coordinator.cache_blocks(request, 2400)
+        base_publish.assert_called_with(request, 1536)
+        coordinator.cache_blocks(request, 768)
+        base_publish.assert_called_with(request, 768)
+        coordinator.kv_cache_config.dflash_310p_prefill_only_prefix = False
+        coordinator.cache_blocks(request, 2400)
+        base_publish.assert_called_with(request, 2400)
+
+    def test_align_preserves_conv_copy_and_does_not_publish_candidate_state(self):
+        conv_copy, temporal_copy, native_postprocess = Mock(), Mock(), Mock()
+        base = type(
+            "Runner",
+            (),
+            {
+                "_get_ascend_mamba_state_copy_funcs": lambda self: {"gdn": (conv_copy, temporal_copy)},
+                "_update_states_after_model_execute": native_postprocess,
+            },
+        )
+        runner = _load_prefix_test_class(
+            "vllm_ascend/_310p/model_runner_310p.py",
+            "NPUModelRunner310",
+            {
+                "_get_ascend_mamba_state_copy_funcs",
+                "_replay_checkpoint_copy_spec",
+                "_update_states_after_model_execute",
+            },
+            base,
+            get_temporal_copy_spec=temporal_copy,
+            SchedulerOutput=object,
+        )()
+        runner.cache_config = SimpleNamespace(mamba_cache_mode="align")
+        runner._replayssm_sd_ring_slots = object()
+        conv, checkpoint = runner._get_ascend_mamba_state_copy_funcs()["gdn"]
+        self.assertIs(conv, conv_copy)
+        checkpoint("checkpoint", [15, 17, 21], 1, 4)
+        temporal_copy.assert_called_once_with("checkpoint", [15, 17, 21], 1, 1)
+        runner.num_accepted_tokens = SimpleNamespace(gpu=torch.zeros(2, dtype=torch.int32))
+        runner.input_batch = SimpleNamespace(num_accepted_tokens_cpu_tensor=torch.zeros(2, dtype=torch.int32))
+        runner.num_accepted_tokens_event = Mock()
+        ids = torch.tensor([[1, 2, 3, -1, -1, -1], [4, -1, -1, -1, -1, -1]])
+        runner._update_states_after_model_execute(ids, None)
+        self.assertEqual(runner.input_batch.num_accepted_tokens_cpu_tensor.tolist(), [3, 1])
+        runner.num_accepted_tokens_event.record.assert_called_once()
+        native_postprocess.assert_not_called()
+        runner._replayssm_sd_ring_slots = None
+        runner._update_states_after_model_execute(ids, None)
+        native_postprocess.assert_called_once_with(ids, None)
+
+    def test_mixed_rows_keep_replay_acceptance_after_conv_relocation(self):
+        builder = _load_prefix_test_class(
+            "vllm_ascend/ops/gdn_attn_builder.py",
+            "AscendGDNAttentionMetadataBuilder",
+            {"_attach_replayssm_sd_metadata"},
+            object,
+            CommonAttentionMetadata=object,
+            GDNAttentionMetadata=object,
+            replayssm_sd_pack_indices=_cache.replayssm_sd_pack_indices,
+        )()
+        builder.use_replayssm_sd = True
+        builder.num_spec = 5
+        builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks=16))
+        for name in ("slots", "ring_slots", "lengths", "positions", "bases", "flush"):
+            setattr(builder, f"sd_{name}", torch.zeros(3, dtype=torch.int32))
+        for name in ("write_pos", "cache_base", "is_flush", "cursor_status"):
+            setattr(builder, f"sd_{name}", torch.zeros(5, dtype=torch.int32))
+        builder._advance_replayssm_sd_cursor = Mock()
+        builder._stage_replayssm_sd_pack = Mock()
+        builder._replayssm_sd_physical_tokens = lambda: 6
+        metadata = SimpleNamespace(
+            num_spec_decodes=2,
+            num_spec_decode_tokens=8,
+            spec_state_indices_tensor=torch.tensor([[3], [7], [0]], dtype=torch.int32),
+            num_accepted_tokens=torch.tensor([1, 1, 1], dtype=torch.int32),
+            spec_query_start_loc=torch.tensor([0, 6, 8, 8]),
+        )
+        common = SimpleNamespace(
+            offload_dummy=False,
+            replayssm_sd_ring_slots_cpu=torch.tensor([2, 3, 1]),
+            replayssm_decode_base_cpu=torch.tensor([1600, 2000, 1600]),
+            replayssm_sd_cursor_accepted_cpu=torch.tensor([5, 1, 2], dtype=torch.int32),
+            compute_num_computed_tokens=lambda: torch.tensor([2303, 1536, 1600]),
+            query_start_loc_cpu=torch.tensor([0, 6, 470, 472]),
+        )
+        builder._attach_replayssm_sd_metadata(common, metadata, torch.tensor([True, False, True]), torch.tensor([0, 2]))
+        rows, accepted, reset = builder._advance_replayssm_sd_cursor.call_args.args
+        self.assertEqual(rows, 3)
+        self.assertEqual(accepted.tolist(), [5, 2, 1])
+        self.assertEqual(reset.tolist(), [0, 1, 0])
+        self.assertEqual(metadata.num_accepted_tokens.tolist(), [1, 1, 1])
 
 
 class TestReplaySSM310PDemo(unittest.TestCase):

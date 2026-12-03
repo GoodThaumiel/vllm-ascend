@@ -30,6 +30,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -83,6 +84,12 @@ from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
 _NGRAM_GRAPH_UNIFORM_DECODE_QUERY_LEN = 1
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
+
+
+def _replay_checkpoint_copy_spec(state, block_ids, block_index, _accepted):
+    # The accepted ordinal selects a convolution slice. The SSM checkpoint
+    # stays in the first slot, with newer recurrent updates in the ring.
+    return get_temporal_copy_spec(state, block_ids, block_index, 1)
 
 
 class NPUModelRunner310(NPUModelRunner):
@@ -147,6 +154,8 @@ class NPUModelRunner310(NPUModelRunner):
             )
         if self._replayssm_sd_ring_slots is not None:
             load_replayssm_sd_310p_ops()
+            if self.cache_config.mamba_cache_mode == "align":
+                logger.info("310P ReplaySSM SD align enabled for prefill prefix caching")
             width, verify, compact = replayssm_sd_310p_dispatch(self.speculative_config)
             logger.info(
                 "310P ReplaySSM SD dispatch rank=%d method=%s logical_width=%d physical_width=%d "
@@ -359,6 +368,27 @@ class NPUModelRunner310(NPUModelRunner):
 
         query_start_loc.copy_to_gpu()
         return num_reqs_padded
+
+    def _get_ascend_mamba_state_copy_funcs(self):
+        copy_funcs = super()._get_ascend_mamba_state_copy_funcs()
+        if self._replayssm_sd_ring_slots is None or self.cache_config.mamba_cache_mode != "align":
+            return copy_funcs
+        return {mamba_type: (funcs[0], _replay_checkpoint_copy_spec) for mamba_type, funcs in copy_funcs.items()}
+
+    def _update_states_after_model_execute(
+        self, output_token_ids: torch.Tensor, scheduler_output: SchedulerOutput
+    ) -> None:
+        if self._replayssm_sd_ring_slots is None or self.cache_config.mamba_cache_mode != "align":
+            return super()._update_states_after_model_execute(output_token_ids, scheduler_output)
+
+        # Decode slots stay private. Native align postprocessing would try
+        # to publish a candidate SSM slot, which does not exist in Replay.
+        num_reqs = output_token_ids.size(0)
+        accepted = self.num_accepted_tokens.gpu[:num_reqs]
+        accepted.copy_((output_token_ids != -1).sum(dim=1))
+        self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(accepted, non_blocking=True)
+        assert self.num_accepted_tokens_event is not None
+        self.num_accepted_tokens_event.record()
 
     def _build_attn_state(self, num_reqs, num_scheduled_tokens, num_valid_tokens):
         attn_state = super()._build_attn_state(num_reqs, num_scheduled_tokens, num_valid_tokens)
@@ -745,6 +775,7 @@ class NPUModelRunner310(NPUModelRunner):
                     checkpoint=metadata.replayssm_sd_block_slots.cpu().tolist(),
                     ring=ring,
                     accepted=metadata.num_accepted_tokens.cpu().tolist(),
+                    cursor_accepted=metadata.replayssm_sd_cursor_accepted.cpu().tolist(),
                     reset=metadata.replayssm_sd_reset.cpu().tolist(),
                     lengths=metadata.replayssm_sd_lengths.cpu().tolist(),
                     positions=metadata.replayssm_sd_positions.cpu().tolist(),

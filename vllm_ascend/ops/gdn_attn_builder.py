@@ -536,7 +536,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if rows > reset.numel():
             reset = torch.cat((reset, reset.new_zeros(rows - reset.numel())))
         self.sd_lengths[:rows].copy_(query_start_loc[1 : rows + 1] - query_start_loc[:rows])
-        self._advance_replayssm_sd_cursor(rows, accepted, reset)
+        cursor_accepted = accepted
+        if m.replayssm_sd_cursor_accepted_cpu is not None:
+            counts = m.replayssm_sd_cursor_accepted_cpu[spec_sequence_masks_cpu]
+            cursor_accepted = counts.new_ones(rows)
+            cursor_accepted[: counts.numel()].copy_(counts)
+        self._advance_replayssm_sd_cursor(rows, cursor_accepted, reset)
         self.sd_positions[:rows].copy_(self.sd_write_pos.index_select(0, self.sd_ring_slots[:rows]))
         self.sd_bases[:rows].copy_(self.sd_cache_base.index_select(0, self.sd_ring_slots[:rows]))
         self.sd_flush[:rows].copy_(self.sd_is_flush.index_select(0, self.sd_ring_slots[:rows]).to(torch.int32))

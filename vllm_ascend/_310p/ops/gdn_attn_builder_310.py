@@ -84,6 +84,7 @@ class GDNAttentionMetadataBuilder310(AscendGDNAttentionMetadataBuilder):
     def _stage_replayssm_sd_pack(self, pack, rows, attn_metadata):
         super()._stage_replayssm_sd_pack(pack, rows, attn_metadata)
         attn_metadata.replayssm_sd_reset = self.sd_reset[:rows]
+        attn_metadata.replayssm_sd_cursor_accepted = self.sd_accepted[:rows]
         width = self._replayssm_sd_physical_tokens()
         if pack.numel() == rows * width:
             return
