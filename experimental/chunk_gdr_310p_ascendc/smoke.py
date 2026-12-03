@@ -176,7 +176,7 @@ def cpu_chunk_reference(tensors, state, cu_seqlens):
     )
 
 
-def run_chunk(case, prepare_wy, tensors, kwargs):
+def run_chunk(case, prepare_wy, tensors, kwargs, *, capture_intermediates=True):
     snapshots = {}
 
     def prepare(*args, **kwargs):
@@ -185,7 +185,8 @@ def run_chunk(case, prepare_wy, tensors, kwargs):
         result = run_npu_phase(case, "compute WY", prepare_wy, *args, **kwargs)
         if result is None:
             raise RuntimeError("compute WY did not dispatch for the smoke shape")
-        snapshots.update({name: value.cpu() for name, value in zip(WY_NAMES, result, strict=True)})
+        if capture_intermediates:
+            snapshots.update({name: value.cpu() for name, value in zip(WY_NAMES, result, strict=True)})
         return result
 
     select_ho_ops = chunk._select_chunk_ho_ops
@@ -195,9 +196,10 @@ def run_chunk(case, prepare_wy, tensors, kwargs):
 
         def trace_h(*args, **kwargs):
             result = run_npu_phase(case, fwd_h.__name__, fwd_h, *args, **kwargs)
-            h, v_new = (tensor.cpu() for tensor in result[:2])
-            snapshots["h"] = h_nz_to_nd(h) if fwd_h.__name__ == "chunk_gated_delta_rule_fwd_h" else h
-            snapshots["v_new"] = v_new
+            if capture_intermediates:
+                h, v_new = (tensor.cpu() for tensor in result[:2])
+                snapshots["h"] = h_nz_to_nd(h) if fwd_h.__name__ == "chunk_gated_delta_rule_fwd_h" else h
+                snapshots["v_new"] = v_new
             return result
 
         return trace_h, partial(run_npu_phase, case, fwd_o.__name__, fwd_o)
@@ -270,8 +272,11 @@ def check_chunk(
     if require_legacy_ho and ho_ops != ("chunk_gated_delta_rule_fwd_h", "chunk_fwd_o"):
         raise RuntimeError(f"Expected the service's legacy H/O pair, resolved {ho_ops}")
 
-    actual = run_chunk(f"{case} candidate AscendC WY", chunk.compute_wy_for_prefill, tensors, kwargs)
-    cpu_wy = run_chunk(f"{case} candidate CPU Torch WY", compute_wy_on_cpu, tensors, kwargs)
+    # The timed workload keeps the same output and checkpoint checks without
+    # retaining several full WY/H snapshots on the constrained board host.
+    check_path = partial(run_chunk, tensors=tensors, kwargs=kwargs, capture_intermediates=not iterations)
+    actual = check_path(f"{case} candidate AscendC WY", chunk.compute_wy_for_prefill)
+    cpu_wy = check_path(f"{case} candidate CPU Torch WY", compute_wy_on_cpu)
     phase(case, "compute independent CPU chunk reference")
     golden_out, golden_state = cpu_chunk_reference(host, state_cpu, cu_cpu)
     assert golden_state is not None
@@ -288,10 +293,10 @@ def check_chunk(
         ),
         patch.object(chunk, "_maybe_l2norm", lambda x, enabled: chunk.l2norm_310p(x) if enabled else x),
     ):
-        baseline = run_chunk(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill, tensors, kwargs)
+        baseline = check_path(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill)
         checks.append(report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline))
         del actual
-        baseline_cpu_wy = run_chunk(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu, tensors, kwargs)
+        baseline_cpu_wy = check_path(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu)
     checks.extend(
         (
             report_chunk_comparison("v30_baseline_ascendc_vs_same_ho_cpu_wy", lengths, baseline, baseline_cpu_wy),
