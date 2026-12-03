@@ -289,3 +289,40 @@ for workload in full_flush mixed; do
     --warmup 20 --iterations 100 --output "$results/prof-$workload.json"
 done
 ```
+
+## DFlash K5 容量批次复测
+
+新负载为 3.6k/400、约 1.6k 公共前缀。服务级验收见 DFlash 的
+`LEVEL2.md`。算子探针单独使用一个 rank 的 Qwen3.6-35B-A3B TP2
+几何，比较 B52 和 B80，并将 native V310 和 8 核 grouped RGDR 放入
+同一份 JSON。三条路径使用同一份候选 Q/K/V 和可由 FP16 表示的 gate。
+RGDR 端在计时前把已提交的 history 物化成 FP16 state。所有状态重置
+在计时外。
+
+`steady` 是高接受率代理。每行计算满窗、history 为 K 或 K+1、
+全部 flush、跨 ring 尾。K5 条件 `pos + 12 > 16` 下，接受 5 或
+6 个 token 会触发下一轮 flush。真实数据以服务的 accepted length
+和 flush 直方图校准。
+
+使用新目录构建 Replay 库，避免 CANN 9.2.1 的 M200 增量链接重新消费
+已合并 object。先验证 K5 的 smoke、sequence、graph，分别用
+`--status-variant 1` 和 `2`。K5 默认服务走六位置 Vector verify，
+这里的 `2` 验证同一整窗 Cube kernel 的六位置 ABI。
+
+```bash
+op=experimental/replayssm_sd_310p_ascendc
+build="$op/build-k5-pair"
+cmake -S "$op" -B "$build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$build" -j 1
+for batch in 52 80; do
+  python3 "$op/run.py" --library "$build/libreplayssm_sd_310p_torch.so" \
+    --rgdr-library "$GROUPED_SO" --mtp 5 --batch "$batch" --tile-v 64 \
+    --stage capacity_perf --compact-variant 2 --capacity-workload steady \
+    --warmup 20 --iterations 100 --output "$RESULTS/k5-b$batch-steady.json"
+done
+```
+
+K5 的 compact v2 对照固定 compact，并比较原有 Vector verify 与 Cube
+verify。compact v3 对照只把 v2 的外积 `Mul + Add` 改为
+`MulAddDst`。compact v4 对照把历史 D×K 改为短 K 轴 Cube，含加权 D
+转 FP16 的精度变化。后两条均作为 standalone 消融。

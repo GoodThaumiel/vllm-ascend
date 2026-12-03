@@ -78,13 +78,22 @@ def make_capacity_case(mtp: int, batch: int, workload: str) -> dict[str, torch.T
     width = mtp + 1
     if workload == "cold":
         return make_case(mtp=mtp, batch=batch, pos=0, base=0, tile_v=64)
+    if workload == "steady":
+        # A high-acceptance DFlash window often triggers compact with just
+        # the previous committed window in the ring at K=5/7.
+        if mtp not in (5, 7):
+            raise ValueError("The steady DFlash proxy requires K=5 or K=7")
+        case = make_case(mtp=mtp, batch=batch, pos=width, base=29, tile_v=64)
+        case["positions"][::2].sub_(1)
+        case["flush"].fill_(1)
+        return case
     case = make_case(mtp=mtp, batch=batch, pos=16, base=29, tile_v=64)
     if workload == "full_flush":
         case["flush"].fill_(1)
     elif workload == "mixed":
         row = torch.arange(batch, dtype=torch.int32)
         # Cross the four history positions with four window lengths.
-        positions = (0, 4, 8, 12) if mtp == 3 else (0, 1, 4, 8)
+        positions = {3: (0, 4, 8, 12), 5: (0, 2, 4, 8), 7: (0, 1, 4, 8)}[mtp]
         lengths = (1, 2, width // 2 + 1, width)
         case["positions"].copy_(torch.tensor(positions)[row % 4])
         case["lengths"].copy_(torch.tensor(lengths)[row // 4 % 4])
@@ -228,20 +237,30 @@ def cursor_reference(
 
 
 def fp16_error(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
-    actual, expected = actual.float(), expected.float()
-    finite = torch.isfinite(expected)
-    actual_finite = torch.isfinite(actual)
-    if not torch.equal(actual_finite, finite):
-        first = tuple(torch.nonzero(actual_finite != finite, as_tuple=False)[0].tolist())
-        raise AssertionError(
-            f"Finite mask mismatch: actual_nonfinite={(~actual_finite).sum().item()}, "
-            f"expected_nonfinite={(~finite).sum().item()}, first={first}, "
-            f"actual={actual[first].item()}, expected={expected[first].item()}"
-        )
-    diff = (actual[finite] - expected[finite]).abs()
-    matched = diff <= (2**-9 + 2**-9 * expected[finite].abs())
-    ratio = float(matched.float().mean()) if diff.numel() else 1.0
-    maximum = float(diff.max()) if diff.numel() else 0.0
+    if actual.shape != expected.shape:
+        raise AssertionError(f"FP16 shapes differ: actual={actual.shape}, expected={expected.shape}")
+    # B128 checkpoint comparisons otherwise create several full FP32 and
+    # boolean temporaries on the host at once.
+    chunk_elements = 1 << 20
+    count = matched = 0
+    maximum = 0.0
+    for offset, (a, e) in enumerate(zip(actual.flatten().split(chunk_elements), expected.flatten().split(chunk_elements))):
+        a, e = a.float(), e.float()
+        finite = torch.isfinite(e)
+        actual_finite = torch.isfinite(a)
+        if not torch.equal(actual_finite, finite):
+            first = int(torch.nonzero(actual_finite != finite, as_tuple=False)[0, 0])
+            raise AssertionError(
+                f"Finite mask mismatch at flat index {offset * chunk_elements + first}: "
+                f"actual={a[first].item()}, expected={e[first].item()}"
+            )
+        a, e = a[finite], e[finite]
+        if e.numel():
+            diff = (a - e).abs()
+            count += diff.numel()
+            matched += int((diff <= 2**-9 + 2**-9 * e.abs()).sum())
+            maximum = max(maximum, float(diff.max()))
+    ratio = matched / count if count else 1.0
     if ratio < 0.99 or maximum > 0.1:
         raise AssertionError(f"FP16 mismatch: matched={ratio:.6f}, max_abs={maximum:.6g}")
     return {"matched_ratio": ratio, "max_abs": maximum}

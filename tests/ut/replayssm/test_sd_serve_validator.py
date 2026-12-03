@@ -54,6 +54,10 @@ class SDServeValidatorTests(unittest.TestCase):
             7,
         )
 
+    def test_cache_usage_metric_reads_exponent_and_matches_exact_name(self) -> None:
+        metrics = 'vllm:kv_cache_usage_perc{engine="0"} 9.9e-1\nvllm:kv_cache_usage_perc_total 7\n'
+        self.assertEqual(MODULE.metric_max(metrics, "vllm:kv_cache_usage_perc"), 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()

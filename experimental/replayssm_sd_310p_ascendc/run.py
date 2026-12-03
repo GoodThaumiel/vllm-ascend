@@ -28,6 +28,19 @@ from reference import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+CAPACITY_PATHS = {
+    1: ((("v12", 1, 1), ("cube", 2, 1)), "combined_vs_v12"),
+    2: ((("cube", 2, 1), ("cube_batched_compact", 2, 2)), "combined_vs_cube"),
+    3: ((("cube_batched_compact", 2, 2), ("cube_fused_compact", 2, 3)), "combined_vs_batched"),
+    4: ((("cube_batched_compact", 2, 2), ("cube_compact", 2, 4)), "combined_vs_batched"),
+}
+
+
+def capacity_paths(args: argparse.Namespace):
+    if args.mtp == 5 and args.compact_variant == 2:
+        # Compare the K=5 serve verify against Cube with the same compact.
+        return (("v12_batched_compact", 1, 2), ("cube_batched_compact", 2, 2)), "combined_vs_v12"
+    return CAPACITY_PATHS[args.compact_variant]
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,27 +68,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tile-v", type=int, choices=(32, 64), default=32)
     parser.add_argument("--cores", type=int, choices=range(1, 8), default=7)
     parser.add_argument("--status-variant", type=int, choices=(0, 1, 2), default=0)
-    parser.add_argument("--compact-variant", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--compact-variant", type=int, choices=CAPACITY_PATHS, default=1)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--capacity-workload",
-        choices=("cold", "mixed", "full_flush"),
+        choices=("cold", "mixed", "full_flush", "steady"),
         help="Run just one capacity workload for profiling",
     )
     parser.add_argument("--capacity-b32", type=Path, help="Compare scaling against a matching B32 capacity_perf report")
+    parser.add_argument("--rgdr-library", type=Path, help="Pair capacity timings with native and grouped RGDR")
+    parser.add_argument("--native-library", type=Path, help="Load the vllm_ascend_C extension directly for paired timing")
     args = parser.parse_args()
-    if args.stage == "capacity_perf" and (args.batch not in (32, 64, 128) or args.mtp not in (3, 7)):
-        parser.error("capacity_perf requires B32/B64/B128 and MTP3/7")
+    if args.stage == "capacity_perf" and args.batch not in (32, 52, 64, 80, 96, 128):
+        parser.error("capacity_perf requires B32/B52/B64/B80/B96/B128")
     if args.warmup < 0 or args.iterations < 1:
         parser.error("--warmup must be non-negative and --iterations must be positive")
     if args.capacity_workload and args.stage != "capacity_perf":
         parser.error("--capacity-workload requires capacity_perf")
+    if args.capacity_workload == "steady" and args.mtp not in (5, 7):
+        parser.error("The steady DFlash proxy requires K=5 or K=7")
     if args.capacity_b32 and (args.stage != "capacity_perf" or args.batch == 32):
         parser.error("--capacity-b32 requires capacity_perf at B64 or B128")
-    if args.stage != "capacity_perf" and args.status_variant == 2 and (args.mtp not in (3, 7) or args.tile_v != 64):
-        parser.error("Cube verify (--status-variant 2) requires MTP3/7 and --tile-v 64")
+    if args.rgdr_library and args.stage != "capacity_perf":
+        parser.error("--rgdr-library requires capacity_perf")
+    if args.native_library and not args.rgdr_library:
+        parser.error("--native-library requires --rgdr-library")
+    if args.stage != "capacity_perf" and args.status_variant == 2 and args.tile_v != 64:
+        parser.error("Cube verify (--status-variant 2) requires --tile-v 64")
     return args
 
 
@@ -602,6 +623,66 @@ def native(inp: dict[str, torch.Tensor]) -> torch.Tensor:
     )
 
 
+def time_paired_rgdr(args, cpu, expected, device) -> dict:
+    from vllm_ascend._310p.ops.rgdr_grouped import grouped_rgdr_launch_config
+
+    lengths = cpu["lengths"]
+    batch, width = cpu["q"].shape[:2]
+    valid = torch.arange(width)[None, :] < lengths[:, None]
+    offsets = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
+    slot_table = torch.zeros((batch, width), dtype=torch.int32)
+    slot_table[:, 0] = torch.arange(1, batch + 1, dtype=torch.int32)
+    slot_table[:, 1:][valid[:, 1:]] = torch.arange(batch + 1, int(offsets[-1]) + 1, dtype=torch.int32)
+    slots = slot_table[valid]
+    initial = []
+    for slot, ring_slot, pos, base in zip(*(cpu[name].tolist() for name in ("slots", "ring_slots", "positions", "bases"))):
+        state = cpu["checkpoint"][slot].double()
+        for index in range(pos):
+            physical = (base + index) % RING
+            key = cpu["k_cache"][ring_slot, :, physical].double().repeat_interleave(2, dim=0)
+            delta = cpu["d_cache"][ring_slot, :, physical].double()
+            decay = cpu["g_cache"][ring_slot, :, physical].double().exp()
+            state = decay[:, None, None] * state + delta[:, :, None] * key[:, None, :]
+        initial.append(state.half())
+    initial_state = torch.stack(initial).to(device)
+    state = torch.zeros((slots.numel() + 1, *initial_state.shape[1:]), dtype=torch.float16, device=device)
+    q, k, v, g, beta = (cpu[name][valid].to(device) for name in ("q", "k", "v", "g", "beta"))
+    accepted = torch.ones(batch, dtype=torch.int32, device=device)
+    native_in = dict(
+        query=q, key=k, value=v, g=g, beta=beta, state=state,
+        actual_seq_lengths=lengths.to(device), ssm_state_indices=slots.to(device), num_accepted_tokens=accepted,
+    )
+    table, row_offsets, gate_half = slot_table.to(device), offsets.to(device), g.half()
+    out = torch.empty_like(v)
+    cores, probe = grouped_rgdr_launch_config()
+    probe_args = () if probe is None else (probe,)
+
+    def grouped():
+        torch.ops.rgdr_v310_cube_fp16.run_(
+            q, k, v, beta, gate_half, state, table, accepted, out, DIM**-0.5, False, cores, True, row_offsets, *probe_args
+        )
+
+    def reset():
+        state[1 : batch + 1].copy_(initial_state)
+
+    results = {}
+    for name, call in (("native", partial(native, native_in)), ("grouped", grouped)):
+        reset()
+        result = call()
+        torch.npu.synchronize()
+        actual = result if name == "native" else out
+        error = fp16_error(actual.cpu(), expected["out"][valid])
+        reset()
+        graph = graph_of(call)
+        results[name] = {
+            "graph_replay_us": time_graph(graph, reset, warmup=args.warmup, iterations=args.iterations),
+            "output_vs_dense": error,
+        }
+    results["grouped"]["cores"] = cores
+    results["grouped"]["probe"] = probe
+    return results
+
+
 def graph_of(callable_):
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
@@ -799,6 +880,10 @@ def graph_and_perf(args: argparse.Namespace, device: torch.device, perf: bool) -
 
 def capacity_perf(args: argparse.Namespace, device: torch.device, workload: str) -> dict:
     cpu = make_capacity_case(args.mtp, args.batch, workload)
+    if args.rgdr_library:
+        # Use the same effective gate values for all paths, including the
+        # grouped operator whose gate ABI is FP16.
+        cpu["g"] = cpu["g"].half().float()
     gpu = clone(cpu, device)
     before = {name: gpu[name].clone() for name in CACHE}
     cur_cpu = cursor_case(cpu, args.mtp)
@@ -845,11 +930,7 @@ def capacity_perf(args: argparse.Namespace, device: torch.device, workload: str)
     untouched = torch.ones(cpu["checkpoint"].size(0), dtype=torch.bool)
     untouched[flushed_slots] = False
     timings = {}
-    paths = (
-        (("cube", 2, 1), ("cube_batched_compact", 2, 2))
-        if args.compact_variant == 2
-        else (("v12", 1, 1), ("cube", 2, 1))
-    )
+    paths, comparison = capacity_paths(args)
     for path, verify_variant, compact_variant in paths:
         reset_combined()
         verify(gpu, 64, args.cores, verify_variant)
@@ -907,7 +988,7 @@ def capacity_perf(args: argparse.Namespace, device: torch.device, workload: str)
     baseline_compact = timings[base_path]["graph_replay_us"]["compact"]
     candidate_compact = timings[candidate_path]["graph_replay_us"]["compact"]
     same_compact_timer = baseline_compact["timing_source"] == candidate_compact["timing_source"]
-    if args.compact_variant == 2:
+    if args.compact_variant >= 2:
         # Allow 5% wall-clock jitter. Require a real p50 improvement when
         # the workload folds history, and keep p90 within the same budget.
         p50_limit = 1.05 if workload == "cold" else 1.0
@@ -926,7 +1007,8 @@ def capacity_perf(args: argparse.Namespace, device: torch.device, workload: str)
         "flush_history_tokens": int((cpu["flush"] * cpu["positions"]).sum()),
         "cursor_metadata_exact": True,
         "timings": timings,
-        ("combined_vs_cube" if args.compact_variant == 2 else "combined_vs_v12"): {
+        **({"rgdr": time_paired_rgdr(args, cpu, expected, device)} if args.rgdr_library else {}),
+        comparison: {
             "p50_speedup": baseline["p50_us"] / candidate["p50_us"] if comparable else None,
             "p90_speedup": baseline["p90_us"] / candidate["p90_us"] if comparable else None,
             "status": ("PASSED" if passed else "FAILED") if comparable else "INCOMPARABLE",
@@ -1039,8 +1121,23 @@ def main() -> None:
         if args.stage in ("graph", "perf", "all"):
             report["graph"] = graph_and_perf(args, device, args.stage in ("perf", "all"))
         if args.stage == "capacity_perf":
+            if args.rgdr_library:
+                rgdr_library = args.rgdr_library.resolve(strict=True)
+                torch.ops.load_library(str(rgdr_library))
+                report["rgdr_library"] = str(rgdr_library)
+                if args.native_library:
+                    native_library = args.native_library.resolve(strict=True)
+                    torch.ops.load_library(str(native_library))
+                    report["native_library"] = str(native_library)
+                else:
+                    from vllm_ascend.utils import enable_custom_op
+
+                    if not enable_custom_op():
+                        raise RuntimeError("vllm_ascend native custom operators are unavailable")
             report["tile_v"] = 64
-            report["status_variant"] = 2 if args.compact_variant == 2 else [1, 2]
+            paths, comparison = capacity_paths(args)
+            verify_variants = sorted({variant for _, variant, _ in paths})
+            report["status_variant"] = verify_variants[0] if len(verify_variants) == 1 else verify_variants
             report["capacity_perf"] = []
             workloads = (args.capacity_workload,) if args.capacity_workload else ("cold", "mixed", "full_flush")
             for workload in workloads:
@@ -1050,7 +1147,6 @@ def main() -> None:
             if args.capacity_b32:
                 add_capacity_scaling(report, args.capacity_b32)
             if args.batch >= 64:
-                comparison = "combined_vs_cube" if args.compact_variant == 2 else "combined_vs_v12"
                 gates = [case[comparison]["status"] for case in report["capacity_perf"]]
                 report["high_batch_gate"] = "PASSED" if all(gate == "PASSED" for gate in gates) else "FAILED"
         report["status"] = "PASSED"

@@ -273,6 +273,36 @@ python3 scripts/replayssm/validate_sd_serve.py \
 - 对照 `2k/400` 无共享和 `3.6k/400` 共享约 1.6k，C1 后跑 C52，分别用 6144/8192。每次先预热一条，使用独立后缀；记录逐请求 `cached_tokens`、吞吐、TTFT、TPOT、peak running/waiting 和 KV cache usage。NPU profiling 需核对两 rank 实际算子与图模式。
 - 此级使用原生 GDN checkpoint 生命周期及可选 grouped RGDR，保持 `additional_config.replayssm_sd` 关闭。ReplaySSM SD 的 ring 需要在 768 边界物化可共享的已接受 checkpoint，并在前缀命中、抢占和槽复用时初始化独立 ring，现有 guard 继续拒绝该组合。
 
+### 公共前缀下的容量与吞吐
+
+固定约 3600 输入、400 输出和 1600 公共前缀，先测 K=5，K=7 做对照。使用至少
+384 条不同后缀。每次用新的实例或清空上一轮请求产生的缓存，只发送一条公共前缀
+预热请求。各轮保持同一物理 KV 预算、MNBT、图尺寸和 prefill 优化开关。容量轮将
+`max-num-seqs` 提到 96，先测 C52，再测 C96。两个配置保持相同的 capture sizes，
+并记录两 rank 在实际 running 批次上的图回放和回退。按 K 使用 6 或 8 的倍数。
+
+```bash
+CONCURRENCY=52  # Restart or clear the cache before repeating with 96.
+python3 scripts/replayssm/validate_sd_serve.py \
+  --url http://127.0.0.1:18083 --model dflash310 \
+  --warmup-prompt-file "$WARMUP_PROMPT" --warmup-max-tokens 16 \
+  --prompts-jsonl "$PREFIX_PROMPTS" --concurrency "$CONCURRENCY" --repetitions 4 \
+  --min-cached-tokens 1536 --max-tokens 400 --timeout 1200 \
+  --output "$RESULTS/align-k5-c$CONCURRENCY.json"
+```
+
+使用 JSON 的 `output_tokens_per_s` 比较吞吐。预热、指标读取和日志写出在计时窗口
+之外。以 `running_while_waiting_p50` 衡量有积压时的实际并发，结合峰值和
+`peak_kv_cache_usage` 确认是否达到缓存瓶颈。按前后 metrics 的增量统计 TTFT、
+TPOT、抢占和接受长度。当前启动日志的 `estimated_concurrency` 使用固定的
+2k/400 无共享口径。3.6k/400 的估算使用实报 `pool_blocks`、各 group page
+和已命中的 1536 tokens。
+
+ReplaySSM SD 支持 align 后复用这一矩阵。同一并发比较算子改动的成本，再分别在
+饱和负载下比较有效并发收益。解码阶段的吞吐比约为
+`running 比 × 每请求每轮接受数比 ÷ decode 轮时延比`。整轮请求吞吐以 JSON
+实测为准，包含未缓存后缀的 prefill 和混批影响。
+
 DFlash prepare 的独立回归可在单卡运行。它比较两组 draft page table 共享 1536-token 前缀、各行使用独立后续页的场景，包含 rejected lane、重用不同后续页和 32B 哨兵。
 
 ```bash

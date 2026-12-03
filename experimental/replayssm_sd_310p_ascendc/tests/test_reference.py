@@ -20,7 +20,7 @@ from experimental.replayssm_sd_310p_ascendc.reference import (
 
 class ReferenceTests(unittest.TestCase):
     def test_capacity_mixed_workload_preserves_row_distribution(self):
-        for mtp in (3, 7):
+        for mtp in (3, 5, 7):
             with self.subTest(mtp=mtp):
                 width = mtp + 1
                 case = make_capacity_case(mtp, 32, "mixed")
@@ -31,6 +31,14 @@ class ReferenceTests(unittest.TestCase):
                 self.assertLess(int(case["flush"].sum()), 32)
                 self.assertEqual(int(case["lengths"].max()), width)
                 self.assertTrue(torch.all(case["positions"] + case["lengths"] <= HISTORY))
+
+    def test_steady_workload_uses_full_windows_and_flushes_previous_accepts(self):
+        for k in (5, 7):
+            with self.subTest(k=k):
+                case = make_capacity_case(k, 2, "steady")
+                self.assertEqual(case["lengths"].tolist(), [k + 1, k + 1])
+                self.assertEqual(case["positions"].tolist(), [k, k + 1])
+                self.assertEqual(case["flush"].tolist(), [1, 1])
 
     def test_projected_verify_matches_dense_recurrence(self):
         for mtp, length, pos, base in ((3, 4, 0, 0), (7, 1, 7, 29), (7, 8, 16, 31)):

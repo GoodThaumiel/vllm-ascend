@@ -66,14 +66,20 @@ def run_request(
         return {"status": "FAILED", "latency_s": round(time.monotonic() - started, 3), "error": str(exc)}
 
 
-def waiting_count(metrics: str) -> float | None:
+def metric_max(metrics: str, name: str) -> float | None:
     values = [
         float(match.group(1))
-        for line in metrics.splitlines()
-        if line.startswith("vllm:num_requests_waiting")
-        if (match := re.search(r"\s([-+]?\d+(?:\.\d+)?)$", line))
+        for match in re.finditer(
+            rf"^{re.escape(name)}(?:\{{[^\n]*\}})?[ \t]+([-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)$",
+            metrics,
+            re.MULTILINE,
+        )
     ]
     return max(values) if values else None
+
+
+def waiting_count(metrics: str) -> float | None:
+    return metric_max(metrics, "vllm:num_requests_waiting")
 
 
 def latency_summary(results: list[dict]) -> dict[str, float | None]:
@@ -189,21 +195,27 @@ def main() -> int:
         warmup = {key: warmup[key] for key in ("status", "latency_s", "usage")}
 
     stop_polling = threading.Event()
-    waiting_samples: list[float] = []
+    samples: list[tuple[float | None, float | None, float | None]] = []
 
-    def poll_waiting() -> None:
+    def poll_scheduler() -> None:
         while not stop_polling.wait(0.25):
             try:
-                value = waiting_count(get_text(args.url, "/metrics", timeout=5))
-                if value is not None:
-                    waiting_samples.append(value)
+                metrics = get_text(args.url, "/metrics", timeout=5)
+                samples.append(
+                    (
+                        waiting_count(metrics),
+                        metric_max(metrics, "vllm:num_requests_running"),
+                        metric_max(metrics, "vllm:kv_cache_usage_perc"),
+                    )
+                )
             except (HTTPError, URLError, TimeoutError):
                 continue
 
     before = get_text(args.url, "/metrics")
-    poller = threading.Thread(target=poll_waiting, daemon=True)
+    poller = threading.Thread(target=poll_scheduler, daemon=True)
     poller.start()
     results: list[dict] = [{} for _ in range(args.concurrency * args.repetitions)]
+    started = time.monotonic()
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futures = {
             pool.submit(
@@ -220,6 +232,7 @@ def main() -> int:
         }
         for future in as_completed(futures):
             results[futures[future]] = future.result()
+    elapsed = time.monotonic() - started
     stop_polling.set()
     poller.join(timeout=6)
     after = get_text(args.url, "/metrics")
@@ -246,6 +259,10 @@ def main() -> int:
         and (row.get("cached_tokens") is None or row["cached_tokens"] < args.min_cached_tokens)
     ]
     passed = all(row.get("status") == "PASSED" for row in results) and not mismatches and not prefix_cache_misses
+    completion_tokens = sum(len(row["token_ids"]) for row in results if row.get("status") == "PASSED")
+    running_while_waiting = [
+        running for waiting, running, _ in samples if waiting is not None and waiting > 0 and running is not None
+    ]
     report = {
         "status": "PASSED" if passed else "FAILED",
         "model": args.model,
@@ -254,7 +271,13 @@ def main() -> int:
         "max_tokens": args.max_tokens,
         "prompt_chars": [len(value) for value in prompts],
         "prompt_sha256": [hashlib.sha256(value.encode()).hexdigest() for value in prompts],
-        "peak_waiting_requests": max(waiting_samples, default=None),
+        "measured_elapsed_s": round(elapsed, 3),
+        "completion_tokens": completion_tokens,
+        "output_tokens_per_s": round(completion_tokens / elapsed, 3),
+        "peak_waiting_requests": max((waiting for waiting, _, _ in samples if waiting is not None), default=None),
+        "peak_running_requests": max((running for _, running, _ in samples if running is not None), default=None),
+        "running_while_waiting_p50": statistics.median(running_while_waiting) if running_while_waiting else None,
+        "peak_kv_cache_usage": max((usage for _, _, usage in samples if usage is not None), default=None),
         "latency": latency_summary(results),
         "mismatched_request_indices": mismatches,
         "first_divergences": divergences,

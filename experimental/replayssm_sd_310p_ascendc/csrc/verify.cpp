@@ -95,8 +95,8 @@ void verify(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
   TORCH_CHECK(status_variant >= 0 && status_variant <= 2,
               "status_variant must be 0 (V11), 1 (V12), or 2 (Cube)");
   if (status_variant == 2) {
-    TORCH_CHECK(heads == 8 && value_heads == 16 && tile_v == 64 && (tokens == 4 || tokens == 8),
-                "Cube verify requires HK=8, HV=16, MTP3/7 and tile_v=64 status layout");
+    TORCH_CHECK(heads == 8 && value_heads == 16 && tile_v == 64,
+                "Cube verify requires HK=8, HV=16, and tile_v=64 status layout");
   }
   TORCH_CHECK(std::isfinite(scale) && scale > 0, "scale must be finite and positive");
 
