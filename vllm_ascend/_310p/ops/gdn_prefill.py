@@ -78,3 +78,53 @@ def store_prefill_checkpoint(state, slots, checkpoint, *, allow_index_copy):
         state.index_copy_(0, slots.to(torch.int64), checkpoint)
     else:
         state[slots] = checkpoint
+
+
+def load_prefill_checkpoint(state, slots, has_initial_state, *, allow_masked_fill=False):
+    initial = state[slots].contiguous()
+    if (
+        allow_masked_fill
+        and supports_device(initial.device)
+        and initial.dtype == torch.float16
+        and initial.shape[1:] == (16, 128, 128)
+        and has_initial_state.shape == (initial.shape[0],)
+        and has_initial_state.dtype == torch.bool
+        and has_initial_state.device == initial.device
+    ):
+        return initial.masked_fill_(~has_initial_state[:, None, None, None], 0)
+    initial[~has_initial_state, ...] = 0
+    return initial
+
+
+def index_copy_prefill_outputs(out, spec_indices, prefill_indices, spec_out, prefill_out) -> bool:
+    """Use ScatterUpdate on the verified FP16 mixed-prefill output layout."""
+    if not supports_device(out.device) or out.shape[1:] != (16, 128) or not 0 < out.shape[0] <= 8192:
+        return False
+    for output in (out, spec_out, prefill_out):
+        if (
+            output.device != out.device
+            or output.dtype != torch.float16
+            or output.shape[1:] != out.shape[1:]
+            or output.storage_offset() % FP16_ALIGNMENT_ELEMENTS
+            or not output.is_contiguous()
+            or torch_npu.get_npu_format(output) not in BASE_NPU_FORMATS
+        ):
+            return False
+    for indices, values in ((spec_indices, spec_out), (prefill_indices, prefill_out)):
+        if (
+            indices.device != out.device
+            or indices.shape != (values.shape[0],)
+            or indices.dtype not in (torch.int32, torch.int64)
+            or not indices.is_contiguous()
+        ):
+            return False
+    if spec_out.shape[0] + prefill_out.shape[0] != out.shape[0]:
+        return False
+
+    # MRv1's mixed metadata partitions the output rows into disjoint index sets.
+    # The split index tensors may be views of a single argsort output.
+    spec_rows = spec_indices.to(torch.int64, copy=spec_indices.storage_offset() != 0)
+    prefill_rows = prefill_indices.to(torch.int64, copy=prefill_indices.storage_offset() != 0)
+    out.index_copy_(0, spec_rows, spec_out)
+    out.index_copy_(0, prefill_rows, prefill_out)
+    return True

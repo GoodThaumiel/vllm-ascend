@@ -923,3 +923,52 @@ NZ 低 0.36–0.69 ms，峰值差约 0.01 MiB，且五类指纹与原基线
 | 3 段 / 偏斜 | 60.354 ms | 59.814 ms |
 | 10 段 / 均匀 | 62.958 ms | 62.271 ms |
 | 10 段 / 偏斜 | 61.713 ms | 61.098 ms |
+
+## 23. Mixed prefill GDN 索引读写
+
+两个操作单独测试。checkpoint 读取仍从 cache gather 到独立张量，
+冷启动页用 broadcast `masked_fill_` 清零。写回把 spec 和 prefill
+输出散回原 batch 行，对受控布局使用现有 `index_copy_`。
+候选只匹配 310P3 FP16 16 heads / dim128 的连续输出布局。对 argsort
+切出来的有偏移索引重新分配存储，并转换成 INT64。源张量和输出
+的逻辑形状保持不变。
+
+```bash
+python3 -m experimental.chunk_gdr_310p_ascendc.bench_prefill_index \
+  --output "$RESULTS/prefill-index.json"
+for mode in baseline guarded_index_copy; do
+  msprof --output="$RESULTS/prefill-index-$mode" --ai-core=on --task-time=l0 --aicore-shape=on \
+    --application="python3 -m experimental.chunk_gdr_310p_ascendc.bench_prefill_index --profile-merge $mode --output $RESULTS/prefill-index-prof-$mode.json"
+done
+```
+
+在 Ascend310P3 / CANN 9.2.1 / torch_npu 2.10.0.post7 上，
+5 次预热、20 次同步 wall。state 模拟 TP2 单 rank 的 16×128×128
+FP16 checkpoint，冷暖比例 1:1，覆盖连续及间隔页，冷页写入 NaN
+后检验全部清零。写回探针逐位核对完整输出及前后围栏。总行数
+包括实际 spec 行，INT32/INT64 各测一组。下表为实际入口 INT64
+的 p50，包含对有偏移索引重新分配。
+
+| Mixed 总行 | spec 行 | 两次 IndexPut | 受控 ScatterUpdate |
+| ---: | ---: | ---: | ---: |
+| 4096 | 96 | 2.527 ms | 0.810 ms |
+| 6144 | 128 | 3.470 ms | 1.065 ms |
+| 8191 | 128 | 4.351 ms | 1.355 ms |
+| 8192 | 256 | 4.414 ms | 1.341 ms |
+
+B16、B32、B64 的 checkpoint 清零改动在连续和间隔页上分别节省
+约 0.08–0.12 ms。B4 的样本波动较明显。把两次 IndexPut 拼成一次
+通常增加完整输出复制，无稳定收益。
+
+可选开关 `additional_config.prefill_gdn_index_ops` 默认关闭，
+仅作用于 310P 有实际 prefill、未捕获的 batch。沿用第 8、21 节
+验证服务时，在客户端填写 `--metadata prefill_gdn_index_ops=0` 或
+`prefill_gdn_index_ops=1`。重点检查实际混合批次中的 token 分区和
+两 rank 的 IndexPut/ScatterUpdate，单纯 prefill 无 spec 行时只
+涉及 checkpoint 初始状态读取。
+
+8192/256 的 INT64 二次 profile 各有 21 次 writeback。msprof 中
+spec、prefill 两个 IndexPut 的任务 p50 为 0.422、3.788 ms。
+候选分别出现 0.034、1.027 ms 的 ScatterUpdate，以及约 3 µs
+的索引 TensorMove。所有数据分区和围栏仍通过，profile 任务
+耗时与同步 wall 分别记录。

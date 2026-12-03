@@ -426,6 +426,7 @@ class AscendConfig:
             "prefill_qkvz_nz": false,
             "prefill_qkvz_pad_row": false,
             "prefill_gdn_flat_cat": false,
+            "prefill_gdn_index_ops": false,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -576,6 +577,7 @@ class AscendConfig:
     prefill_qkvz_nz: bool = False
     prefill_qkvz_pad_row: bool = False
     prefill_gdn_flat_cat: bool = False
+    prefill_gdn_index_ops: bool = False
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.

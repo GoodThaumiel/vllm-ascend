@@ -29,7 +29,12 @@ from vllm_ascend._310p.operator_libraries import operators_registered
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
-from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkpoint
+from vllm_ascend._310p.ops.gdn_prefill import (
+    index_copy_prefill_outputs,
+    load_prefill_checkpoint,
+    prefill_conv,
+    store_prefill_checkpoint,
+)
 from vllm_ascend._310p.ops.replayssm_sd import replayssm_sd_310p_decode
 from vllm_ascend._310p.ops.replayssm_sd_trace import active_trace
 from vllm_ascend._310p.ops.rgdr_grouped import grouped_rgdr_launch_config
@@ -223,12 +228,12 @@ def _merge_spec_and_non_spec_outputs_310(
     non_spec_token_indx: torch.Tensor,
     core_attn_out_spec: torch.Tensor,
     core_attn_out_non_spec: torch.Tensor,
+    *,
+    allow_index_copy: bool = False,
 ) -> None:
     """Merge spec/non-spec GDN outputs back into the batch layout.
 
-    Avoid NPU ``index_copy_`` (IndexPutV2) which fails on some layouts; use
-    direct indexing instead. Validate lengths so mixed prefill+spec batches
-    do not pass mismatched tensors from spec ops.
+    Direct indexing supports layouts outside the ScatterUpdate prefill contract.
     """
     spec_out = core_attn_out_spec.squeeze(0)
     non_spec_out = core_attn_out_non_spec.squeeze(0)
@@ -239,6 +244,10 @@ def _merge_spec_and_non_spec_outputs_310(
     if non_spec_out.shape[0] != n_non_spec:
         raise RuntimeError(f"GDN non-spec output length {non_spec_out.shape[0]} != non_spec_token_indx {n_non_spec}")
     out = core_attn_out[:num_actual_tokens]
+    if allow_index_copy and index_copy_prefill_outputs(
+        out, spec_token_indx, non_spec_token_indx, spec_out, non_spec_out
+    ):
+        return
     out[spec_token_indx] = spec_out
     out[non_spec_token_indx] = non_spec_out
 
@@ -290,6 +299,10 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         conv_state = self_kv_cache[0]
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        prefill_config = None
+        if attn_metadata.num_prefills > 0 and not _EXTRA_CTX.capturing:
+            prefill_config = get_ascend_config()
+        use_prefill_index_ops = prefill_config is not None and prefill_config.prefill_gdn_index_ops
 
         if not enable_sp():
             mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -456,8 +469,12 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
 
             # 2.2: Process the remaining part
             if attn_metadata.num_prefills > 0:
-                initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
-                initial_state[~has_initial_state, ...] = 0
+                initial_state = load_prefill_checkpoint(
+                    ssm_state,
+                    non_spec_state_indices_tensor,
+                    has_initial_state,
+                    allow_masked_fill=use_prefill_index_ops,
+                )
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -472,7 +489,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     cu_seqlens=non_spec_query_start_loc,
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
-                    flat_varlen_padding=not _EXTRA_CTX.capturing and get_ascend_config().prefill_gdn_flat_cat,
+                    flat_varlen_padding=prefill_config is not None and prefill_config.prefill_gdn_flat_cat,
                 )
 
                 # Init cache
@@ -523,6 +540,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 non_spec_token_indx,
                 core_attn_out_spec,
                 core_attn_out_non_spec,
+                allow_index_copy=use_prefill_index_ops,
             )
         elif spec_sequence_masks is not None:
             if not enable_sp():

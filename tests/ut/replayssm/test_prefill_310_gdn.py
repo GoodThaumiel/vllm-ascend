@@ -64,6 +64,33 @@ class Prefill310GDNTest(unittest.TestCase):
             self.ops["store_prefill_checkpoint"](backing[1::2], slots, checkpoint, allow_index_copy=enabled)
             torch.testing.assert_close(backing, expected, atol=0, rtol=0)
 
+    def test_prefill_checkpoint_mask_zeroes_discarded_nan_without_writing_cache(self):
+        state = torch.ones((4, 16, 128, 128), dtype=torch.float16)
+        state[-1].fill_(float("nan"))
+        slots = torch.tensor([-1, 2], dtype=torch.int32)
+        has_state = torch.tensor([False, True])
+        old_values = state.view(torch.int16).clone()
+        initial = self.ops["load_prefill_checkpoint"](state, slots, has_state, allow_masked_fill=True)
+        torch.testing.assert_close(initial[0], torch.zeros_like(initial[0]), atol=0, rtol=0)
+        torch.testing.assert_close(initial[1], state[2], atol=0, rtol=0)
+        torch.testing.assert_close(state.view(torch.int16), old_values, atol=0, rtol=0)
+
+    def test_scatter_update_handles_split_indices_and_preserves_output_tail(self):
+        backing = torch.full((9, 16, 128), -17, dtype=torch.float16)
+        out = backing[1:-1]
+        order = torch.tensor([0, 1, 3, 4, 2, 5, 6])
+        prefill_rows, spec_rows = order.split((4, 3))
+        prefill_out = torch.ones((4, 16, 128), dtype=torch.float16)
+        spec_out = torch.full((3, 16, 128), 2, dtype=torch.float16)
+        scatter = self.ops["index_copy_prefill_outputs"]
+        self.assertTrue(scatter(out, spec_rows, prefill_rows, spec_out, prefill_out))
+        torch.testing.assert_close(out[spec_rows], spec_out, atol=0, rtol=0)
+        torch.testing.assert_close(out[prefill_rows], prefill_out, atol=0, rtol=0)
+        self.assertTrue(bool((backing[[0, -1]] == -17).all()))
+        before = backing.clone()
+        self.assertFalse(scatter(out, spec_rows, prefill_rows, spec_out.transpose(1, 2), prefill_out))
+        torch.testing.assert_close(backing, before, atol=0, rtol=0)
+
 
 class Prefill310ChunkPaddingTest(unittest.TestCase):
     def test_flat_padding_preserves_zero_rows_and_unpadded_offsets(self):
