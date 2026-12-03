@@ -33,6 +33,7 @@ from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkpoint
 from vllm_ascend._310p.ops.layernorm import AscendGemmaRMSNorm310
 from vllm_ascend._310p.ops.prefill_gmm import EXPERTS, TOP_K, dispatch_prequantized, prefill_gmm_ops
+from vllm_ascend._310p.ops.prefill_q_norm import load_prefill_gated_norm_library, prefill_gdn_gated_norm
 from vllm_ascend.device.device_op import Ascend310PDeviceAdaptor
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
@@ -332,6 +333,17 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
             flat_varlen_padding=mode != "baseline",
         )
         store_prefill_checkpoint(state, slots, checkpoint.to(state.dtype), allow_index_copy=True)
+        if args.gdn_gate != "native":
+            gated = prefill_gdn_gated_norm(
+                gdn.view(rows, VALUE_HEADS, HEAD_DIM),
+                z.view(rows, VALUE_HEADS, HEAD_DIM),
+                f.head_norm,
+                1e-6,
+                folded=args.gdn_gate == "folded",
+            )
+            if gated is None:
+                raise RuntimeError("The GDN prefill dispatch declined the packed gate")
+            return gated.flatten(-2), checkpoint
         gdn = gdn.reshape(-1, HEAD_DIM)
         if mode in GATED_MODES:
             gate = z.view(rows, VALUE_HEADS, HEAD_DIM)
@@ -488,6 +500,8 @@ def run(args, device, rank):
     runtime = inspect_runtime(args.package, device.index, check_conv=True)
     if any(mode in GATED_MODES for mode in args.modes):
         torch.ops.load_library(str(args.gated_norm_library.resolve(strict=True)))
+    if args.gdn_gate != "native" and load_prefill_gated_norm_library() is None:
+        raise RuntimeError("The selected operator bundle does not include the GDN gated norm")
     f = fixture(device)
     context = SimpleNamespace(attn_metadata={"gdn": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
     cases = []
@@ -569,6 +583,7 @@ def run(args, device, rank):
         "moe_path": args.moe_path,
         "hidden_norm": args.hidden_norm,
         "conv_input": args.conv_input or "auto",
+        "gdn_gate": args.gdn_gate,
         "warmup": args.warmup,
         "repeats": args.repeats,
         "cases": cases,
@@ -623,12 +638,15 @@ def main():
         default="manual",
     )
     parser.add_argument("--conv-input", choices=("packed", "strided"), help="Isolate the Conv1d projection view")
+    parser.add_argument("--gdn-gate", choices=("native", "packed", "folded"), default="native")
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
     gated_positions = [i for i, mode in enumerate(args.modes) if mode in GATED_MODES]
+    if args.gdn_gate != "native" and gated_positions:
+        parser.error("--gdn-gate selects the prefill dispatch without experimental gated modes")
     if gated_positions and (args.gated_norm_library is None or "flat_pad" not in args.modes[: gated_positions[0]]):
         parser.error("gated modes require --gated-norm-library and a preceding flat_pad mode")
     if args.hybrid_cases and gated_positions:

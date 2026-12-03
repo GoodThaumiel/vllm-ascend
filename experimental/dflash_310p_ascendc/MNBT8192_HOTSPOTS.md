@@ -379,6 +379,13 @@ Hidden RMSNorm 参与对照时，从两侧前置检查 JSON 各读取
 `prefill_310p_hidden_norm` 和 `prefill_310p_hidden_norm_residual`
 的实际调用。
 
+GDN 门控参与对照时，用同一前置检查获取两侧的
+`gated_norm_bundle_sha256` 并写入客户端 `--metadata`，
+未安装的库记录为 `absent`。候选的 target prefill trace
+应在两 rank 出现 `prefill_310p_gated_norm`，同时记录
+前后相邻的 RMSNorm、Slice、SiLU 和 Mul。确认 decode
+及 draft 的 trace 中仍走各自原有入口。
+
 批量客户端窗口用 `--metric window`，逐请求 p50 用
 `--metric request`。当原始 3200 ms 来自设备任务和时，客户端
 加 `--paired-only`，使用同负载的原生实测作为 10% 对照。
@@ -2427,3 +2434,92 @@ Conv 输出与缓存两侧各 2/2 通过，候选的 hidden RMSNorm
 匹配。测试使用 310P3 卡 0、CANN 9.2.1、torch
 2.10.0+cpu、torch_npu 2.10.0.post7。镜像 smoke
 覆盖库加载与单算子，真实 TP2 服务按第 8 节验收。
+
+## 46. Qwen GDN 输出投影直接读取 gate
+
+310P worker patch 在 Qwen 的 `_output_projection` 入口
+读取原始 Z 视图。只在 target prefill、原生 310P norm
+在 gate 之前执行、SiLU、FP16 `[tokens,16,128]` 和行距
+6144 的情况下使用第 24 节 gate-only 内核。原生 RMSNorm
+及 FP16 的 SiLU 舍入点保留。旧镜像或未注册库沿用原始
+分派。新 profile `mnbt8192-gdn-gate` 叠加在
+`mnbt8192-strided-conv` 之上。
+
+上板入口验证使用 `005d4b6` 加候选 Python 接入、
+原 gate-only 内核的 CANN 9.2.1 构建。110 卡 0、
+Ascend310P3、torch 2.10.0+cpu、torch_npu
+2.10.0.post7，合成 Qwen3.6-35B-A3B TP2 单 rank
+输入。通过实际的 RMSNormGated OOT 注册构造 norm，
+再调用 Qwen 已安装的 worker patch。4096/8192 两种
+行数分别验证 prefill 选择了候选，decode、draft、
+模拟 capture 状态和 sigmoid 走原路径，10 项输出均与
+原投影逐位相同。此处以恒等映射代替后续输出 linear，
+范围仅包含该入口的归一化与门控。
+
+### 折半归约的完整融合
+
+使用同一台 110 服务器的 Ascend310P3 卡 0、CANN 9.2.1、
+torch 2.10.0+cpu、torch_npu 2.10.0.post7，`8194b6a`
+加 mode 5 实验源码。CANN 原生 `rms_norm_merge_n.h`
+和 `reduce_common.h` 的实现先按 lane 折半相加，再归约，
+最后使用 Sqrt/Div。候选按此顺序在 FP32 运算，保留
+原生 norm、SiLU 和输出乘法各阶段的 FP16 舍入点。
+
+合成 35B-A3B TP2 单 rank 单算子探针，16 heads、
+宽度 128，样本包括 5/65/4096/6144/8191/8192 行，
+以及近零、全零、较大幅值和非单位 gamma。
+8192 用两份种子。七组 gate-only 和完整融合均与原生
+输出逐位一致。大规格各模式预热 6 次，交错采样 30 次，
+下表为 NPU Event p50，单位 ms。
+
+| token 行数 | 原生链路 | 门控融合 | 完整融合 |
+| ---: | ---: | ---: | ---: |
+| 4096 | 1.434 | 1.189 | 0.967 |
+| 6144 | 2.018 | 1.712 | 1.399 |
+| 8191 | 2.660 | 2.234 | 1.836 |
+| 8192，seed 77 | 2.674 | 2.245 | 1.830 |
+| 8192，seed 101 | 2.674 | 2.240 | 1.834 |
+
+首轮四层候选被格式检查拒绝。复现确认 chunk GDN 输出
+是连续线性存储，CANN 格式号为 0；Z 和权重为 ND。修正
+后允许该连续输入使用 0 或 2，保持对分块物理格式的限制。
+
+修复后的配对四层代理使用三层 GDN 和一层 target 全注意力，
+合成 35B-A3B TP2 单 rank，公共前缀缓存，合计 6144 或
+8192 行。三个模式共用同一算子库文件，Gemma 预取、strided
+Conv、GMM1 索引搬入、路由 V2 与 legacy H/O 保持启用。
+A/B/C/C/B/A 各预热 4 次、同步 wall 采样 10 次。
+各版本两轮 p50 的中位数如下，单位 ms。所有六组的最终
+输出、MoE 路由、GDN checkpoint、conv/SSM backing
+及全注意力 KV 指纹均一致。
+
+| 分段 | 路由 | 原生门控 | 门控融合 | 完整融合 |
+| --- | --- | ---: | ---: | ---: |
+| 8192 对齐前缀 | 均匀 | 209.421 | 207.794 | 207.855 |
+| 8192 对齐前缀 | 偏斜 | 208.449 | 206.666 | 206.531 |
+| 8192 不均匀 | 均匀 | 209.860 | 207.463 | 207.824 |
+| 8192 不均匀 | 偏斜 | 208.623 | 206.853 | 206.520 |
+| 6144 对齐前缀 | 均匀 | 155.856 | 155.225 | 154.128 |
+| 6144 对齐前缀 | 偏斜 | 153.400 | 152.962 | 152.441 |
+
+8192 的两个融合路径对四层 wall 改善约 0.75%–1.14%。
+完整融合单算子更快，四层中的两种融合差小于 0.37 ms。
+实际 Qwen 入口板测与设备 trace 用于决定镜像候选。
+
+8192 对齐前缀、均匀路由的单 forward trace，三路指纹
+一致。全部任务数依次为 497、488、485，设备任务和分别为
+209.060、205.634、204.601 ms。门控融合和完整融合都去掉
+三次 Z 列复制，完整融合还吸收三次 `[131072,128]` 的
+原生 RMSNorm，约 2.511 ms。新 kernel 的三次任务和
+在两候选中分别为 3.846 和 5.279 ms。完整融合在该 trace
+回收 4.459 ms，作为候选镜像的优先路径。旧的实验绑定
+只注册 `forward` 时，独立 gate-only 路径仍可使用。
+
+同版 mode 5 另通过实际 Qwen RMSNormGated OOT 入口
+的 4096/8192 行回归。两组 prefill 选中完整融合，
+decode、draft、模拟 capture 和 sigmoid 进入原入口。
+十项 FP16 输出逐位一致。随后用 CANN 9.2.1 从
+`a087f80` 工作树构建命名绑定。前置检查从同一 staged
+bundle 映射绑定及设备库，确认 `gated_norm_folded=true`。
+4096/6144/8191/8192 行重跑同五路实际 Qwen OOT 入口，
+20 项输出均逐位一致。

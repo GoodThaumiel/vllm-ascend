@@ -1,6 +1,7 @@
 from dataclasses import replace
 from functools import wraps
 
+import torch
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.third_party.flash_linear_attention.ops import index as fla_index
 
@@ -9,6 +10,8 @@ from vllm_ascend._310p.ops.fla.idex import (
     prepare_chunk_indices_310,
     prepare_chunk_offsets_310,
 )
+from vllm_ascend._310p.ops.layernorm import AscendRMSNormGated310
+from vllm_ascend._310p.ops.prefill_q_norm import prefill_gdn_gated_norm
 from vllm_ascend._310p.ops.replayssm_sd import initialize_replayssm_sd_310p
 from vllm_ascend._310p.spec_decode.llm_base_proposer_310 import AscendSpecDecodeBaseProposer310
 from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
@@ -37,6 +40,7 @@ QwenGatedDeltaNetAttention.get_state_dtype = AscendGatedDeltaNetAttention310.get
 
 _original_gdn_init = QwenGatedDeltaNetAttention.__init__
 _original_gdn_get_kv_cache_spec = QwenGatedDeltaNetAttention.get_kv_cache_spec
+_original_gdn_output_projection = QwenGatedDeltaNetAttention._output_projection
 
 
 @wraps(_original_gdn_init)
@@ -57,6 +61,27 @@ def _gdn_get_kv_cache_spec_with_replayssm_sd(self, vllm_config):
 
 QwenGatedDeltaNetAttention.__init__ = _gdn_init_with_replayssm_sd
 QwenGatedDeltaNetAttention.get_kv_cache_spec = _gdn_get_kv_cache_spec_with_replayssm_sd
+
+
+@wraps(_original_gdn_output_projection)
+def _gdn_output_projection_with_packed_gate(self, core_attn_out, z):
+    norm = self.norm
+    if (
+        not torch.compiler.is_compiling()
+        and isinstance(norm, AscendRMSNormGated310)
+        and norm._forward_method == norm.forward_oot
+        and norm.group_size is None
+        and norm.norm_before_gate
+        and norm.activation in ("silu", "swish")
+    ):
+        gated = prefill_gdn_gated_norm(core_attn_out, z, norm.weight, norm.eps)
+        if gated is not None:
+            output, _ = self.out_proj(gated.flatten(-2))
+            return output
+    return _original_gdn_output_projection(self, core_attn_out, z)
+
+
+QwenGatedDeltaNetAttention._output_projection = _gdn_output_projection_with_packed_gate
 
 # 310P: make Qwen GDN use the 310P attention backend, including the
 # MTP ACL graph padding replay fixes provided by gdn_attn_builder_310.py.

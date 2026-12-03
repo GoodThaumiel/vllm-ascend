@@ -91,17 +91,15 @@ class CompareMnbt8192ABTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing conv_bundle_sha256"):
             self.run_pair(conv_bundle_sha256="b6")
 
-    def test_compares_hidden_norm_by_operator_bundle(self):
-        result = self.run_pair(
-            baseline_routes={"hidden_norm_bundle_sha256": "absent"},
-            hidden_norm_bundle_sha256="b8",
-            gmm_bundle_sha256="a4",
-        )
-        self.assertTrue(result["passed"])
-        self.assertEqual(result["bundles"]["baseline"]["hidden_norm_bundle_sha256"], "absent")
-        self.assertEqual(result["bundles"]["candidate"]["hidden_norm_bundle_sha256"], "b8")
-        with self.assertRaisesRegex(ValueError, "missing hidden_norm_bundle_sha256"):
-            self.run_pair(hidden_norm_bundle_sha256="b8")
+    def test_compares_optional_norms_by_operator_bundle(self):
+        for field in ("hidden_norm_bundle_sha256", "gated_norm_bundle_sha256"):
+            with self.subTest(field=field):
+                result = self.run_pair(baseline_routes={field: "absent"}, gmm_bundle_sha256="a4", **{field: "b8"})
+                self.assertTrue(result["passed"])
+                self.assertEqual(result["bundles"]["baseline"][field], "absent")
+                self.assertEqual(result["bundles"]["candidate"][field], "b8")
+                with self.assertRaisesRegex(ValueError, f"missing {field}"):
+                    self.run_pair(**{field: "b8"})
 
     def test_compares_online_qkvz_route_with_same_bundles(self):
         result = self.run_pair(baseline_routes={"prefill_qkvz_nz": "0"}, prefill_qkvz_nz="1", gmm_bundle_sha256="a4")

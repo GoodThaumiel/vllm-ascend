@@ -19,7 +19,7 @@ vLLM-Ascend 安装指向 `/vllm-workspace/vllm-ascend`。已有同版本容器�
 对比使用同一个 checkout、同一基础镜像构建两份镜像。
 如果基础镜像或 checkout 带有之前构建的可选 prefill `.so`，
 安装阶段按当前 profile 清理未选中的 Q RMSNorm、路由和
-hidden RMSNorm 产物。
+hidden RMSNorm、GDN 门控归一化产物。
 
 ```bash
 docker build -f Dockerfile.310p-dflash --build-arg PREFILL_OP_PROFILE=baseline \
@@ -80,10 +80,18 @@ baseline 的容器可用
 `conv_strided`，预期候选为 true、对照为 false。
 [输入布局与板测](MNBT8192_HOTSPOTS.md#45-conv1d-直接读取-qkvz-列切片)。
 
+验证 Qwen GDN 完整门控归一化时，候选用
+`PREFILL_OP_PROFILE=mnbt8192-gdn-gate`，对照用
+`mnbt8192-strided-conv`。前置检查加
+`--check-optional-prefill`，候选应报告
+`gated_norm_folded=true` 和非空的 `gated_norm_bundle_sha256`。
+服务参数沿用 strided Conv 组。
+[三路门控消融](MNBT8192_HOTSPOTS.md#46-qwen-gdn-输出投影直接读取-gate)。
+
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用
-`PREFILL_OP_PROFILE=mnbt8192-strided-conv`。在构建机从同一个
+`PREFILL_OP_PROFILE=mnbt8192-gdn-gate`。在构建机从同一个
 已提交的版本构建两侧，启动服务时沿用相同 DFlash K、图大小、
 显存预算、并发和前缀热身。保留现有 `additional_config`，在候选
 侧合并以下键。对照侧使用这些键的缺省值。

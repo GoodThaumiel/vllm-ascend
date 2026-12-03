@@ -77,7 +77,7 @@ public:
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             if (!preNormalized) {
-                Normalize(xf, tmp, xHalf, gamma, ss, scales, rows, eps, mode == 3);
+                Normalize(xf, tmp, xHalf, gamma, ss, scales, rows, eps, mode);
             }
             Cast(tmp, zHalf, RoundMode::CAST_NONE, count);
             PipeBarrier<PIPE_V>();
@@ -116,26 +116,42 @@ public:
 private:
     __aicore__ inline void Normalize(LocalTensor<float> xf, LocalTensor<float> tmp, LocalTensor<half> xHalf,
                                     LocalTensor<float> gamma, LocalTensor<float> ss, LocalTensor<float> scales,
-                                    uint32_t rows, float eps, bool refine)
+                                    uint32_t rows, float eps, uint32_t mode)
     {
         const uint32_t count = rows * kWidth;
         Cast(xf, xHalf, RoundMode::CAST_NONE, count);
         PipeBarrier<PIPE_V>();
         Mul(tmp, xf, xf, count);
         PipeBarrier<PIPE_V>();
-        WholeReduceSum(ss, tmp, kVec, rows, 1, 1, kRowBlocks);
-        WholeReduceSum(ss[kRows], tmp[kVec], kVec, rows, 1, 1, kRowBlocks);
-        PipeBarrier<PIPE_V>();
-        Add(ss, ss, ss[kRows], rows);
+        if (mode == 5) {
+            // CANN RMSNorm folds the two halves before reducing across lanes.
+            const BinaryRepeatParams rowStride{1, 1, 1, kRowBlocks, kRowBlocks, kRowBlocks};
+            Add(tmp, tmp, tmp[kVec], kVec, rows, rowStride);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(ss, tmp, kVec, rows, 1, 1, kRowBlocks);
+        } else {
+            WholeReduceSum(ss, tmp, kVec, rows, 1, 1, kRowBlocks);
+            WholeReduceSum(ss[kRows], tmp[kVec], kVec, rows, 1, 1, kRowBlocks);
+            PipeBarrier<PIPE_V>();
+            Add(ss, ss, ss[kRows], rows);
+        }
         PipeBarrier<PIPE_V>();
         Muls(ss, ss, 1.0f / kWidth, rows);
         PipeBarrier<PIPE_V>();
         Adds(ss, ss, eps, rows);
         PipeBarrier<PIPE_V>();
         auto inverse = ss[kRows];
-        Rsqrt(inverse, ss, rows);
+        if (mode == 5) {
+            auto ones = ss[2 * kRows];
+            Sqrt(ss, ss, rows);
+            Duplicate(ones, 1.0f, rows);
+            PipeBarrier<PIPE_V>();
+            Div(inverse, ones, ss, rows);
+        } else {
+            Rsqrt(inverse, ss, rows);
+        }
         PipeBarrier<PIPE_V>();
-        if (refine) {
+        if (mode == 3) {
             // Use the original FP32 mean + epsilon for both Newton iterations.
             auto correction = ss[2 * kRows];
             for (uint32_t i = 0; i < 2; ++i) {

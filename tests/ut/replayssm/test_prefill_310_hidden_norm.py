@@ -17,10 +17,11 @@ class Prefill310HiddenNormTest(unittest.TestCase):
         self.format = Mock(return_value=2)
         self.norm = Mock(return_value=("output", "inverse"))
         self.add_norm = Mock(return_value=("output", "inverse", "summed"))
+        self.npu_norm = Mock()
         with patch.dict(
             "sys.modules",
             {
-                "torch_npu": SimpleNamespace(get_npu_format=self.format),
+                "torch_npu": SimpleNamespace(get_npu_format=self.format, npu_rms_norm=self.npu_norm),
                 "vllm_ascend._310p.operator_libraries": SimpleNamespace(
                     operators_registered=self.registered, load_operator_library=Mock()
                 ),
@@ -73,6 +74,52 @@ class Prefill310HiddenNormTest(unittest.TestCase):
                 self.assertIsNone(regular(self.x, self.weight, 1e-6))
         self.norm.assert_not_called()
         self.add_norm.assert_not_called()
+
+    def test_gdn_gate_dispatch_retains_native_norm_and_projection_view(self):
+        x = self.x.view(4096, 16, 128)
+        projection = torch.empty((4096, 6144), dtype=torch.float16)
+        gate = projection[:, 4096:].view_as(x)
+        weight = self.weight[:128]
+        normalized = torch.empty_like(x.view(-1, 128))
+        output = torch.empty_like(normalized)
+        self.npu_norm.return_value = (normalized, None)
+        fused_gate = Mock(return_value=(output, None))
+        dispatch = self.ops["prefill_gdn_gated_norm"]
+        folded_gate = Mock(return_value=output)
+        backend = SimpleNamespace(forward=fused_gate)
+        with patch.object(torch.ops, "prefill_310p_gated_norm", backend):
+            result = dispatch(x, gate, weight, 1e-6)
+            self.assertEqual(result.shape, x.shape)
+            self.assertEqual(result.data_ptr(), output.data_ptr())
+            fused_gate.assert_called_once_with(normalized, gate, weight, 1e-6, 4)
+            self.assertEqual(self.npu_norm.call_args.args[0].data_ptr(), x.data_ptr())
+            self.assertIsNone(dispatch(x, gate.contiguous(), weight, 1e-6))
+            self.assertIsNone(dispatch(x, projection[:, 1:2049].view_as(x), weight, 1e-6))
+            self.npu_norm.assert_called_once()
+
+            self.npu_norm.reset_mock()
+            fused_gate.reset_mock()
+            self.format.side_effect = lambda tensor: 0 if tensor is x else 2
+            self.assertIsNone(dispatch(x, gate, weight, 1e-6, folded=True))
+            backend.forward_folded = folded_gate
+            self.assertEqual(dispatch(x, gate, weight, 1e-6).data_ptr(), output.data_ptr())
+            self.npu_norm.assert_not_called()
+            fused_gate.assert_not_called()
+            folded_gate.assert_called_once()
+            raw, actual_gate, actual_weight, eps = folded_gate.call_args.args
+            self.assertEqual(raw.data_ptr(), x.data_ptr())
+            self.assertIs(actual_gate, gate)
+            self.assertIs(actual_weight, weight)
+            self.assertEqual(eps, 1e-6)
+            self.format.side_effect = lambda tensor: 29 if tensor is x else 2
+            self.assertIsNone(dispatch(x, gate, weight, 1e-6, folded=True))
+            self.format.side_effect = None
+            self.target_prefill.return_value = False
+            self.assertIsNone(dispatch(x, gate, weight, 1e-6))
+            self.target_prefill.return_value = True
+            self.registered.return_value = False
+            self.assertIsNone(dispatch(x, gate, weight, 1e-6))
+            self.npu_norm.assert_not_called()
 
 
 if __name__ == "__main__":

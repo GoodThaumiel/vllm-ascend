@@ -26,7 +26,7 @@ MATCH_FIELDS = (
     "total_output_tokens",
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
-PRESENCE_BUNDLE_FIELDS = ("conv_bundle_sha256", "hidden_norm_bundle_sha256")
+PRESENCE_BUNDLE_FIELDS = ("conv_bundle_sha256", "hidden_norm_bundle_sha256", "gated_norm_bundle_sha256")
 OPTIONAL_PREFILL_BUNDLES = {
     "prefill_attn_q_norm": "qnorm_bundle_sha256",
     "prefill_moe_route_metadata": "moe_route_bundle_sha256",

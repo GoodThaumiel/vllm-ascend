@@ -73,7 +73,11 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
     optional = ()
     if check_optional_prefill:
         from vllm_ascend._310p.ops.prefill_gmm import load_prefill_route_library
-        from vllm_ascend._310p.ops.prefill_q_norm import load_prefill_hidden_norm_library, load_prefill_q_norm_library
+        from vllm_ascend._310p.ops.prefill_q_norm import (
+            load_prefill_gated_norm_library,
+            load_prefill_hidden_norm_library,
+            load_prefill_q_norm_library,
+        )
 
         optional = (
             (
@@ -87,6 +91,12 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
                 load_prefill_hidden_norm_library(),
                 "libprefill_310p_hidden_norm.so",
                 "libprefill_310p_hidden_norm_kernel.so",
+            ),
+            (
+                "gated_norm_bundle_sha256",
+                load_prefill_gated_norm_library(),
+                "libprefill_310p_gated_norm.so",
+                "libprefill_310p_gated_norm_kernel.so",
             ),
             (
                 "moe_route_bundle_sha256",
@@ -130,6 +140,8 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
         report["conv_strided"] = hasattr(torch.ops.prefill_310p_conv, "conv_strided")
     for name, loaded, binding, kernel in optional:
         report[name] = bundle_digest(loaded, bundle, binding, kernel, mapped) if loaded is not None else "absent"
+    if check_optional_prefill:
+        report["gated_norm_folded"] = hasattr(torch.ops.prefill_310p_gated_norm, "forward_folded")
     return report
 
 
@@ -138,7 +150,9 @@ def main():
     parser.add_argument("--package", type=Path, required=True, help="Expected staged vllm_ascend package directory")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--check-conv", action="store_true", help="Check the staged Conv1d binding and kernel")
-    parser.add_argument("--check-optional-prefill", action="store_true", help="Record Q RMSNorm and MoE route bundles")
+    parser.add_argument(
+        "--check-optional-prefill", action="store_true", help="Record optional normalization and MoE route bundles"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:

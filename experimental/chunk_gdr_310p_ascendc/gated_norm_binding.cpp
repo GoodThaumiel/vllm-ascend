@@ -23,8 +23,9 @@ std::tuple<at::Tensor, at::Tensor> run(const at::Tensor& x, const at::Tensor& ga
     TORCH_CHECK(weight.sizes() == at::IntArrayRef({width}) && weight.is_contiguous(), "expected contiguous weight[128]");
     TORCH_CHECK(std::isfinite(static_cast<float>(eps)) && static_cast<float>(eps) > 0,
                 "epsilon must be finite and positive in FP32");
-    TORCH_CHECK(mode >= 0 && mode <= 4,
-                "expected FP16 (0), stage dump (1), FP32 (2), refined rsqrt (3), or pre-normalized (4)");
+    TORCH_CHECK(mode >= 0 && mode <= 5,
+                "expected FP16 (0), stage dump (1), FP32 (2), refined rsqrt (3), "
+                "pre-normalized (4), or folded reduction with sqrt/div (5)");
     TORCH_CHECK(gate.numel() == x.numel() && gate.size(-1) == width, "gate shape must match x");
     int64_t heads = 1;
     int64_t gateStride = width;
@@ -53,11 +54,18 @@ std::tuple<at::Tensor, at::Tensor> run(const at::Tensor& x, const at::Tensor& ga
     TORCH_CHECK(status == ACL_SUCCESS, "310P gated RMSNorm launch failed: ", status);
     return {y, stages};
 }
+
+at::Tensor run_folded(const at::Tensor& x, const at::Tensor& gate, const at::Tensor& weight, double eps)
+{
+    return std::get<0>(run(x, gate, weight, eps, 5));
+}
 } // namespace
 
 TORCH_LIBRARY(prefill_310p_gated_norm, m) {
     m.def("forward(Tensor x, Tensor gate, Tensor weight, float eps, int mode=0) -> (Tensor, Tensor)");
+    m.def("forward_folded(Tensor x, Tensor gate, Tensor weight, float eps) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(prefill_310p_gated_norm, PrivateUse1, m) {
     m.impl("forward", &run);
+    m.impl("forward_folded", &run_folded);
 }
