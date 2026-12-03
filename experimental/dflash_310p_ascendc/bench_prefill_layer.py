@@ -315,10 +315,17 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
         projection = f.qkvz.apply(f.qkvz_layer, normed)
         mixed, z = projection.split((4096, HIDDEN), dim=-1)
         b, a = F.linear(normed, f.ba).split(VALUE_HEADS, dim=-1)
-        conv_out = prefill_conv(mixed, f.conv_weight, conv_state, offsets, slots, warm)
+        conv_out = prefill_conv(
+            mixed, f.conv_weight, conv_state, offsets, slots, warm, split_qkv=args.conv_output == "split"
+        )
         if conv_out is None:
             raise RuntimeError("Tiled prefill Conv1d declined the packed QKV input")
-        q, k, v = exact_layout(conv_out, rows)
+        if args.conv_output == "split":
+            if not isinstance(conv_out, tuple):
+                raise RuntimeError("Prefill Conv1d declined the requested direct Q/K/V output")
+            q, k, v = conv_out
+        else:
+            q, k, v = exact_layout(conv_out, rows)
         g, beta = fused_gdn_gating_pytorch(f.a_log, a.contiguous(), b.contiguous(), f.dt_bias)
         gdn, checkpoint = chunk_gated_delta_rule_310(
             q,
@@ -583,6 +590,7 @@ def run(args, device, rank):
         "moe_path": args.moe_path,
         "hidden_norm": args.hidden_norm,
         "conv_input": args.conv_input or "auto",
+        "conv_output": args.conv_output,
         "gdn_gate": args.gdn_gate,
         "warmup": args.warmup,
         "repeats": args.repeats,
@@ -638,6 +646,7 @@ def main():
         default="manual",
     )
     parser.add_argument("--conv-input", choices=("packed", "strided"), help="Isolate the Conv1d projection view")
+    parser.add_argument("--conv-output", choices=("packed", "split"), default="packed")
     parser.add_argument("--gdn-gate", choices=("native", "packed", "folded"), default="native")
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
