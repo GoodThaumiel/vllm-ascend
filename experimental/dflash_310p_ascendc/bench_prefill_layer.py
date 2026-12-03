@@ -516,10 +516,19 @@ def run(args, device, rank):
         if args.hidden_norm != "manual":
             from vllm_ascend._310p.ops import prefill_q_norm
 
-            if args.hidden_norm == "gemma-tiled" and prefill_q_norm.load_prefill_hidden_norm_library() is None:
-                raise RuntimeError("The selected operator bundle does not include hidden RMSNorm")
             if args.hidden_norm == "gemma-native":
                 stack.enter_context(patch.object(prefill_q_norm, "_supports_hidden_norm", return_value=False))
+            else:
+                if prefill_q_norm.load_prefill_hidden_norm_library() is None:
+                    raise RuntimeError("The selected operator bundle does not include hidden RMSNorm")
+                ops = torch.ops.prefill_310p_hidden_norm
+                if args.hidden_norm in ("gemma-unprefetched", "gemma-prefetched") and not (
+                    hasattr(ops, "forward_prefetch") and hasattr(ops, "with_residual_prefetch")
+                ):
+                    raise RuntimeError("The selected operator bundle does not include hidden RMSNorm prefetch")
+                if args.hidden_norm == "gemma-unprefetched":
+                    baseline_ops = SimpleNamespace(forward=ops.forward, with_residual=ops.with_residual)
+                    stack.enter_context(patch.object(torch.ops, "prefill_310p_hidden_norm", baseline_ops))
 
         for case in args.hybrid_cases or args.cases:
             attention = None
@@ -598,7 +607,11 @@ def main():
     parser.add_argument("--hybrid-cases", nargs="+", choices=HYBRID_CASES)
     parser.add_argument("--split-attention", action="store_true")
     parser.add_argument("--moe-path", choices=("manual", "production-gather", "production-indexed"), default="manual")
-    parser.add_argument("--hidden-norm", choices=("manual", "gemma-native", "gemma-tiled"), default="manual")
+    parser.add_argument(
+        "--hidden-norm",
+        choices=("manual", "gemma-native", "gemma-tiled", "gemma-unprefetched", "gemma-prefetched"),
+        default="manual",
+    )
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
     args = parser.parse_args()

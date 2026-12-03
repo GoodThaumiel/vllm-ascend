@@ -14,7 +14,18 @@ __aicore__ inline void Sync()
     WaitFlag<event>(EVENT_ID0);
 }
 
-template <uint32_t TILE_ROWS, bool WITH_RESIDUAL = false>
+template <bool WITH_RESIDUAL>
+__aicore__ inline void CopyInput(const LocalTensor<half>& x, const LocalTensor<half>& residual,
+                                const GlobalTensor<half>& xGm, const GlobalTensor<half>& residualGm,
+                                uint32_t first, uint32_t elements)
+{
+    DataCopy(x, xGm[first], elements);
+    if constexpr (WITH_RESIDUAL) {
+        DataCopy(residual, residualGm[first], elements);
+    }
+}
+
+template <uint32_t TILE_ROWS, bool WITH_RESIDUAL = false, bool PREFETCH = false>
 __aicore__ inline void Run(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse,
                            uint32_t rows, float eps, bool fold, GM_ADDR residual, GM_ADDR sumOut)
 {
@@ -37,16 +48,23 @@ __aicore__ inline void Run(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse,
     pipe.InitBuffer(gammaBuf, WIDTH * sizeof(float));
     pipe.InitBuffer(firstBuf, TILE_ROWS * FIRST_PARTIALS * sizeof(float));
     pipe.InitBuffer(secondBuf, TILE_ROWS * SECOND_PARTIALS * sizeof(float));
-    pipe.InitBuffer(scalarBuf, 3 * TILE_ROWS * sizeof(float));
+    pipe.InitBuffer(scalarBuf, (PREFETCH ? 4 : 3) * TILE_ROWS * sizeof(float));
     pipe.InitBuffer(scaleBuf, TILE_ROWS * BLOCK_FLOATS * sizeof(float));
     if constexpr (TILE_ROWS == 8) {
         pipe.InitBuffer(squareBuf, TILE_ROWS * WIDTH * sizeof(float));
     }
-    TBuf<TPosition::VECCALC> residualBuf;
+    TBuf<TPosition::VECCALC> residualBuf, nextIoBuf;
+    LocalTensor<half> r;
     if constexpr (WITH_RESIDUAL) {
         pipe.InitBuffer(residualBuf, TILE_ROWS * WIDTH * sizeof(half));
+        r = residualBuf.Get<half>();
     }
     auto io = ioBuf.Get<half>();
+    auto nextIo = io;
+    if constexpr (PREFETCH) {
+        pipe.InitBuffer(nextIoBuf, TILE_ROWS * WIDTH * sizeof(half));
+        nextIo = nextIoBuf.Get<half>();
+    }
     auto values = valueBuf.Get<float>();
     auto squares = values;
     if constexpr (TILE_ROWS == 8) {
@@ -58,6 +76,7 @@ __aicore__ inline void Run(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse,
     auto inv = scalarBuf.Get<float>();
     auto sum = inv[TILE_ROWS];
     auto ones = inv[2 * TILE_ROWS];
+    auto nextInv = PREFETCH ? inv[3 * TILE_ROWS] : inv;
     auto scale = scaleBuf.Get<float>();
 
     DataCopy(io, gammaGm, WIDTH);
@@ -69,26 +88,50 @@ __aicore__ inline void Run(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse,
     const uint32_t core = GetBlockIdx();
     const uint32_t cores = GetBlockNum();
     const uint32_t tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const uint32_t firstTile = tiles * core / cores;
+    const uint32_t lastTile = tiles * (core + 1) / cores;
     const BinaryRepeatParams inverseStride{1, 1, 0, 8, 8, 0};
-    for (uint32_t tile = tiles * core / cores; tile < tiles * (core + 1) / cores; ++tile) {
+    if constexpr (PREFETCH) {
+        if (firstTile < lastTile) {
+            const uint32_t start = firstTile * TILE_ROWS;
+            const uint32_t count = rows - start < TILE_ROWS ? rows - start : TILE_ROWS;
+            CopyInput<WITH_RESIDUAL>(io, r, xGm, residualGm, start * WIDTH, count * WIDTH);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        }
+    }
+    for (uint32_t tile = firstTile; tile < lastTile; ++tile) {
         const uint32_t start = tile * TILE_ROWS;
         const uint32_t count = rows - start < TILE_ROWS ? rows - start : TILE_ROWS;
         const uint32_t n = count * WIDTH;
         const uint32_t alignedCount = (count + 7) & ~7u;
 
-        DataCopy(io, xGm[start * WIDTH], n);
-        if constexpr (WITH_RESIDUAL) {
-            auto r = residualBuf.Get<half>();
-            DataCopy(r, residualGm[start * WIDTH], n);
+        if constexpr (PREFETCH) {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        } else {
+            CopyInput<WITH_RESIDUAL>(io, r, xGm, residualGm, start * WIDTH, n);
             Sync<HardEvent::MTE2_V>();
+        }
+        if constexpr (WITH_RESIDUAL) {
             // Gemma consumes the rounded FP16 sum in the norm as well as the residual path.
             Add(io, io, r, n);
             PipeBarrier<PIPE_V>();
+        }
+        if constexpr (PREFETCH) {
+            if (tile + 1 < lastTile) {
+                // The residual buffer is shared. The current Add must finish before reuse.
+                if constexpr (WITH_RESIDUAL) {
+                    Sync<HardEvent::V_MTE2>();
+                }
+                const uint32_t nextStart = start + TILE_ROWS;
+                const uint32_t nextCount = rows - nextStart < TILE_ROWS ? rows - nextStart : TILE_ROWS;
+                CopyInput<WITH_RESIDUAL>(nextIo, r, xGm, residualGm, nextStart * WIDTH, nextCount * WIDTH);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            }
+        }
+        if constexpr (WITH_RESIDUAL) {
             Sync<HardEvent::V_MTE3>();
             DataCopy(sumGm[start * WIDTH], io, n);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        } else {
-            Sync<HardEvent::MTE2_V>();
         }
         Cast(values, io, RoundMode::CAST_NONE, n);
         PipeBarrier<PIPE_V>();
@@ -161,16 +204,30 @@ __aicore__ inline void Run(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse,
         Sync<HardEvent::V_MTE3>();
         DataCopy(yGm[start * WIDTH], io, n);
         DataCopy(inverseGm[start], inv, alignedCount);
+        // The next tile can reach V before these stores finish. Both io and
+        // inverse alternate slots. MTE2 gates their reuse two tiles later.
         Sync<HardEvent::MTE3_MTE2>();
+        if constexpr (PREFETCH) {
+            auto previous = io;
+            io = nextIo;
+            nextIo = previous;
+            auto previousInv = inv;
+            inv = nextInv;
+            nextInv = previousInv;
+        }
     }
 }
 } // namespace
 
 extern "C" __global__ __aicore__ void prefill_310p_hidden_norm(
-    GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse, uint32_t rows, float eps, uint32_t tileRows, uint32_t fold)
+    GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse, uint32_t rows, float eps, uint32_t tileRows, uint32_t fold, uint32_t prefetch)
 {
     if (tileRows == 8) {
-        Run<8>(x, gamma, y, inverse, rows, eps, fold, nullptr, nullptr);
+        if (prefetch) {
+            Run<8, false, true>(x, gamma, y, inverse, rows, eps, fold, nullptr, nullptr);
+        } else {
+            Run<8>(x, gamma, y, inverse, rows, eps, fold, nullptr, nullptr);
+        }
     } else {
         Run<16>(x, gamma, y, inverse, rows, eps, fold, nullptr, nullptr);
     }
@@ -178,7 +235,11 @@ extern "C" __global__ __aicore__ void prefill_310p_hidden_norm(
 
 extern "C" __global__ __aicore__ void prefill_310p_hidden_norm_residual(
     GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR inverse, GM_ADDR residual, GM_ADDR sumOut,
-    uint32_t rows, float eps, uint32_t fold)
+    uint32_t rows, float eps, uint32_t fold, uint32_t prefetch)
 {
-    Run<8, true>(x, gamma, y, inverse, rows, eps, fold, residual, sumOut);
+    if (prefetch) {
+        Run<8, true, true>(x, gamma, y, inverse, rows, eps, fold, residual, sumOut);
+    } else {
+        Run<8, true>(x, gamma, y, inverse, rows, eps, fold, residual, sumOut);
+    }
 }

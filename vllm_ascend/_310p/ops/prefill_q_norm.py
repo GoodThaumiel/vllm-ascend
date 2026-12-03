@@ -50,7 +50,11 @@ def _supports_hidden_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> 
 def prefill_hidden_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
     if not _supports_hidden_norm(x, weight, eps):
         return None
-    y, _ = torch.ops.prefill_310p_hidden_norm.forward(x, weight, eps, 8, True)
+    ops = torch.ops.prefill_310p_hidden_norm
+    if hasattr(ops, "forward_prefetch"):
+        y, _ = ops.forward_prefetch(x, weight, eps)
+    else:
+        y, _ = ops.forward(x, weight, eps, 8, True)
     return y
 
 
@@ -67,7 +71,11 @@ def prefill_add_hidden_norm(
         and torch_npu.get_npu_format(residual) == FORMAT_ND
     ):
         return None
-    y, _, summed = torch.ops.prefill_310p_hidden_norm.with_residual(x, residual, weight, eps, True)
+    ops = torch.ops.prefill_310p_hidden_norm
+    if hasattr(ops, "with_residual_prefetch"):
+        y, _, summed = ops.with_residual_prefetch(x, residual, weight, eps)
+    else:
+        y, _, summed = ops.with_residual(x, residual, weight, eps, True)
     return y, summed
 
 

@@ -53,6 +53,13 @@ def compare(expected, actual):
     return {name: errors(ref, test) for (name, ref), test in zip(expected.items(), actual, strict=True)}
 
 
+def assert_bitwise_equal(expected, actual):
+    for reference, candidate in zip(expected, actual, strict=True):
+        bits = torch.int16 if reference.dtype == torch.float16 else torch.int32
+        for a, b in zip(reference.split(2048), candidate.split(2048), strict=True):
+            torch.testing.assert_close(a.cpu().view(bits), b.cpu().view(bits), atol=0, rtol=0)
+
+
 def measure_pair(paths, args):
     if args.repeats == 0:
         return []
@@ -94,6 +101,16 @@ def run_case(rows, device, args):
             norm_accuracy[name] = metrics
             if all(value["finite"] and value["relative_l2"] <= 0.01 for value in metrics.values()):
                 norm_paths[name] = path
+        if args.prefetch:
+
+            def tile8_prefetch():
+                return torch.ops.prefill_310p_hidden_norm.forward(x, gamma, EPS, 8, args.fold, True)
+
+            candidate = tile8_prefetch()
+            assert_bitwise_equal(tile8(), candidate)
+            norm_accuracy["tile8_prefetch"] = compare(norm_checks, candidate)
+            norm_paths["tile8_prefetch"] = tile8_prefetch
+            del candidate
     del y, inv, norm_checks
     y, inv, summed = separate()
     residual_checks = {"output": y, "inverse": inv, "residual": summed}
@@ -108,6 +125,16 @@ def run_case(rows, device, args):
         residual_accuracy["round_first"] = metrics
         if all(value["finite"] and value["relative_l2"] <= 0.01 for value in metrics.values()):
             residual_paths["round_first"] = round_first
+        if args.prefetch:
+
+            def round_first_prefetch():
+                return torch.ops.prefill_310p_hidden_norm.with_residual(x, residual, gamma, EPS, args.fold, True)
+
+            candidate = round_first_prefetch()
+            assert_bitwise_equal(round_first(), candidate)
+            residual_accuracy["round_first_prefetch"] = compare(residual_checks, candidate)
+            residual_paths["round_first_prefetch"] = round_first_prefetch
+            del candidate
     del y, inv, summed, residual_checks
     return {
         "rows": rows,
@@ -124,6 +151,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path)
     parser.add_argument("--fold", action="store_true", help="Match the native wide-row FP32 reduction order")
+    parser.add_argument("--prefetch", action="store_true", help="Compare tile 8 with input lookahead")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rows", type=int, nargs="+", default=(128, 6144, 8191, 8192))
     parser.add_argument("--device", type=int, default=0)
@@ -133,6 +161,8 @@ def main():
     args = parser.parse_args()
     if min(args.rows) < 1 or args.repeats < 0 or args.warmup < 0:
         parser.error("rows must be positive and repeat counts nonnegative")
+    if args.prefetch and args.library is None:
+        parser.error("--prefetch requires --library")
     torch.set_num_threads(1)
     device = torch.device(f"npu:{args.device}")
     torch.npu.set_device(device)
@@ -150,6 +180,7 @@ def main():
                     "repeats": args.repeats,
                     "seed": args.seed,
                     "fold": args.fold,
+                    "prefetch": args.prefetch,
                 }
             ),
             file=out,

@@ -45,6 +45,18 @@ class Prefill310HiddenNormTest(unittest.TestCase):
         self.norm.assert_called_once_with(self.x, self.weight, 1e-6, 8, True)
         self.add_norm.assert_called_once_with(self.x, residual, self.weight, 1e-6, True)
 
+    def test_wide_prefill_uses_prefetch_when_registered(self):
+        backend = SimpleNamespace(forward_prefetch=self.norm, with_residual_prefetch=self.add_norm)
+        residual = torch.empty_like(self.x)
+        with patch.object(torch.ops, "prefill_310p_hidden_norm", backend):
+            self.assertEqual(self.ops["prefill_hidden_norm"](self.x, self.weight, 1e-6), "output")
+            self.assertEqual(
+                self.ops["prefill_add_hidden_norm"](self.x, residual, self.weight, 1e-6),
+                ("output", "summed"),
+            )
+        self.norm.assert_called_once_with(self.x, self.weight, 1e-6)
+        self.add_norm.assert_called_once_with(self.x, residual, self.weight, 1e-6)
+
     def test_incompatible_views_and_nonprefill_fall_back(self):
         regular = self.ops["prefill_hidden_norm"]
         add = self.ops["prefill_add_hidden_norm"]
