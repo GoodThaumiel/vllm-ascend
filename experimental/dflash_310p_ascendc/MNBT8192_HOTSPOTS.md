@@ -1674,3 +1674,12 @@ prefill、连续 ND FP16、4096–8192 行、8 个 Q head、head dim256。
 服务日志应显示两 rank 加载 Q RMSNorm 库。实际 DFlash、TP2
 和端到端验收沿用第 8、21 节，同时核对 trace 中的
 `prefill_310p_q_norm` 按目标几何命中。
+
+沿用前两案和同一非单位 gamma，使用实际
+`AscendGemmaRMSNorm310.forward_oot` 入口。N/Q/Q/N 各组
+4 次预热、12 次同步 wall 测量。候选命中库入口，模拟 capture、
+无 prefill 和 4095 行均回落。前缀 p50 240.808→235.465 ms
+（−2.22%），不均匀 p50 240.933→235.888 ms（−2.09%）。
+两案所有四层指纹逐位一致，包括输出、GDN checkpoint、
+conv/SSM backing、注意力 KV 和专家索引。阶段验证使用
+CANN 容器中分路径装配的库和源码，尚待完整镜像与模型端到端复测。
