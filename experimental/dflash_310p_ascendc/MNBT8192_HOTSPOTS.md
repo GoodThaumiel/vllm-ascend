@@ -1946,3 +1946,30 @@ torch_npu 2.10.0.post7。Qwen3.6-35B-A3B TP2 单 rank
 `prefill_moe_route_metadata`，分片超过 UB 容量时使用既有
 两段路由和逆映射。生产分派的 CPU 单测覆盖直接消费、容量
 回退和旧库。V2 的 CANN 构建和组合 NPU 验证需另外记录。
+
+V2 用相同硬件、软件与 workload 复测，采用同一构建的
+`stable_reverse` 和 `stable_maps` 两个入口。20 组合法输入
+在默认核数与 4 核全部逐位成功。非法专家负例和 8192 行
+单核超出分片容量的回退均通过。8192 行四种分布的 V2
+设备 p50 为 0.667–0.676 ms，旧路由加逆映射为
+1.338–1.487 ms。逐 token 量化 scale 与 GMM 执行沿用第 34 节。
+
+使用实际 prequant 分派完成四层 N/R/R/N 对照。两个版本
+共用 V2 二进制、WY、Conv、GMM、Q RMSNorm。候选如调用
+原先的 Python 逆映射则探针报错。每组预热 4 次、同步
+wall 采样 10 次，取同版本两轮 p50 中位数，单位 ms。
+
+| 8192 行分段 | 路由 | 旧路由 | V2 | 降幅 |
+| --- | --- | ---: | ---: | ---: |
+| 对齐前缀 | 均匀 | 229.321 | 224.352 | 2.17% |
+| 对齐前缀 | 偏斜 | 225.036 | 222.302 | 1.22% |
+| 不均匀 | 均匀 | 229.542 | 224.759 | 2.08% |
+| 不均匀 | 偏斜 | 224.770 | 222.527 | 1.00% |
+
+形状、输出和状态指纹在四轮一致。服务用现有
+`mnbt8192-qnorm-route` profile 重建，沿用原来的
+`prefill_moe_route_metadata=true`。有效 V2 样本的 trace
+核对 `prefill_310p_route_histogram`、
+`prefill_310p_route_scatter_maps` 和
+`prefill_310p_route_merge_maps`。
+本轮结论对应单 rank target prefill 代理。

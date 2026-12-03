@@ -20,6 +20,9 @@ class Prefill310GmmTest(unittest.TestCase):
             {
                 "torch_npu": self.npu,
                 "vllm_ascend._310p.operator_libraries": SimpleNamespace(**bundle),
+                "vllm_ascend.ascend_config": SimpleNamespace(
+                    get_ascend_config=lambda: SimpleNamespace(prefill_moe_route_metadata=True)
+                ),
                 "vllm.forward_context": SimpleNamespace(
                     get_forward_context=lambda: self.context, is_forward_context_available=lambda: True
                 ),
@@ -46,6 +49,42 @@ class Prefill310GmmTest(unittest.TestCase):
         self.assertIs(ends, groups)
         torch.testing.assert_close(sorted_x[indices.long()], quantized.repeat_interleave(8, dim=0))
         torch.testing.assert_close(sorted_scales[indices.long()], scales.repeat_interleave(8))
+
+    def test_prefers_supplied_sorted_map_and_uses_inverse_when_absent(self):
+        tokens = 1024
+        x = torch.zeros(tokens, 4, dtype=torch.float16)
+        q = torch.arange(tokens * 4).reshape(tokens, 4).to(torch.int8)
+        scales = torch.arange(tokens, dtype=torch.float32)
+        ids = torch.zeros(tokens, 8, dtype=torch.int32)
+        reverse = torch.arange(tokens * 8, dtype=torch.int32).flip((0,))
+        groups = torch.full((256,), tokens * 8, dtype=torch.int32)
+        forward = torch.arange(tokens, dtype=torch.int32).repeat_interleave(8).flip((0,))
+        self.npu.npu_dynamic_quant.return_value = q, scales
+        dispatch = self.ops["dispatch_prequantized"]
+        for mode in ("maps", "oversized_shard", "older_library"):
+            with self.subTest(mode=mode):
+                route_ops = SimpleNamespace(stable_reverse=Mock(return_value=(reverse, groups, None)))
+                if mode != "older_library":
+                    route_ops.stable_maps = Mock(
+                        return_value=(reverse, groups, None, forward if mode == "maps" else None)
+                    )
+                inverse = Mock(wraps=self.ops["source_tokens_by_sorted_row"])
+                with (
+                    patch.object(torch.ops, "prefill_310p_route", route_ops),
+                    patch.dict(
+                        dispatch.__globals__,
+                        {"target_prefill": lambda: True, "supports_device": lambda _: True,
+                         "source_tokens_by_sorted_row": inverse},
+                    ),
+                ):
+                    sorted_q, sorted_scales, indices, ends = dispatch(x, ids)
+                self.assertEqual(inverse.call_count, int(mode != "maps"))
+                self.assertEqual(route_ops.stable_reverse.call_count, int(mode == "older_library"))
+                self.assertIs(indices, reverse)
+                self.assertIs(ends, groups)
+                torch.testing.assert_close(sorted_q, q.index_select(0, forward))
+                torch.testing.assert_close(sorted_scales, scales.index_select(0, forward))
+        self.npu.npu_moe_init_routing_v2.assert_not_called()
 
     def test_excludes_decode_draft_and_graph_capture(self):
         for prefills, draft, capture, expected in (

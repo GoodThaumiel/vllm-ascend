@@ -88,6 +88,7 @@ def dispatch_prequantized(
     """Quantize the unique tokens and permute activations and scale together."""
     q, scales = torch_npu.npu_dynamic_quant(hidden_states)
     tokens = hidden_states.shape[0]
+    sorted_tokens = None
     if (
         operators_registered("prefill_310p_route", "stable_reverse")
         and GMM1_MIN_PREFILL_TOKENS <= tokens <= MAX_ROWS // TOP_K
@@ -101,7 +102,11 @@ def dispatch_prequantized(
         and get_ascend_config().prefill_moe_route_metadata
     ):
         # The full-expert prequant route supplies valid expert IDs from top-k.
-        source_to_sorted, groups, _ = torch.ops.prefill_310p_route.stable_reverse(topk_ids)
+        route_ops = torch.ops.prefill_310p_route
+        if hasattr(route_ops, "stable_maps"):
+            source_to_sorted, groups, _, sorted_tokens = route_ops.stable_maps(topk_ids)
+        else:
+            source_to_sorted, groups, _ = route_ops.stable_reverse(topk_ids)
     else:
         # Request the routing metadata with the narrowest supported payload.
         _, source_to_sorted, groups, _ = torch_npu.npu_moe_init_routing_v2(
@@ -114,7 +119,8 @@ def dispatch_prequantized(
             quant_mode=-1,
             row_idx_type=0,
         )
-    sorted_tokens = source_tokens_by_sorted_row(source_to_sorted)
+    if sorted_tokens is None:
+        sorted_tokens = source_tokens_by_sorted_row(source_to_sorted)
     return (
         q.index_select(0, sorted_tokens),
         scales.reshape(-1).index_select(0, sorted_tokens),
