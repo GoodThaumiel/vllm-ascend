@@ -8,24 +8,24 @@ __aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::QuantizeGMM2
 {
     // The GMM2 entry point fixes K=256, Nb=256 and Mb=128.
     constexpr uint32_t cols = 256;
-    constexpr uint32_t strip = 8;
+    constexpr uint32_t strip = GMM2_QUANT_ROWS;
     constexpr uint32_t elems = strip * cols;
     constexpr uint32_t fp16Mask = 128;
     constexpr uint32_t fp32Mask = 64;
     constexpr uint32_t blockBytes = 32;
     constexpr uint32_t scalesPerBlock = blockBytes / sizeof(float);
     constexpr uint32_t pairCount = elems / fp16Mask;
-    constexpr uint32_t scratchBytes = elems * (2 * sizeof(half) + 2 * sizeof(float)) +
+    constexpr uint32_t scratchBytes = elems * (2 * sizeof(half) + sizeof(float)) +
                                       pairCount * 2 * sizeof(half) + (strip + strip * scalesPerBlock) * sizeof(float);
     static_assert(scratchBytes % blockBytes == 0);
-    // Place the temporary strip below the epilogue index table at UB top.
+    static_assert(strip % scalesPerBlock == 0 && 2 * strip <= 255);
+    // Quant scratch lives below the epilogue indices and Brcb reservation.
     auto arena = ubArena_.template Get<uint8_t>();
-    auto work = arena[UB_BYTES - GMM2_EPI_ROWS * Nb_ * sizeof(uint32_t) - scratchBytes];
+    auto work = arena[UB_BYTES - GMM2_BRCB_RESERVED - GMM2_EPI_ROWS * Nb_ * sizeof(uint32_t) - scratchBytes];
     auto raw = work.template ReinterpretCast<half>();
     auto abs = raw[elems];
     auto fp = abs[elems].template ReinterpretCast<float>();
-    auto scaled = fp[elems];
-    auto maxima = scaled[elems].template ReinterpretCast<half>();
+    auto maxima = fp[elems].template ReinterpretCast<half>();
     auto reciprocal = maxima[pairCount * 2].template ReinterpretCast<float>();
     auto scaleBroadcast = reciprocal[strip];
     constexpr uint8_t rowStride = cols * sizeof(float) / blockBytes;
@@ -64,20 +64,23 @@ __aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::QuantizeGMM2
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
 
-        Brcb(scaleBroadcast, reciprocal, 1, {1, 8});
+        Brcb(scaleBroadcast, reciprocal, strip / scalesPerBlock, {1, static_cast<uint16_t>(scalesPerBlock)});
         Cast<float, half>(fp, raw, RoundMode::CAST_NONE, count);
         PipeBarrier<PIPE_V>();
         for (uint32_t col = 0; col < cols; col += fp32Mask) {
-            Mul(scaled[col], fp[col], scaleBroadcast, fp32Mask, static_cast<uint8_t>(take), scaleParams);
+            Mul(fp[col], fp[col], scaleBroadcast, fp32Mask, static_cast<uint8_t>(take), scaleParams);
         }
         PipeBarrier<PIPE_V>();
-        auto quantized32 = fp.template ReinterpretCast<int32_t>();
-        Cast<int32_t, float>(quantized32, scaled, RoundMode::CAST_RINT, count);
+        // The two half buffers together hold the I32 intermediate. Once
+        // FP32→I32 finishes, use the released FP32 slot for rounded halves.
+        auto quantized32 = raw.template ReinterpretCast<int32_t>();
+        Cast<int32_t, float>(quantized32, fp, RoundMode::CAST_RINT, count);
         SetDeqScale(static_cast<half>(1.0f));
         PipeBarrier<PIPE_V>();
-        Cast<half, int32_t>(abs, quantized32, RoundMode::CAST_ROUND, count);
+        auto rounded = fp.template ReinterpretCast<half>();
+        Cast<half, int32_t>(rounded, quantized32, RoundMode::CAST_ROUND, count);
         PipeBarrier<PIPE_V>();
-        Cast<int8_t, half>(int8ScratchLT_[first * cols], abs, RoundMode::CAST_TRUNC, count);
+        Cast<int8_t, half>(int8ScratchLT_[first * cols], rounded, RoundMode::CAST_TRUNC, count);
         PipeBarrier<PIPE_V>();
     }
 

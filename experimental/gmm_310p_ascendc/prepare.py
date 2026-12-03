@@ -6,7 +6,10 @@ import argparse
 import shutil
 from pathlib import Path
 
-GMM2_ABLATIONS = ("baseline", "reuse-row", "epi32", "both", "quant8", "quant8-epi32", "fused-epi", "quant8-fused-epi")
+GMM2_ABLATIONS = (
+    "baseline", "reuse-row", "epi32", "both", "quant8", "quant8-epi32",
+    "fused-epi", "quant8-fused-epi", "quant16-fused-epi",
+)
 
 
 def replace_once(text, old, new):
@@ -18,8 +21,9 @@ def replace_once(text, old, new):
 def prepare(source, target, gmm2_ablation="baseline"):
     target.mkdir(parents=True, exist_ok=True)
     reuse_row = gmm2_ablation in ("reuse-row", "both")
-    quant8 = gmm2_ablation in ("quant8", "quant8-epi32", "quant8-fused-epi")
-    fuse_epi = gmm2_ablation in ("fused-epi", "quant8-fused-epi")
+    batch_quant = gmm2_ablation.startswith(("quant8", "quant16"))
+    quant_rows = 16 if gmm2_ablation == "quant16-fused-epi" else 8
+    fuse_epi = gmm2_ablation.endswith("fused-epi")
     epi_rows = 32 if gmm2_ablation in ("epi32", "both", "quant8-epi32") else 16
     for part in ("config", "tiling_key", "utils", "kernel", "init", "phase_x", "phase_mm", "phase_d"):
         name = f"quant_grouped_matmul_dequant_{part}.h"
@@ -41,8 +45,10 @@ def prepare(source, target, gmm2_ablation="baseline"):
 
 """
                 f"    static constexpr bool GMM2_REUSE_ROW = {str(reuse_row).lower()};\n"
-                f"    static constexpr bool GMM2_QUANT8 = {str(quant8).lower()};\n"
+                f"    static constexpr bool GMM2_BATCH_QUANT = {str(batch_quant).lower()};\n"
+                f"    static constexpr uint32_t GMM2_QUANT_ROWS = {quant_rows};\n"
                 f"    static constexpr bool GMM2_FUSE_EPI = {str(fuse_epi).lower()};\n"
+                "    static constexpr uint32_t GMM2_BRCB_RESERVED = GMM2_BATCH_QUANT ? 8 * 1024 : 0;\n"
                 f"    static constexpr uint32_t GMM2_EPI_ROWS = {epi_rows};\n\n"
                 "    // Phase-level helpers",
             )
@@ -60,9 +66,11 @@ def prepare(source, target, gmm2_ablation="baseline"):
             text = replace_once(
                 text,
                 "    (void)phaseXStart;",
-                """    // Top-of-UB space is disjoint from the two fixed tile layouts.
+                """    // 310P Brcb uses scratch at the UB top. Keep the persistent
+    // epilogue indices below that scratch when GMM2 batches activation scales.
     const uint32_t strip = tiling_->prequant ? 8 : GMM2_EPI_ROWS;
-    epiIndices_ = arena[UB_BYTES - strip * Nb * sizeof(uint32_t)].ReinterpretCast<uint32_t>();
+    const uint32_t reserved = tiling_->prequant ? 0 : GMM2_BRCB_RESERVED;
+    epiIndices_ = arena[UB_BYTES - reserved - strip * Nb * sizeof(uint32_t)].ReinterpretCast<uint32_t>();
     auto indices = epiIndices_.template ReinterpretCast<int32_t>();
     const bool fuse = GMM2_FUSE_EPI && !tiling_->prequant;
     const uint32_t indexRows = fuse ? Mb : strip;
@@ -79,7 +87,7 @@ def prepare(source, target, gmm2_ablation="baseline"):
                 "    PhaseXDynamicQuant(mStart, mCount);",
                 """    if (tiling_->prequant) {
         LoadPrequantX(mStart, mCount);
-    } else if constexpr (GMM2_QUANT8) {
+    } else if constexpr (GMM2_BATCH_QUANT) {
         QuantizeGMM2Block(mStart, mCount);
     } else if constexpr (GMM2_REUSE_ROW) {
         QuantizeGMM2ReusingRow(mStart, mCount);
