@@ -1911,6 +1911,14 @@ GMM2 在四次调用中共节省约 30.4 ms，占该代理设备任务
 和降幅约 42%–44%。候选的 WY 仍为最大的单一算子族。
 此处为同一张卡上的设备任务累加，服务客户端墙钟另测。
 
+完整候选镜像从 `17816f2` 的已提交源码和同一 0.30
+310P 底镜离线构建，CANN 为 9.2.1。镜像 ID
+`sha256:7d81b73361652b44cdbb057595cb7e4674f6db934b2d98f7ff8b512e53f6069c`，
+profile 为 `mnbt8192-qnorm-route`。实际镜像容器加载五组库
+（WY、Conv、GMM、Q RMSNorm、路由），路由的 8 组
+127/8192 行用例和 Q RMSNorm 的 2 组 4096/8192 行用例
+全部逐位通过。此镜像验证对应第 34 节的两段路由。
+
 ## 38. AscendC 同时产出正反路由映射
 
 沿第 34 节的分片直方图。在第 2 段分别保留原来的
@@ -1973,3 +1981,50 @@ wall 采样 10 次，取同版本两轮 p50 中位数，单位 ms。
 `prefill_310p_route_scatter_maps` 和
 `prefill_310p_route_merge_maps`。
 本轮结论对应单 rank target prefill 代理。
+
+## 39. GMM1 索引式 INT8 搬入
+
+对照在 GMM1 前调用 `index_select`，将唯一 token 的 INT8
+激活扩展为按 expert 排列的矩阵。候选用同一份 sorted→token
+映射，在 AscendC 算子的 M tile 搬运时直接读取原始行。
+每次读入的索引区间按 32B 外扩。INT8 行为 2048B，DMA
+从每个源行边界直接写入对应 UB 行。逐 token FP32 scale
+仍按现有路径先排序，两侧运行相同的 Cube、反量化和尾部。
+8192×top8 时省去 128 MiB 排序暂存的 GM 写入和重读，
+唯一激活约 16 MiB，实际缓存命中取决于路由。
+
+使用同一个 `quant16-fused-epi-scale` 构建，额外指定
+`-DREPLAYSSM_GMM1_INDEXED_PROBE=ON`。第一轮 CMake
+未解析 Torch package，使用容器中 torch 的真实
+`Torch_DIR` 复配后成功。两侧保留 FP32 权重 scale。
+
+```bash
+gmm=experimental/gmm_310p_ascendc
+cmake -S "$gmm" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  -DGMM2_ABLATION=quant16-fused-epi-scale -DREPLAYSSM_GMM1_INDEXED_PROBE=ON
+cmake --build "$BUILD" -j1 --target replayssm_310p_prefill_gmm_torch
+python3 "$gmm/bench_gmm1_indexed.py" \
+  --library "$BUILD/libreplayssm_310p_prefill_gmm_torch.so" \
+  --output "$RESULTS/gmm1-indexed.jsonl"
+```
+
+Ascend310P3 卡 0、驱动 26.2.rc1、CANN 9.2.1、
+torch 2.10.0+cpu、torch_npu 2.10.0.post7，合成 35B-A3B
+TP2 单 rank，256 expert/top8、K2048/N512。四种行数和
+三种路由共 12 组全部逐位一致。每轮预热 5 次、采样
+20 次 NPU Event，表内取 A/B/B/A 同路径两轮 p50 的中位数。
+两路均包含 GMM1，基线额外包含 INT8 `index_select`。
+路由、动态量化、逐 token scale 排序和后续 GMM2 在计时外。
+
+| 行数 / 路由 | 展开后 GMM1 (ms) | 索引式 GMM1 (ms) | 降幅 |
+| --- | ---: | ---: | ---: |
+| 6144 均匀 | 4.319 | 3.371 | 21.95% |
+| 6144 偏斜 | 3.735 | 3.265 | 12.58% |
+| 8192 均匀 | 5.762 | 4.205 | 27.02% |
+| 8192 偏斜 | 4.788 | 4.151 | 13.30% |
+| 8192 单专家 | 4.487 | 3.435 | 23.44% |
+
+当前为独立实验入口。框架接入需将唯一激活和正映射
+从现有 310P prequant dispatcher 传到 GMM1，逐 token scale、
+逆映射、后续合并与 TP 通信继续使用现有定义。组合收益
+需要在同一条真实分派链路上复测。

@@ -37,6 +37,9 @@ def prepare(source, target, gmm2_ablation="baseline"):
                 "    // Phase-level helpers",
                 """    GM_ADDR prequantX_ = nullptr;
     GM_ADDR prequantScale_ = nullptr;
+#ifdef GMM1_INDEXED_PROBE
+    GM_ADDR indexedRows_ = nullptr;
+#endif
     LocalTensor<uint32_t> epiIndices_;
     __aicore__ inline void LoadPrequantX(uint32_t start, uint32_t rows);
     __aicore__ inline void QuantizeGMM2ReusingRow(uint64_t start, uint32_t rows);
@@ -66,7 +69,12 @@ def prepare(source, target, gmm2_ablation="baseline"):
             text = replace_once(
                 text,
                 "    tiling_ = tiling;",
-                "    tiling_ = tiling;\n    prequantX_ = x;\n    prequantScale_ = x_scale;",
+                """    tiling_ = tiling;
+    prequantX_ = x;
+    prequantScale_ = x_scale;
+#ifdef GMM1_INDEXED_PROBE
+    indexedRows_ = x_offset;
+#endif""",
             )
             text = replace_once(
                 text,

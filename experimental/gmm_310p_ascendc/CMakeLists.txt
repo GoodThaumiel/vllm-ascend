@@ -18,6 +18,7 @@ set_property(CACHE GMM2_ABLATION PROPERTY STRINGS
   quant16-fused-epi-panel7 quant16-fused-epi-scale quant16-fused-epi-panel7-scale)
 set(GMM2_CUTOFF full CACHE STRING "GMM2 timing prefix: full, quant, cube, or layout")
 option(REPLAYSSM_BUILD_PREFILL_ROUTE "Build the 310P prefill MoE routing metadata probe" OFF)
+option(REPLAYSSM_GMM1_INDEXED_PROBE "Build GMM1 with indexed INT8 activation loads" OFF)
 set(gmm2_cutoffs full quant cube layout)
 set_property(CACHE GMM2_CUTOFF PROPERTY STRINGS ${gmm2_cutoffs})
 list(FIND gmm2_cutoffs "${GMM2_CUTOFF}" gmm2_probe_stage)
@@ -59,6 +60,10 @@ find_library(ASCENDCL_LIB ascendcl
 separate_arguments(torch_cxx_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 
 add_library(replayssm_310p_prefill_gmm_torch SHARED binding.cpp)
+if(REPLAYSSM_GMM1_INDEXED_PROBE)
+  ascendc_compile_definitions(replayssm_310p_prefill_gmm_kernel PRIVATE GMM1_INDEXED_PROBE)
+  target_compile_definitions(replayssm_310p_prefill_gmm_torch PRIVATE GMM1_INDEXED_PROBE)
+endif()
 if(gmm2_probe_stage GREATER 0)
   target_compile_definitions(replayssm_310p_prefill_gmm_torch PRIVATE GMM2_PROBE_OP="gmm2_${GMM2_CUTOFF}_probe")
 endif()

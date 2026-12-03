@@ -238,7 +238,24 @@ __aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::LoadPrequant
     const uint32_t alignedStart = start & ~7u;
     const uint32_t scaleCount = ((start + rows + 7) & ~7u) - alignedStart;
     auto scales = xRawPingLT_.template ReinterpretCast<float>();
-    DataCopy(int8ScratchLT_, input[start * K_], rows * K_);
+#ifdef GMM1_INDEXED_PROBE
+    if (tiling_->uniqueRows != 0) {
+        GlobalTensor<int32_t> indicesGm;
+        indicesGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indexedRows_), tiling_->M);
+        auto indices = xRawPongLT_.template ReinterpretCast<int32_t>();
+        DataCopy(indices, indicesGm[alignedStart], scaleCount);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto index = static_cast<uint32_t>(indices.GetValue(start - alignedStart + row));
+            const uint32_t source = index < tiling_->uniqueRows ? index : 0;
+            DataCopy(int8ScratchLT_[row * K_], input[source * K_], K_);
+        }
+    } else
+#endif
+    {
+        DataCopy(int8ScratchLT_, input[start * K_], rows * K_);
+    }
     DataCopy(scales, tokenScale[alignedStart], scaleCount);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
