@@ -14,6 +14,26 @@ vLLM-Ascend 安装指向 `/vllm-workspace/vllm-ascend`。已有同版本容器�
 算子和依赖安装到 `vllm_ascend/_310p/_operator_libs`，运行时依赖从相邻
 `lib/` 解析。
 
+### MNBT 8192 候选镜像
+
+对比使用同一个 checkout、同一基础镜像构建两份镜像。
+
+```bash
+docker build -f Dockerfile.310p-dflash --build-arg PREFILL_OP_PROFILE=baseline \
+  -t replayssm-310p-dflash:8192-baseline .
+docker build -f Dockerfile.310p-dflash --build-arg PREFILL_OP_PROFILE=mnbt8192 \
+  -t replayssm-310p-dflash:8192-candidate .
+```
+
+`mnbt8192` 构建使用 GMM2 `quant16-fused-epi-scale`、共享 Gram 且
+复用 beta 的 paired WY、64 行 prefill Conv1d。候选镜像复用对照的
+DFlash prepare 和 RGDR 库，仅重编这三个 prefill 库。已构建同版
+baseline 的容器可用
+`bash scripts/build_310p_dflash_ops.sh /usr/local/Ascend/cann-9.2.1 1 mnbt8192 prefill`。
+在跑 A/B 前记录镜像的 `io.vllm-ascend.310p.prefill-profile` label、
+同版源码和实际映射到两 rank 的算子库哈希。
+服务参数与配对口径见 [MNBT 8192 验收](MNBT8192_HOTSPOTS.md#25-组合构建与-tp2-代理)。
+
 ### 默认路径
 
 - DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。

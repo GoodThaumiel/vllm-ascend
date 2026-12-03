@@ -1071,3 +1071,57 @@ RMSNorm 仍计入时延。dense 从 2.570 降到 2.218 ms（−13.7%）。
 
 gate-only 目前仅通过显式实验入口构建和分派。真实 TP2 服务还需
 确认原始 gate view 的命中、输出一致性以及配对 prefill forward 耗时。
+
+## 25. 组合构建与 TP2 代理
+
+`Dockerfile.310p-dflash` 支持 `PREFILL_OP_PROFILE=baseline` 与
+`mnbt8192`。默认仍为 `baseline`。从同一源码构建对照层后，候选只
+重编这三组 prefill 绑定和 kernel，从对照原样继承 DFlash prepare
+与 RGDR。候选使用 `quant16-fused-epi-scale` GMM2、四个 WY 优化
+（单 GM staging、共享 Gram、批量列系数、复用 beta），以及 tile64
+Conv1d。沿用生产 GMM1、legacy H/O 和 FP32 scale。镜像安装方式与
+已验证的 `$ORIGIN/lib` 一致。
+
+使用实际服务复测时，对照镜像保留默认参数，候选可以先只比较三库，再
+把 `prefill_gdn_flat_cat`、`prefill_qkvz_pad_row` 与
+`prefill_gdn_index_ops` 加入原有 `additional_config`。第 8 节的库
+哈希和第 21 节的两 rank trace 都应记录。第 24 节的 gate-only 尚未
+进入生产分派。
+
+无真实权重时，可以在两张可见的 310P3 上运行同一个合成单层两次。
+每个 rank 有自己的投影/专家参数及本地缓存，输入 residual 相同。
+输出投影和专家 unpermute 后分别做真实 FP16 HCCL all-reduce。
+状态重置和同步起跑 barrier 在计时之外。报告保留每个 rank 的逐次
+同步 wall 样本。对同索引取两 rank 的最大值，然后计算 p50/p90。
+
+```bash
+# 在两个镜像内各跑一次，分别替换 SIDE、PACKAGE 和 MODE。
+# baseline 使用 baseline，candidate 使用 flat_pad。
+torchrun --standalone --nproc-per-node=2 -m experimental.dflash_310p_ascendc.bench_prefill_layer \
+  --tp2 --package "$PACKAGE" --modes "$MODE" --warmup 5 --repeats 16 \
+  --output "$RESULTS/layer-$SIDE.json"
+```
+
+每轮输出 `layer-$SIDE.rank0.json` 和 `layer-$SIDE.rank1.json`。配对时
+核对每个 rank 的库指纹、分段、路由、最终输出、checkpoint 和两个 cache
+指纹。两 rank 规约后的层输出也应逐位一致。该代理覆盖 GDN→routed MoE
+和两次 TP 通信。最终 10% 判定仍需原始负载的真实 TP2 服务窗口。
+
+当前板上两套构建已通过，DFlash 和 RGDR 的四个文件逐字节一致，实际
+加载的三组库也与各自 bundle 哈希一致。双 rank 最小探针中，两卡正常
+枚举且普通 32 B `aclrtMalloc` 成功，但 `torch.distributed` 的
+communicator 初始化报告 32 B NPU 内存申请失败。独立调用 CANN 的
+`HcclCommInitAll` 返回 `HCCL_E_INTERNAL`。本轮无双 rank 耗时结果。
+
+使用同一组新构建产物回测单 rank。固定 8192 行、合成 TP2 分片、
+FP16 activations、W8A8 routed MoE。在同一张 310P3、CANN 9.2.1、
+torch_npu 2.10.0.post7 上按 A/B/B/A 执行，每档预热 4 次、计时 16 次。
+对照模式 `baseline`，候选模式 `flat_pad`（三库、一次变长拼接、QKVZ pad）。
+四组输出、缓存、checkpoint 和 MoE 路由指纹均与各自对照一致。
+
+| prefill 分段数 | MoE 路由 | 对照 p50 (ms) | 候选 p50 (ms) | 配对改善 |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | balanced | 73.871 | 61.210 | 17.14% |
+| 3 | skewed | 72.657 | 59.999 | 17.42% |
+| 10 | balanced | 78.566 | 62.341 | 20.65% |
+| 10 | skewed | 77.364 | 61.453 | 20.57% |

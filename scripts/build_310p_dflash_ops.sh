@@ -3,10 +3,48 @@
 set -eo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+prefill_profile=${3:-baseline}
+wy_flags=(-DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_BUILD_PREFILL_CONV=ON)
+case "$prefill_profile" in
+    baseline)
+        gmm2=baseline
+        ;;
+    mnbt8192)
+        gmm2=quant16-fused-epi-scale
+        wy_flags+=(
+            -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON
+            -DREPLAYSSM_WY_REUSE_GRAM_PER_KEY_HEAD=ON
+            -DREPLAYSSM_WY_BATCH_SOLVE_COLUMNS=ON
+            -DREPLAYSSM_WY_REUSE_BETA_BROADCAST=ON
+            -DREPLAYSSM_CONV_TILE_ROWS=64
+        )
+        ;;
+    *)
+        printf 'Unknown 310P prefill profile: %s (expected baseline or mnbt8192)\n' "$prefill_profile" >&2
+        exit 2
+        ;;
+esac
+
 cann=$(realpath "${1:-/usr/local/Ascend/cann-9.2.1}")
 jobs=${2:-1}
 python=$(command -v python3)
 bundle="$root/vllm_ascend/_310p/_operator_libs"
+scope=${4:-all}
+case "$scope" in
+    all) ;;
+    prefill)
+        for part in libdflash_310p librgdr_v310_cube_fp16; do
+            if [[ ! -f "$bundle/${part}_torch.so" || ! -f "$bundle/lib/${part}_kernel.so" ]]; then
+                printf 'The prefill build requires the staged baseline dependency %s\n' "$part" >&2
+                exit 2
+            fi
+        done
+        ;;
+    *)
+        printf 'Unknown 310P build scope: %s (expected all or prefill)\n' "$scope" >&2
+        exit 2
+        ;;
+esac
 build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 
@@ -36,20 +74,22 @@ stage_library() {
     readelf -d "$build/bundle/$binding" | grep -F '$ORIGIN/lib'
 }
 
-build_project dflash_310p_ascendc
-cmake --build "$build/dflash_310p_ascendc" --parallel "$jobs" --target dflash_310p_torch
-stage_library dflash_310p_ascendc libdflash_310p_torch.so libdflash_310p_kernel.so
+if [[ "$scope" == all ]]; then
+    build_project dflash_310p_ascendc
+    cmake --build "$build/dflash_310p_ascendc" --parallel "$jobs" --target dflash_310p_torch
+    stage_library dflash_310p_ascendc libdflash_310p_torch.so libdflash_310p_kernel.so
 
-build_project rgdr_v310_ablation
-cmake --build "$build/rgdr_v310_ablation" --parallel "$jobs" --target rgdr_v310_cube_fp16_torch
-stage_library rgdr_v310_ablation librgdr_v310_cube_fp16_torch.so librgdr_v310_cube_fp16_kernel.so
+    build_project rgdr_v310_ablation
+    cmake --build "$build/rgdr_v310_ablation" --parallel "$jobs" --target rgdr_v310_cube_fp16_torch
+    stage_library rgdr_v310_ablation librgdr_v310_cube_fp16_torch.so librgdr_v310_cube_fp16_kernel.so
+fi
 
-build_project chunk_gdr_310p_ascendc -DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_BUILD_PREFILL_CONV=ON
+build_project chunk_gdr_310p_ascendc "${wy_flags[@]}"
 cmake --build "$build/chunk_gdr_310p_ascendc" --parallel "$jobs"
 stage_library chunk_gdr_310p_ascendc libreplayssm_310p_compute_wy.so libreplayssm_310p_compute_wy_kernel.so
 stage_library chunk_gdr_310p_ascendc libprefill_310p_conv.so libprefill_310p_conv_kernel.so
 
-build_project gmm_310p_ascendc
+build_project gmm_310p_ascendc "-DGMM2_ABLATION=$gmm2"
 cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target replayssm_310p_prefill_gmm_torch
 stage_library gmm_310p_ascendc libreplayssm_310p_prefill_gmm_torch.so libreplayssm_310p_prefill_gmm_kernel.so
 

@@ -4,14 +4,17 @@
 import argparse
 import json
 import math
+import os
 import statistics
 import time
+from datetime import timedelta
 from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 from vllm.forward_context import override_forward_context
@@ -101,10 +104,12 @@ def output_delta(actual, expected, *, rows_per_chunk):
     }
 
 
-def measure_case(f, lengths, routing, device, modes, warmup, repeats):
+def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False):
     rows = sum(lengths)
     requests = len(lengths)
-    x = (torch.randn(rows, HIDDEN) * 0.125).half().to(device)
+    # Both ranks receive the same residual but use different local weights and caches.
+    input_rng = torch.Generator().manual_seed(8192) if tp2 else None
+    x = (torch.randn(rows, HIDDEN, generator=input_rng) * 0.125).half().to(device)
     logits = logits_for(rows, routing, device)
     offsets = torch.tensor([0, *accumulate(lengths)], device=device, dtype=torch.int32)
     slots = torch.arange(1, 1 + requests, device=device, dtype=torch.int32)
@@ -173,7 +178,10 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
         else:
             gdn, _ = torch_npu.npu_rms_norm(gdn, f.head_norm, 1e-6)
             gated = gdn * F.silu(z.reshape(-1, HEAD_DIM))
-        hidden = x + F.linear(gated.reshape(rows, HIDDEN), f.out_proj)
+        projected = F.linear(gated.reshape(rows, HIDDEN), f.out_proj)
+        if tp2:
+            dist.all_reduce(projected)
+        hidden = x + projected
         moe_in, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
         probs, ids = f.router._compute_routing(moe_in, logits, torch.int32)
         quant, scale, reverse_map, groups = dispatch_prequantized(moe_in, ids)
@@ -181,6 +189,8 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
         intermediate = torch_npu.npu_swiglu(ops.gmm1(quant, *f.w1, groups, scale))
         expert_out = ops.gmm2(intermediate, *f.w2, groups)
         moe = torch_npu.npu_moe_token_unpermute(expert_out, reverse_map.abs(), probs=probs)
+        if tp2:
+            dist.all_reduce(moe)
         return moe + hidden, checkpoint, ids
 
     # Measure the whole chain on one stream, with state reset before each sample.
@@ -221,6 +231,9 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
             samples = []
             for _ in range(repeats):
                 reset()
+                if tp2:
+                    dist.barrier()
+                    torch.npu.synchronize(device)
                 start = time.perf_counter_ns()
                 call()
                 torch.npu.synchronize()
@@ -232,16 +245,17 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
             torch.npu.synchronize()
             peak = (torch.npu.max_memory_allocated(device) - current) / (1024 * 1024)
             del outputs
-        samples.sort()
         sample = {
             "mode": mode,
             "p50_ms": statistics.median(samples),
-            "p90_ms": samples[(9 * repeats - 1) // 10],
+            "p90_ms": sorted(samples)[(9 * repeats - 1) // 10],
             "peak_allocated_mib": peak,
             "fingerprints": digests,
         }
         if numeric is not None:
             sample["gated_vs_flat_pad"] = numeric
+        if tp2:
+            sample["wall_ms"] = samples
         cases.append(sample)
     for case in cases:
         for name, digest in cases[0]["fingerprints"].items():
@@ -253,31 +267,11 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
 
 
 @torch.inference_mode()
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--cases", nargs="+", choices=sorted(CASES), default=("irregular8192", "mixed8192"))
-    parser.add_argument("--routing", nargs="+", choices=("balanced", "skewed"), default=("balanced", "skewed"))
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=("baseline", "flat", "flat_nz"))
-    parser.add_argument("--gated-norm-library", type=Path)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--repeats", type=int, default=25)
-    args = parser.parse_args()
-    if args.warmup < 0 or args.repeats < 1:
-        parser.error("warmup must be nonnegative and repeats must be positive")
-    gated_positions = [i for i, mode in enumerate(args.modes) if mode in GATED_MODES]
-    if gated_positions and (args.gated_norm_library is None or "flat_pad" not in args.modes[: gated_positions[0]]):
-        parser.error("gated modes require --gated-norm-library and a preceding flat_pad mode")
-    torch.manual_seed(313)
-    torch.set_num_threads(1)
-    torch.npu.set_compile_mode(jit_compile=False)
-    torch.npu.config.allow_internal_format = True
-    runtime = inspect_runtime(args.package, args.device, check_conv=True)
-    if gated_positions:
+def run(args, device, rank):
+    torch.manual_seed(313 if rank is None else 313 + rank)
+    runtime = inspect_runtime(args.package, device.index, check_conv=True)
+    if any(mode in GATED_MODES for mode in args.modes):
         torch.ops.load_library(str(args.gated_norm_library.resolve(strict=True)))
-    device = torch.device(f"npu:{args.device}")
     f = fixture(device)
     context = SimpleNamespace(attn_metadata={"gdn": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
     cases = []
@@ -287,7 +281,7 @@ def main():
     ):
         for case in args.cases:
             for routing in args.routing:
-                result = measure_case(f, CASES[case], routing, device, args.modes, args.warmup, args.repeats)
+                result = measure_case(f, CASES[case], routing, device, args.modes, args.warmup, args.repeats, args.tp2)
                 print(json.dumps(result), flush=True)
                 cases.append(result)
     passed = all(
@@ -304,9 +298,49 @@ def main():
         "cases": cases,
         "status": "PASSED" if passed else "FAILED",
     }
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    output = args.output
+    if rank is not None:
+        report.update({"scope": "single_layer_tp2_proxy", "rank": rank, "all_reduces_per_layer": 2})
+        output = output.with_name(f"{output.stem}.rank{rank}{output.suffix}")
+    output.write_text(json.dumps(report, indent=2) + "\n")
     if not passed:
         raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--cases", nargs="+", choices=sorted(CASES), default=("irregular8192", "mixed8192"))
+    parser.add_argument("--routing", nargs="+", choices=("balanced", "skewed"), default=("balanced", "skewed"))
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=("baseline", "flat", "flat_nz"))
+    parser.add_argument("--gated-norm-library", type=Path)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--repeats", type=int, default=25)
+    parser.add_argument("--tp2", action="store_true", help="Use two local torchrun ranks and HCCL all-reduces")
+    args = parser.parse_args()
+    if args.warmup < 0 or args.repeats < 1:
+        parser.error("warmup must be nonnegative and repeats must be positive")
+    gated_positions = [i for i, mode in enumerate(args.modes) if mode in GATED_MODES]
+    if gated_positions and (args.gated_norm_library is None or "flat_pad" not in args.modes[: gated_positions[0]]):
+        parser.error("gated modes require --gated-norm-library and a preceding flat_pad mode")
+    if args.tp2 and (os.environ.get("WORLD_SIZE") != "2" or os.environ.get("LOCAL_WORLD_SIZE") != "2"):
+        parser.error("--tp2 requires torchrun --standalone --nproc-per-node=2")
+
+    rank = int(os.environ["LOCAL_RANK"]) if args.tp2 else None
+    device = torch.device(f"npu:{args.device if rank is None else rank}")
+    torch.set_num_threads(1)
+    torch.npu.set_device(device)
+    torch.npu.set_compile_mode(jit_compile=False)
+    torch.npu.config.allow_internal_format = True
+    if args.tp2:
+        dist.init_process_group("hccl", timeout=timedelta(seconds=120))
+    try:
+        run(args, device, rank)
+    finally:
+        if args.tp2:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
