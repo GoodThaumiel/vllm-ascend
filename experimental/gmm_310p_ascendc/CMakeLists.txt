@@ -17,6 +17,7 @@ set_property(CACHE GMM2_ABLATION PROPERTY STRINGS
   baseline reuse-row epi32 both quant8 quant8-epi32 fused-epi quant8-fused-epi quant16-fused-epi
   quant16-fused-epi-panel7 quant16-fused-epi-scale quant16-fused-epi-panel7-scale)
 set(GMM2_CUTOFF full CACHE STRING "GMM2 timing prefix: full, quant, cube, or layout")
+option(REPLAYSSM_BUILD_PREFILL_ROUTE "Build the 310P prefill MoE routing metadata probe" OFF)
 set(gmm2_cutoffs full quant cube layout)
 set_property(CACHE GMM2_CUTOFF PROPERTY STRINGS ${gmm2_cutoffs})
 list(FIND gmm2_cutoffs "${GMM2_CUTOFF}" gmm2_probe_stage)
@@ -80,3 +81,22 @@ set_target_properties(replayssm_310p_prefill_gmm_torch PROPERTIES
   BUILD_WITH_INSTALL_RPATH FALSE)
 target_link_options(replayssm_310p_prefill_gmm_torch PRIVATE
   "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN/lib")
+
+if(REPLAYSSM_BUILD_PREFILL_ROUTE)
+  ascendc_library(prefill_310p_route_kernel SHARED route_kernel.cpp)
+  ascendc_compile_options(prefill_310p_route_kernel PRIVATE --cce-auto-sync=off)
+  add_library(prefill_310p_route_torch SHARED route_binding.cpp)
+  add_dependencies(prefill_310p_route_torch prefill_310p_route_kernel)
+  target_include_directories(prefill_310p_route_torch PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/include/prefill_310p_route_kernel"
+    "${ASCEND_CANN_PACKAGE_PATH}/include" "${cann_arch_root}/include"
+    "${torch_npu_root}/include" "${torch_npu_root}/.." ${TORCH_INCLUDE_DIRS})
+  target_compile_options(prefill_310p_route_torch PRIVATE ${torch_cxx_flags})
+  target_link_libraries(prefill_310p_route_torch PRIVATE
+    prefill_310p_route_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}")
+  set_target_properties(prefill_310p_route_torch PROPERTIES
+    BUILD_RPATH "$ORIGIN/lib" INSTALL_RPATH "$ORIGIN/lib" BUILD_RPATH_USE_ORIGIN TRUE)
+  target_link_options(prefill_310p_route_torch PRIVATE
+    "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN/lib")
+endif()

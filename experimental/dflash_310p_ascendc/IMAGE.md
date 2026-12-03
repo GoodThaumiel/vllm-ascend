@@ -49,6 +49,13 @@ baseline 的容器可用
 对照为 `mnbt8192-wy-suffix`。算子和验收范围见
 [Q RMSNorm 消融](MNBT8192_HOTSPOTS.md#33-310p-target-q-rmsnorm-路径消融)。
 
+在 Q RMSNorm 组上验证 MoE 稳定路由时，候选镜像用
+`PREFILL_OP_PROFILE=mnbt8192-qnorm-route`，对照为
+`mnbt8192-qnorm`。候选服务额外启用
+`"prefill_moe_route_metadata": true`。两边均保留
+`"prefill_attn_q_norm": true` 和相同的服务参数。
+[路由元数据与算子测试](MNBT8192_HOTSPOTS.md#34-310p-moe-稳定路由元数据)。
+
 ### 默认路径
 
 - DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。

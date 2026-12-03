@@ -9,7 +9,7 @@ case "$prefill_profile" in
     baseline)
         gmm2=baseline
         ;;
-    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm)
+    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route)
         gmm2=quant16-fused-epi-scale
         wy_flags+=(
             -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON
@@ -21,13 +21,13 @@ case "$prefill_profile" in
         case "$prefill_profile" in
             mnbt8192-wy-cube) wy_flags+=(-DREPLAYSSM_WY_BLOCKED_SOLVE=ON) ;;
             mnbt8192-wy-suffix) wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON) ;;
-            mnbt8192-qnorm)
+            mnbt8192-qnorm|mnbt8192-qnorm-route)
                 wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON -DREPLAYSSM_BUILD_PREFILL_Q_NORM=ON)
                 ;;
         esac
         ;;
     *)
-        printf 'Unknown 310P prefill profile: %s (expected baseline, mnbt8192, mnbt8192-wy-cube, mnbt8192-wy-suffix, or mnbt8192-qnorm)\n' "$prefill_profile" >&2
+        printf 'Unknown 310P prefill profile: %s (expected baseline, mnbt8192, mnbt8192-wy-cube, mnbt8192-wy-suffix, mnbt8192-qnorm, or mnbt8192-qnorm-route)\n' "$prefill_profile" >&2
         exit 2
         ;;
 esac
@@ -95,13 +95,21 @@ build_project chunk_gdr_310p_ascendc "${wy_flags[@]}"
 cmake --build "$build/chunk_gdr_310p_ascendc" --parallel "$jobs"
 stage_library chunk_gdr_310p_ascendc libreplayssm_310p_compute_wy.so libreplayssm_310p_compute_wy_kernel.so
 stage_library chunk_gdr_310p_ascendc libprefill_310p_conv.so libprefill_310p_conv_kernel.so
-if [[ "$prefill_profile" == mnbt8192-qnorm ]]; then
+if [[ "$prefill_profile" == mnbt8192-qnorm || "$prefill_profile" == mnbt8192-qnorm-route ]]; then
     stage_library chunk_gdr_310p_ascendc libprefill_310p_q_norm.so libprefill_310p_q_norm_kernel.so
 fi
 
-build_project gmm_310p_ascendc "-DGMM2_ABLATION=$gmm2"
+gmm_flags=("-DGMM2_ABLATION=$gmm2")
+if [[ "$prefill_profile" == mnbt8192-qnorm-route ]]; then
+    gmm_flags+=(-DREPLAYSSM_BUILD_PREFILL_ROUTE=ON)
+fi
+build_project gmm_310p_ascendc "${gmm_flags[@]}"
 cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target replayssm_310p_prefill_gmm_torch
 stage_library gmm_310p_ascendc libreplayssm_310p_prefill_gmm_torch.so libreplayssm_310p_prefill_gmm_kernel.so
+if [[ "$prefill_profile" == mnbt8192-qnorm-route ]]; then
+    cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target prefill_310p_route_torch
+    stage_library gmm_310p_ascendc libprefill_310p_route_torch.so libprefill_310p_route_kernel.so
+fi
 
 mkdir -p "$bundle/lib"
 install -m 755 "$build"/bundle/*.so "$bundle/"

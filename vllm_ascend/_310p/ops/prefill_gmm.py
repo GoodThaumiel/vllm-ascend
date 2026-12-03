@@ -9,6 +9,7 @@ import torch_npu
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
+from vllm_ascend.ascend_config import get_ascend_config
 
 EXPERTS = 256
 TOP_K = 8
@@ -62,6 +63,10 @@ def load_prefill_gmm_library() -> Path | None:
     return load_operator_library("libreplayssm_310p_prefill_gmm_torch.so", "replayssm_310p_prefill_gmm", "gmm1", "gmm2")
 
 
+def load_prefill_route_library() -> Path | None:
+    return load_operator_library("libprefill_310p_route_torch.so", "prefill_310p_route", "stable_reverse")
+
+
 def prefill_gmm_available() -> bool:
     return operators_registered("replayssm_310p_prefill_gmm", "gmm1", "gmm2")
 
@@ -82,19 +87,33 @@ def dispatch_prequantized(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize the unique tokens and permute activations and scale together."""
     q, scales = torch_npu.npu_dynamic_quant(hidden_states)
-    # Request only the routing metadata with a narrow aligned FP16 payload.
-    # In the full-expert dropless path every expanded row is assigned exactly once.
     tokens = hidden_states.shape[0]
-    _, source_to_sorted, groups, _ = torch_npu.npu_moe_init_routing_v2(
-        hidden_states.new_zeros((tokens, ROUTING_PAYLOAD_WIDTH)),
-        topk_ids,
-        active_num=tokens * TOP_K,
-        expert_num=EXPERTS,
-        drop_pad_mode=0,
-        active_expert_range=[0, EXPERTS],
-        quant_mode=-1,
-        row_idx_type=0,
-    )
+    if (
+        operators_registered("prefill_310p_route", "stable_reverse")
+        and GMM1_MIN_PREFILL_TOKENS <= tokens <= MAX_ROWS // TOP_K
+        and topk_ids.shape == (tokens, TOP_K)
+        and topk_ids.dtype == torch.int32
+        and topk_ids.device == hidden_states.device
+        and topk_ids.is_contiguous()
+        and topk_ids.storage_offset() % TOP_K == 0
+        and supports_device(topk_ids.device)
+        and target_prefill()
+        and get_ascend_config().prefill_moe_route_metadata
+    ):
+        # The full-expert prequant route supplies valid expert IDs from top-k.
+        source_to_sorted, groups, _ = torch.ops.prefill_310p_route.stable_reverse(topk_ids)
+    else:
+        # Request the routing metadata with the narrowest supported payload.
+        _, source_to_sorted, groups, _ = torch_npu.npu_moe_init_routing_v2(
+            hidden_states.new_zeros((tokens, ROUTING_PAYLOAD_WIDTH)),
+            topk_ids,
+            active_num=tokens * TOP_K,
+            expert_num=EXPERTS,
+            drop_pad_mode=0,
+            active_expert_range=[0, EXPERTS],
+            quant_mode=-1,
+            row_idx_type=0,
+        )
     sorted_tokens = source_tokens_by_sorted_row(source_to_sorted)
     return (
         q.index_select(0, sorted_tokens),

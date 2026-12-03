@@ -426,6 +426,7 @@ class AscendConfig:
             "prefill_qkvz_nz": false,
             "prefill_qkvz_pad_row": false,
             "prefill_attn_q_norm": false,
+            "prefill_moe_route_metadata": false,
             "prefill_gdn_flat_cat": false,
             "prefill_gdn_index_ops": false,
             "prefill_splitfuse_query_split": false,
@@ -579,6 +580,7 @@ class AscendConfig:
     prefill_qkvz_nz: bool = False
     prefill_qkvz_pad_row: bool = False
     prefill_attn_q_norm: bool = False
+    prefill_moe_route_metadata: bool = False
     prefill_gdn_flat_cat: bool = False
     prefill_gdn_index_ops: bool = False
     prefill_splitfuse_query_split: bool = False

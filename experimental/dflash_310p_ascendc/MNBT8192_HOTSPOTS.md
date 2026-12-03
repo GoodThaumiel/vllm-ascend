@@ -1683,3 +1683,69 @@ prefill、连续 ND FP16、4096–8192 行、8 个 Q head、head dim256。
 两案所有四层指纹逐位一致，包括输出、GDN checkpoint、
 conv/SSM backing、注意力 KV 和专家索引。阶段验证使用
 CANN 容器中分路径装配的库和源码，尚待完整镜像与模型端到端复测。
+
+设备 trace 用实际分派入口再抓一次配对 forward。先在 profiler
+外每组预热 4 次、计时 4 次。两个用例的输出和缓存指纹相同。
+每次 capture 中 WY 3 次、GMM1/GMM2 各 4 次、Conv 3 次、
+全注意力 1 次。单位 ms。
+
+| 用例 | 原生 device task sum | 候选 device task sum | Q RMSNorm 原生→候选 |
+| --- | ---: | ---: | ---: |
+| 对齐前缀 | 239.317 | 234.581 | 5.790→0.551 |
+| 不均匀 | 239.686 | 235.069 | 5.769→0.551 |
+
+设备任务和下降 1.98% / 1.93%。Q RMSNorm 本身的 Scalar
+执行时间由 5.18 / 5.16 ms 降至 0.056 ms，Vector 由
+1.35 ms 降至 0.345 ms。各执行单元时间可重叠。只覆盖
+310P3 单 rank 四层代理，真实模型仍按第 8、21 节验收。
+
+## 34. 310P MoE 稳定路由元数据
+
+沿用第 33 节 Q RMSNorm 候选。其四层代理一次 forward 有四次
+`MoeInitRoutingV2`，每次输入 8192×8 专家 ID 和 8192×32 FP16
+占位 payload。实际 prequant 路径只消费原行到分组行的逆映射
+和累计专家计数。用 1/127/6144/8192 行、均匀/偏斜/随机三种
+分布验证，默认入口均与 CPU 稳定计数排序逐位一致。
+`row_idx_type=1` 在该环境仍输出相同逆映射。原生 FP16 占位宽度
+16 调用返回 561103。
+
+候选拆成两个 AscendC kernel。每核先按连续 token 分片数
+各专家出现次数。第二段读各分片的计数，生成全局前缀和并按
+原输入顺序写回逆映射。每核写入的逆映射范围始终对应完整
+32B token 块，核 0 写累计专家计数。两段用同一 stream 排序。
+数据范围负例将越界专家归入专家 0，同时写入诊断计数；
+服务入口的专家 ID 取自既有全专家 top-k。
+
+```bash
+cmake -S experimental/gmm_310p_ascendc -B /tmp/310p-route-meta \
+  -DCMAKE_BUILD_TYPE=Release -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.1 \
+  -DREPLAYSSM_BUILD_PREFILL_ROUTE=ON
+cmake --build /tmp/310p-route-meta --target prefill_310p_route_torch -j1
+python3 -m experimental.gmm_310p_ascendc.bench_route_metadata \
+  --library /tmp/310p-route-meta/libprefill_310p_route_torch.so --output "$RESULTS/route-meta.jsonl"
+```
+
+Ascend310P3 卡 0、CANN 9.2.1、torch 2.10.0+cpu、torch_npu
+2.10.0.post7，Qwen3.6-35B-A3B TP2 单 rank、256 专家、top8。
+含单机负例、1/127/6144/8192 行及四种路由分布。相同有效输入
+在默认核数和 4 核均逐位匹配原生逆映射和 cumsum。每组 5 次
+预热、20 次 Event 采样，采用正序与反序两轮 p50 中位数，
+只包含路由元数据和原生路径需要的占位 payload，不含量化、
+index_select、GMM 或 unpermute。单位 ms。
+
+| 行数 / 分布 | 原生 | 默认核数 | 4 核 |
+| --- | ---: | ---: | ---: |
+| 6144 均匀 | 2.379 | 0.359 | 0.585 |
+| 6144 偏斜 | 2.418 | 0.368 | 0.594 |
+| 8192 均匀 | 3.126 | 0.432 | 0.762 |
+| 8192 偏斜 | 3.143 | 0.438 | 0.760 |
+| 8192 随机 | 3.126 | 0.437 | 0.760 |
+| 8192 单专家 | 3.152 | 0.437 | 0.767 |
+
+候选镜像 profile 为 `mnbt8192-qnorm-route`，以
+`mnbt8192-qnorm` 为对照。只在候选服务的 `--additional-config`
+加入 `"prefill_moe_route_metadata": true`，两侧均启用
+`prefill_attn_q_norm=true`。此选项仅覆盖已进 310P3 prequant
+GMM1 的 target eager prefill，保留现有张量排列和通信协议。
+服务 trace 核对 `prefill_310p_route_histogram` 与
+`prefill_310p_route_scatter` 是否在同一 stream 内依次出现。
