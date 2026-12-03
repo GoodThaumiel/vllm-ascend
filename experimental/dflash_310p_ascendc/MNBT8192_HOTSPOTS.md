@@ -408,3 +408,49 @@ W8A8 单 rank、256 experts、top8，五次预热、25 次采样。下表来自
 行的两种路由。保留同卡 `baseline` 和两个完整组合的 p50、p90。要区分
 批量量化与 Cube 开销，可对通过的完整构建另跑第 6 节 `quant` 和 `cube`
 截断。16 行版只有在边界与普通输入都逐元素一致时才参与性能比较。
+
+## 11. WY 搬运消融
+
+同一张 310P3 的 paired WY 单 rank 探针在 8192 行测得下列设备 Event
+时延。五次预热、25 次采样，输出指纹对基线一致。全对齐用例和人为插入
+序列尾块的用例分别计量。
+
+| 构建 | 8192 行 p50 / p90，ms |
+| --- | ---: |
+| 全对齐 baseline | 15.376 / 15.497 |
+| 列系数八列成批 | 15.381 / 15.503 |
+| 按 key head 共享 Gram | 14.717 / 14.869 |
+| 单 staging、共享 Gram、批量列系数 | 14.630 / 14.852 |
+| 全对齐 trim | 15.509 / 15.890 |
+| 合成尾块 baseline | 15.467 / 15.621 |
+| 合成尾块 trim | 15.465 / 15.530 |
+
+以下两项以共享 Gram 的组合版为基线。开 `LOAD_K_ONCE` 后，K128 输入
+的一次 256B 跨步搬运替代两次 128B 跨步搬运，原来的两片 FP32 Cast
+和 Gram 累加顺序保留。开 `OVERLAP_OUTPUT_CAST` 后，U 输出使用已经
+释放的 halfLocal，V 在 MTE3 搬 W 时转换 U。W/U 仍按各自 V→MTE3
+事件写出，并在下次 MTE2 修改 UB 前完成写回。两项均复用原有 UB 容量。
+
+```bash
+wy=experimental/chunk_gdr_310p_ascendc
+for mode in baseline load-k overlap-out both; do
+  load=OFF overlap=OFF
+  case "$mode" in
+    load-k) load=ON ;;
+    overlap-out) overlap=ON ;;
+    both) load=ON; overlap=ON ;;
+  esac
+  build="$RESULTS/build-wy-io-$mode"
+  cmake -S "$wy" -B "$build" -DCMAKE_BUILD_TYPE=Release -DREPLAYSSM_WY_PAIRED=ON \
+    -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON -DREPLAYSSM_WY_REUSE_GRAM_PER_KEY_HEAD=ON \
+    -DREPLAYSSM_WY_BATCH_SOLVE_COLUMNS=ON -DREPLAYSSM_WY_LOAD_K_ONCE="$load" \
+    -DREPLAYSSM_WY_OVERLAP_OUTPUT_CAST="$overlap"
+  cmake --build "$build" -j1 --target replayssm_310p_compute_wy
+  lib="$build/libreplayssm_310p_compute_wy.so"
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --library "$lib" \
+    --wy-tokens 128 6144 8192 --iterations 25 --fingerprint | tee "$RESULTS/wy-io-$mode.jsonl"
+done
+```
+
+通过第 4 节的五输出指纹比对后，对最快候选跑 `--stage chunk`，核对
+有不规则长度的服务入口及最后 checkpoint。

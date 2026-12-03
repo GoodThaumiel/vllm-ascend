@@ -724,12 +724,19 @@ class KernelComputeWy {
     // slice at a time so the fp32 staging (scratch) stays 64x64. ----
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
     LoadBetaChunk(betaLocal, betaScratch, FIXED_CHUNK_SIZE * maxAlign_, b, tokenStart, vHeadIdx);
+#ifdef REPLAYSSM_WY_LOAD_K_ONCE
+    // The beta gather can still be reading halfLocal when Gram is shared.
+    SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+    LoadKChunk(b, kHeadIdx, tokenStart, halfLocal);
+#endif
     for (uint32_t k0 = 0; k0 < kHeadDim_; k0 += FIXED_CHUNK_SIZE) {
       const uint32_t kCur = (kHeadDim_ - k0) < FIXED_CHUNK_SIZE ? (kHeadDim_ - k0) : FIXED_CHUNK_SIZE;
+#ifndef REPLAYSSM_WY_LOAD_K_ONCE
       // MTE2 write below races prior V work on halfLocal/scratch without this.
       SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
       LoadBthdChunkSlice(kGm_, halfLocal, b, tokenStart, kHeadIdx, kNumHead_, kHeadDim_, alignK_, k0, kCur);
       SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+#endif
       // One strided Cast (dst rows lda=64 fp32, src rows lda=alignK half):
       // replaces 64 scalar-issued per-row Casts — the biggest scalar-issue sink.
       Cast(scratch, halfLocal[k0], RoundMode::CAST_NONE, static_cast<uint64_t>(kCur), FIXED_CHUNK_SIZE,
@@ -810,10 +817,17 @@ class KernelComputeWy {
     Cast(store, rhs, RoundMode::CAST_NONE, chunkKElems_);
     SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     StoreBhtdChunk(wKernelGm_, store, b, vHeadIdx, tokenStart, vNumHead_, kHeadDim_, alignK_);
+#ifdef REPLAYSSM_WY_OVERLAP_OUTPUT_CAST
+    // SolvePair has finished using halfLocal for V or column coefficients.
+    // Keeping U here lets V cast U while MTE3 reads W from store.
+    auto uStore = halfLocal;
+#else
     SyncEvent<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-    Cast(store, u, RoundMode::CAST_NONE, chunkVElems_);
+    auto uStore = store;
+#endif
+    Cast(uStore, u, RoundMode::CAST_NONE, chunkVElems_);
     SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-    StoreBhtdChunk(uKernelGm_, store, b, vHeadIdx, tokenStart, vNumHead_, vHeadDim_, alignV_);
+    StoreBhtdChunk(uKernelGm_, uStore, b, vHeadIdx, tokenStart, vNumHead_, vHeadDim_, alignV_);
 #else
     // expGLocal is dead after γ was applied and can hold the 64 row sums;
     // betaLocal must survive for the pass-2 βV product.
