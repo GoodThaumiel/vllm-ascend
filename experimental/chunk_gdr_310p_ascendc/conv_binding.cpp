@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include <ATen/ops/empty_like.h>
+#include <ATen/ops/empty.h>
 #include <acl/acl.h>
 #include <tiling/platform/platform_ascendc.h>
 #include <torch/library.h>
@@ -18,6 +18,9 @@ at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, 
                 "310P prefill Conv expects [tokens, channels] with channels divisible by 256");
     TORCH_CHECK(x.size(0) > 0 && x.size(1) > 0, "310P prefill Conv requires nonempty input");
     const auto channels = x.size(1);
+    const auto inputStride = x.is_contiguous() ? channels : x.stride(0);
+    TORCH_CHECK(x.stride(1) == 1 && inputStride >= channels && inputStride <= 8192 && inputStride % 16 == 0,
+                "310P prefill Conv requires unit channel stride and aligned input rows");
     const auto batch = slots.numel();
     TORCH_CHECK(batch > 0 && batch <= 128 && weight.sizes() == at::IntArrayRef({4, channels}),
                 "310P prefill Conv expects width four and between 1 and 128 sequences");
@@ -25,7 +28,7 @@ at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, 
                 "310P prefill Conv expects [slots, history >= 3, channels]");
     TORCH_CHECK(slots.dim() == 1 && offsets.sizes() == at::IntArrayRef({batch + 1}) && hasState.sizes() == slots.sizes(),
                 "310P prefill Conv expects packed offsets and per-sequence slots and state masks");
-    for (const auto& tensor : {x, weight, state, offsets, slots, hasState}) {
+    for (const auto& tensor : {weight, state, offsets, slots, hasState}) {
         TORCH_CHECK(tensor.device() == x.device() && tensor.is_contiguous(),
                     "310P prefill Conv inputs must be contiguous and on the same device");
     }
@@ -41,10 +44,10 @@ at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, 
     TORCH_CHECK(platform != nullptr && platform->GetCoreNumAiv() > 0, "could not query Vector cores");
     const auto cores = std::min<uint32_t>(platform->GetCoreNumAiv(), batch * (channels / 256));
     const auto stream = c10_npu::getCurrentNPUStream().stream();
-    auto y = at::empty_like(x);
+    auto y = at::empty(x.sizes(), x.options());
     const auto status = aclrtlaunch_prefill_310p_conv_tile32(cores, stream, x.data_ptr(), weight.data_ptr(),
         state.data_ptr(), offsets.data_ptr(), slots.data_ptr(), hasState.data_ptr(), y.data_ptr(), channels,
-        batch, state.size(1), x.size(0), state.size(0));
+        inputStride, batch, state.size(1), x.size(0), state.size(0));
     TORCH_CHECK(status == ACL_SUCCESS, "310P prefill Conv launch failed: ", status);
     return y;
 }
@@ -52,7 +55,13 @@ at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, 
 
 TORCH_LIBRARY(prefill_310p_conv, m) {
     m.def("conv_tile32(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots, Tensor has_state) -> Tensor");
+#ifdef REPLAYSSM_CONV_STRIDED_INPUT
+    m.def("conv_strided(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots, Tensor has_state) -> Tensor");
+#endif
 }
 TORCH_LIBRARY_IMPL(prefill_310p_conv, PrivateUse1, m) {
     m.impl("conv_tile32", &run);
+#ifdef REPLAYSSM_CONV_STRIDED_INPUT
+    m.impl("conv_strided", &run);
+#endif
 }

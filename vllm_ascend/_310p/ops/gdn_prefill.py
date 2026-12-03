@@ -54,8 +54,17 @@ def prefill_conv(x, weight, state, offsets, slots, has_state):
     ):
         return None
     logger.info_once("310P tiled prefill Conv1d active", scope="process")
-    return torch.ops.prefill_310p_conv.conv_tile32(
-        x.contiguous(),
+    ops = torch.ops.prefill_310p_conv
+    use_strided = (
+        not x.is_contiguous()
+        and hasattr(ops, "conv_strided")
+        and x.stride(1) == 1
+        and x.shape[1] <= x.stride(0) <= CONV_MAX_CHANNELS
+        and x.stride(0) % FP16_ALIGNMENT_ELEMENTS == 0
+    )
+    conv = ops.conv_strided if use_strided else ops.conv_tile32
+    return conv(
+        x if use_strided else x.contiguous(),
         weight.contiguous(),
         state,
         offsets.contiguous(),

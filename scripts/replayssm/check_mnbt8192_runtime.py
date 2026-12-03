@@ -127,6 +127,7 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
         report["conv_bundle_sha256"] = bundle_digest(
             conv_binding, bundle, "libprefill_310p_conv.so", "libprefill_310p_conv_kernel.so", mapped
         )
+        report["conv_strided"] = hasattr(torch.ops.prefill_310p_conv, "conv_strided")
     for name, loaded, binding, kernel in optional:
         report[name] = bundle_digest(loaded, bundle, binding, kernel, mapped) if loaded is not None else "absent"
     return report

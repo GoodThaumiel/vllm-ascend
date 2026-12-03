@@ -25,8 +25,8 @@ constexpr bool kPrefetch = false;
 class ConvPrefill {
 public:
     __aicore__ void Init(GM_ADDR x, GM_ADDR w, GM_ADDR state, GM_ADDR offsets, GM_ADDR slots,
-                         GM_ADDR hasState, GM_ADDR y, uint32_t channels, uint32_t batch, uint32_t stateLen,
-                         uint32_t tokens, uint32_t numSlots)
+                         GM_ADDR hasState, GM_ADDR y, uint32_t channels, uint32_t inputStride,
+                         uint32_t batch, uint32_t stateLen, uint32_t tokens, uint32_t numSlots)
     {
         x_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x));
         w_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(w));
@@ -36,6 +36,7 @@ public:
         hasState_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(hasState));
         y_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(y));
         channels_ = channels;
+        inputStride_ = inputStride;
         batch_ = batch;
         stateLen_ = stateLen;
         tokens_ = tokens;
@@ -65,6 +66,7 @@ public:
             auto xHalf = xHalf_.Get<half>();
             auto localW = weights_.Get<float>();
             const uint16_t gap = (channels_ - kChannels) / kHalfBlock;
+            const uint16_t inputGap = (inputStride_ - kChannels) / kHalfBlock;
             DataCopy(xHalf, w_[c0], DataCopyParams{4, kChannels / kHalfBlock, gap, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -85,10 +87,10 @@ public:
                     } else {
                         Duplicate(input, static_cast<half>(0), kHistory * kChannels);
                     }
-                    DataCopy(input[kHistory * kChannels], x_[row * channels_ + c0],
-                             DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, gap, 0});
+                    DataCopy(input[kHistory * kChannels], x_[row * inputStride_ + c0],
+                             DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, inputGap, 0});
                 } else if constexpr (!kPrefetch) {
-                    LoadWithHalo(input, row, rows, c0, gap);
+                    LoadWithHalo(input, row, rows, c0, inputGap);
                 }
                 if (!kPrefetch || row == seqStart) {
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -100,7 +102,7 @@ public:
                     if (remaining > 0) {
                         // Current V work uses the other half of xHalf_. The
                         // tile-end PIPE_ALL makes this prefetch visible next time.
-                        LoadWithHalo(xHalf[inputOffset], row + rows, remaining < kRows ? remaining : kRows, c0, gap);
+                        LoadWithHalo(xHalf[inputOffset], row + rows, remaining < kRows ? remaining : kRows, c0, inputGap);
                     }
                 }
                 auto xFloat = xFloat_.Get<float>();
@@ -139,7 +141,7 @@ private:
     __aicore__ inline void LoadWithHalo(LocalTensor<half> input, uint32_t row, uint32_t rows,
                                        uint32_t channel, uint16_t gap)
     {
-        DataCopy(input, x_[(row - kHistory) * channels_ + channel],
+        DataCopy(input, x_[(row - kHistory) * inputStride_ + channel],
                  DataCopyParams{static_cast<uint16_t>(rows + kHistory), kChannels / kHalfBlock, gap, 0});
     }
 
@@ -147,16 +149,17 @@ private:
     TBuf<TPosition::VECCALC> xHalf_, weights_, xFloat_, acc_, output_;
     GlobalTensor<half> x_, w_, state_, y_;
     GlobalTensor<int32_t> offsets_, slots_, hasState_;
-    uint32_t channels_, batch_, stateLen_, tokens_, numSlots_;
+    uint32_t channels_, inputStride_, batch_, stateLen_, tokens_, numSlots_;
 };
 }
 
 extern "C" __global__ __aicore__ void prefill_310p_conv_tile32(
     GM_ADDR x, GM_ADDR w, GM_ADDR state, GM_ADDR offsets, GM_ADDR slots, GM_ADDR hasState,
-    GM_ADDR y, uint32_t channels, uint32_t batch, uint32_t stateLen, uint32_t tokens, uint32_t numSlots)
+    GM_ADDR y, uint32_t channels, uint32_t inputStride, uint32_t batch, uint32_t stateLen,
+    uint32_t tokens, uint32_t numSlots)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ConvPrefill op;
-    op.Init(x, w, state, offsets, slots, hasState, y, channels, batch, stateLen, tokens, numSlots);
+    op.Init(x, w, state, offsets, slots, hasState, y, channels, inputStride, batch, stateLen, tokens, numSlots);
     op.Process();
 }

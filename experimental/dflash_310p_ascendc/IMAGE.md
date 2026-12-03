@@ -73,10 +73,17 @@ baseline 的容器可用
 的 FP16 宽度 2048、4096–8192 行。服务参数沿用索引 GMM1 组。
 [算子精度与时延](MNBT8192_HOTSPOTS.md#41-2048-hidden-rmsnorm-与-gemma-残差融合)。
 
+验证 Conv1d 直接读取 QKVZ 视图时，候选用
+`PREFILL_OP_PROFILE=mnbt8192-strided-conv`，对照用
+`mnbt8192-hidden-norm`。两侧服务参数相同。用
+`--check-conv` 记录 `conv_bundle_sha256` 和
+`conv_strided`，预期候选为 true、对照为 false。
+[输入布局与板测](MNBT8192_HOTSPOTS.md#45-conv1d-直接读取-qkvz-列切片)。
+
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用
-`PREFILL_OP_PROFILE=mnbt8192-hidden-norm`。在构建机从同一个
+`PREFILL_OP_PROFILE=mnbt8192-strided-conv`。在构建机从同一个
 已提交的版本构建两侧，启动服务时沿用相同 DFlash K、图大小、
 显存预算、并发和前缀热身。保留现有 `additional_config`，在候选
 侧合并以下键。对照侧使用这些键的缺省值。

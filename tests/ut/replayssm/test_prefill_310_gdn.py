@@ -54,6 +54,22 @@ class Prefill310GDNTest(unittest.TestCase):
             self.assertIsNone(self.ops["prefill_conv"](x, weight, state[::2], offsets, slots, warm))
         self.assertIsNone(self.ops["prefill_conv"](x, weight, state, offsets, slots, warm))
 
+    def test_conv_reads_aligned_projection_view_with_new_bundle(self):
+        _, *metadata = self.conv_args()
+        backing = torch.empty(39, 384, dtype=torch.float16)
+        projection_view = backing[1:-1, 16:272]
+        other_view = backing[1:-1, :256]
+        ops = SimpleNamespace(conv_tile32=Mock(), conv_strided=Mock())
+        with patch.object(torch.ops, "prefill_310p_conv", ops):
+            self.ops["prefill_conv"](projection_view, *metadata)
+            self.assertIs(ops.conv_strided.call_args.args[0], projection_view)
+            ops.conv_tile32.assert_not_called()
+        with patch.object(torch.ops, "prefill_310p_conv", SimpleNamespace(conv_tile32=ops.conv_tile32)):
+            self.ops["prefill_conv"](other_view, *metadata)
+        packed = ops.conv_tile32.call_args.args[0]
+        self.assertTrue(packed.is_contiguous())
+        self.assertNotEqual(packed.data_ptr(), other_view.data_ptr())
+
     def test_checkpoint_write_preserves_other_backing_pages(self):
         slots = torch.tensor([2, 0], dtype=torch.int32)
         checkpoint = torch.arange(24, dtype=torch.float16).view(2, 2, 2, 3)

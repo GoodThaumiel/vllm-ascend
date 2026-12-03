@@ -530,6 +530,15 @@ def run(args, device, rank):
                     baseline_ops = SimpleNamespace(forward=ops.forward, with_residual=ops.with_residual)
                     stack.enter_context(patch.object(torch.ops, "prefill_310p_hidden_norm", baseline_ops))
 
+        if args.conv_input is not None:
+            ops = torch.ops.prefill_310p_conv
+            if not hasattr(ops, "conv_strided"):
+                raise RuntimeError("The selected Conv1d bundle does not support strided input")
+            if args.conv_input == "packed":
+                stack.enter_context(
+                    patch.object(torch.ops, "prefill_310p_conv", SimpleNamespace(conv_tile32=ops.conv_tile32))
+                )
+
         for case in args.hybrid_cases or args.cases:
             attention = None
             if args.hybrid_cases:
@@ -559,6 +568,7 @@ def run(args, device, rank):
         "runtime": runtime,
         "moe_path": args.moe_path,
         "hidden_norm": args.hidden_norm,
+        "conv_input": args.conv_input or "auto",
         "warmup": args.warmup,
         "repeats": args.repeats,
         "cases": cases,
@@ -612,6 +622,7 @@ def main():
         choices=("manual", "gemma-native", "gemma-tiled", "gemma-unprefetched", "gemma-prefetched"),
         default="manual",
     )
+    parser.add_argument("--conv-input", choices=("packed", "strided"), help="Isolate the Conv1d projection view")
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
     args = parser.parse_args()
