@@ -752,3 +752,59 @@ python3 -m experimental.chunk_gdr_310p_ascendc.bench_gdn_packing \
 
 64 段数据用于确认大量小序列拼接的上限。端到端验收以实际
 调度产生的分段及两 rank 的服务数据为准。
+
+## 20. 单 rank 的 GDN 到 routed MoE 联合代理
+
+按第 8 节 stage 两个 runtime，并用第四个参数加入对应的 Conv1d 库。
+两个 runtime 执行同一份
+`experimental.dflash_310p_ascendc.bench_prefill_layer`。同一条流
+串接输入 RMSNorm、QKVZ/BA、Conv1d、GDN gate、WY 和 legacy H/O、
+checkpoint 写回、输出投影及 routed MoE。输入、权重和路由 logits
+为固定种子的合成张量。两种 expert 分布使用相同 top-8 规模。
+每次测量前在计时外重置 Conv 和 SSM state。核对运行时加载的算子库
+SHA256，保存完整 residual 输出、两种 state、checkpoint 及路由
+的 SHA256，同时记录完整链路的同步墙钟和 allocator 峰值。
+
+```bash
+for job in baseline-1 candidate-1 candidate-2 baseline-2; do
+  side="${job%-*}"
+  runtime="$RESULTS/runtime-$side"
+  case "$job" in
+    baseline-*) modes=(baseline) ;;
+    candidate-1) modes=(baseline flat flat_nz) ;;
+    candidate-2) modes=(flat_nz flat baseline) ;;
+  esac
+  PYTHONPATH="$runtime:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m experimental.dflash_310p_ascendc.bench_prefill_layer \
+    --package "$runtime/vllm_ascend" --modes "${modes[@]}" --warmup 5 --repeats 20 \
+    --output "$RESULTS/prefill-layer-$job.json"
+done
+```
+
+`baseline` 在每个进程中使用其已加载的三库，QKVZ 从 ND 进入，
+GDN 走原 padding。候选 runtime 的 `flat` 增加一次拼接，`flat_nz`
+再增加在线 NZ。每组对比 `case.lengths`、`case.routing` 和相应
+fingerprints。该探针模拟一个 GDN 层的 TP2 rank，包含专家本地算子，
+不含 10 层全注意力、shared experts、TP 通信、draft/verify 和服务
+调度。输出可用于筛选组合，服务验收仍使用第 8 节的原始负载。
+
+310P3 / CANN 9.2.1 / torch_npu 2.10.0.post7，8192 有效行，
+ABBA 两轮，每轮 5 次预热、20 次同步墙钟。表中是两轮 p50 的中位数，
+百分比按各轮的 baseline/candidate 配对计算。
+
+| 切分 / 专家分布 | 原三库 | 候选三库 | 加一次拼接 | 再加在线 NZ | 完整组合改善 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 段 / 均匀 | 74.200 ms | 65.451 ms | 63.434 ms | 61.900 ms | 16.58% |
+| 3 段 / 偏斜 | 72.957 ms | 64.219 ms | 62.279 ms | 60.941 ms | 16.47% |
+| 10 段 / 均匀 | 79.788 ms | 70.934 ms | 64.665 ms | 63.408 ms | 20.52% |
+| 10 段 / 偏斜 | 78.570 ms | 69.635 ms | 63.364 ms | 62.001 ms | 21.08% |
+
+24 组跨库对照的五类指纹一致。调用内 allocator 峰值约
+836–839 MiB，加入在线 NZ 的完整链路未观察到相应的峰值增加。
+服务侧仍需检查 profiler 定容及实际并发。
+
+按第 8 节进行 TP2 服务 A/B 时，baseline 使用原三库及默认关，
+完整候选使用新三库并在现有 `additional_config` 中合并
+`{"prefill_gdn_flat_cat":true,"prefill_qkvz_nz":true}`。正式
+计时的 JSON 记录对应的两个开关值和三组库指纹。若实际批次的
+QKVZ 不命中指定行数，trace 中应记录由哪些形状构成。
