@@ -52,6 +52,10 @@ def phase(case: str, step: str) -> None:
     print(f"[compute WY smoke] {case}: {step}", file=sys.stderr, flush=True)
 
 
+def tensor_sha256(tensor: torch.Tensor) -> str:
+    return hashlib.sha256(memoryview(tensor.contiguous().numpy()).cast("B")).hexdigest()
+
+
 def run_npu_phase(case, step, call, *args, **kwargs):
     phase(case, f"submit {step}")
     result = call(*args, **kwargs)
@@ -121,8 +125,7 @@ def check_wy(
             report.update({name: compare(actual[i], expected[i], name, 0.01) for i, name in ((2, "w"), (3, "u"))})
             if fingerprint:
                 report["output_sha256"] = {
-                    name: hashlib.sha256(memoryview(value.contiguous().numpy()).cast("B")).hexdigest()
-                    for name, value in zip(WY_NAMES, actual, strict=True)
+                    name: tensor_sha256(value) for name, value in zip(WY_NAMES, actual, strict=True)
                 }
         if iterations:
             for _ in range(5):
@@ -249,9 +252,7 @@ def report_chunk_comparison(name, lengths, actual, expected):
     return passed
 
 
-def check_chunk(
-    device: torch.device, lengths: list[int], iterations: int = 0, require_legacy_ho: bool = False
-) -> None:
+def check_chunk(device: torch.device, lengths: list[int], iterations: int = 0, require_legacy_ho: bool = False) -> None:
     # Use packed rows and a nonzero incoming checkpoint.
     case = f"chunk GDN lengths={lengths}"
     phase(case, "prepare inputs")
@@ -265,9 +266,7 @@ def check_chunk(
     kwargs = dict(initial_state=state, output_final_state=True, cu_seqlens=cu, use_qk_l2norm_in_kernel=True)
     torch.npu.synchronize()
     padded_lengths = [(length + 63) // 64 * 64 for length in lengths]
-    fwd_h, fwd_o = chunk._select_chunk_ho_ops(
-        torch.ops._C_ascend, 128, 128, state, [0, *accumulate(padded_lengths)]
-    )
+    fwd_h, fwd_o = chunk._select_chunk_ho_ops(torch.ops._C_ascend, 128, 128, state, [0, *accumulate(padded_lengths)])
     ho_ops = (fwd_h.__name__, fwd_o.__name__)
     if require_legacy_ho and ho_ops != ("chunk_gated_delta_rule_fwd_h", "chunk_fwd_o"):
         raise RuntimeError(f"Expected the service's legacy H/O pair, resolved {ho_ops}")
@@ -287,26 +286,33 @@ def check_chunk(
         report_chunk_comparison("candidate_cpu_wy_vs_cpu_chunk", lengths, cpu_wy, golden),
     ]
     del cpu_wy
-    with (
-        patch.object(
-            chunk, "_select_chunk_ho_ops", lambda ops, *_: (ops.chunk_gated_delta_rule_fwd_h_vllm, ops.chunk_fwd_o_vllm)
-        ),
-        patch.object(chunk, "_maybe_l2norm", lambda x, enabled: chunk.l2norm_310p(x) if enabled else x),
-    ):
-        baseline = check_path(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill)
-        checks.append(report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline))
+    output_sha256 = {name: tensor_sha256(actual[name]) for name in ("output", "checkpoint")} if iterations else None
+    if require_legacy_ho:
         del actual
-        baseline_cpu_wy = check_path(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu)
-    checks.extend(
-        (
-            report_chunk_comparison("v30_baseline_ascendc_vs_same_ho_cpu_wy", lengths, baseline, baseline_cpu_wy),
-            report_chunk_comparison("v30_baseline_ascendc_vs_cpu_chunk", lengths, baseline, golden),
-            report_chunk_comparison("v30_baseline_cpu_wy_vs_cpu_chunk", lengths, baseline_cpu_wy, golden),
+    else:
+        with (
+            patch.object(
+                chunk,
+                "_select_chunk_ho_ops",
+                lambda ops, *_: (ops.chunk_gated_delta_rule_fwd_h_vllm, ops.chunk_fwd_o_vllm),
+            ),
+            patch.object(chunk, "_maybe_l2norm", lambda x, enabled: chunk.l2norm_310p(x) if enabled else x),
+        ):
+            baseline = check_path(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill)
+            checks.append(report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline))
+            del actual
+            baseline_cpu_wy = check_path(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu)
+        checks.extend(
+            (
+                report_chunk_comparison("v30_baseline_ascendc_vs_same_ho_cpu_wy", lengths, baseline, baseline_cpu_wy),
+                report_chunk_comparison("v30_baseline_ascendc_vs_cpu_chunk", lengths, baseline, golden),
+                report_chunk_comparison("v30_baseline_cpu_wy_vs_cpu_chunk", lengths, baseline_cpu_wy, golden),
+            )
         )
-    )
+        del baseline, baseline_cpu_wy
     if not all(checks):
         raise AssertionError("chunk GDN comparison failed; see per-stage and per-sequence JSON above")
-    del baseline, baseline_cpu_wy, golden, golden_out, golden_state
+    del golden, golden_out, golden_state
     if iterations:
         # Use the normal service dispatch, without diagnostic hooks or
         # synchronizations between input preparation, WY, H and O.
@@ -329,6 +335,7 @@ def check_chunk(
                     "tokens": sum(lengths),
                     "padded_tokens": sum(padded_lengths),
                     "ho_ops": ho_ops,
+                    "output_sha256": output_sha256,
                     "chunk_wall_p50_ms": statistics.median(elapsed),
                     "chunk_wall_p90_ms": sorted(elapsed)[math.ceil(iterations * 0.9) - 1],
                     "warmup": warmup,
@@ -349,7 +356,11 @@ def main():
     parser.add_argument("--iterations", type=int, default=0, help="Timed WY samples per shape")
     parser.add_argument("--chunk-lengths", type=int, nargs="+", help="Override the packed GDN sequence lengths")
     parser.add_argument("--chunk-iterations", type=int, default=0, help="Timed single-layer GDN samples")
-    parser.add_argument("--require-legacy-ho", action="store_true", help="Require the service's legacy H/O kernels")
+    parser.add_argument(
+        "--require-legacy-ho",
+        action="store_true",
+        help="Scope the GDN check to the service's legacy H/O kernels and require their dispatch",
+    )
     parser.add_argument("--profile-only", action="store_true", help="Time a WY stage cutoff without reading outputs")
     parser.add_argument("--fingerprint", action="store_true", help="Hash the raw bytes of each WY output")
     parser.add_argument(

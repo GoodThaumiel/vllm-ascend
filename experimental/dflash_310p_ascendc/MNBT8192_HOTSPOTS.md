@@ -484,6 +484,8 @@ done
 `kernel_meta`，只读工作目录会在初始化阶段中断。
 探针与 310P worker 一样关闭 JIT 编译，并在计时报告中记录实际 H/O
 入口。用 `--require-legacy-ho` 对齐已启用 legacy H/O 的服务 profile。
+该模式先检验 legacy H/O 对 CPU WY 和独立 CPU chunk reference 的精度，
+直接比较两份 WY 库时不调用 `*Vllm` H/O。默认 smoke 仍检验该回退路径。
 
 ```bash
 for mode in baseline candidate; do
@@ -497,7 +499,8 @@ done
 ```
 
 比较 `chunk_wall_p50_ms`、`chunk_wall_p90_ms` 和两边 CPU reference
-的输出及 checkpoint 误差。这组覆盖真实服务使用的单层 GDN 入口和
+的输出及 checkpoint 误差。核对两组 `output_sha256` 完全一致，再比较时延。
+这组覆盖真实服务使用的单层 GDN 入口和
 合成 packed 输入。模型、DFlash 调度、MoE 及 TP2 通信由第 8 节验证。
 
 ## 13. GMM2 合并尾部的列面板与 scale 复用
