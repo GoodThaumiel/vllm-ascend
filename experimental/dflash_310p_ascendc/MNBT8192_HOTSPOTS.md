@@ -2074,3 +2074,90 @@ MoE 路由、GDN checkpoint、conv/SSM backing 与全注意力 KV
 标量单元合计 6.940 ms，vector 合计 3.250 ms，
 该形状的执行单元计时存在重叠。可用 6144/8192 行、
 普通及 Gemma gamma 语义的独立 RMSNorm 消融判断剩余收益。
+
+### 索引 GMM1 镜像核验
+
+`8e70bb6` 增量镜像 `sha256:3f8bd2dcc641…` 安装了板测用
+legacy H/O 扩展及 ACLNN 包，严格前置检查确认两项 H/O
+注册和五组优化库的实际映射。`gmm1_indexed=true`。
+路由 22 案与索引 GMM1 12 案逐位匹配。长度 111/2082
+的整段 GDN smoke 三项通过，输出相对 L2 约 4.55e-4
+（与独立 CPU chunk reference 比对）。首次 smoke 与另一
+容器的设备枚举冲突，返回 EL0020，串行复测成功。
+
+## 41. 2048 hidden RMSNorm 与 Gemma 残差融合
+
+板测为 110 Ascend310P3，CANN 9.2.1、驱动 26.2.rc1、
+torch 2.10.0+cpu、torch_npu 2.10.0.post7。合成 35B-A3B
+TP2 单 rank target prefill，FP16 x、非单位 Gemma gamma，
+epsilon 1e-6。无实际 TP 通信、MTP、并发或 flush。
+基线使用原生 RMSNorm 和独立 FP16 Add→RMSNorm。候选用
+两级 BlockReduceSum 加 WholeReduceSum、FP32 逆 RMS；
+tile8 保留 FP32 原值，tile16 复用平方缓冲后重做 Cast。
+融合版先产生 FP16 残差和，在 UB 内供归一化读取，同时
+把同一份残差写回 GM。源码使用 M200 对齐搬运。
+[Ascend C BlockReduceSum](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0084.html)
+
+初版用 seed 77。按 A/B/B/A 各预热 5 次、NPU Event
+采样 25 次，下表取两轮 p50 的中位数，单位 ms。128 行的
+tile 单算子和融合版均未取得稳定正收益，后续重点为 6144–8192 行。
+
+| 输入行数 | RMSNorm 原生 | tile8 | tile16 | 分开 Add→RMSNorm | CANN AddRmsNorm | 保留舍入点的融合 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6144 | 0.852 | 0.469 | 0.464 | 1.292 | 0.753 | 0.726 |
+| 8191 | 1.089 | 0.582 | 0.580 | 1.666 | 0.967 | 0.923 |
+| 8192 | 1.089 | 0.607 | 0.590 | 1.669 | 0.951 | 0.921 |
+
+输入 8192 行时，tile16 输出差异为 385/16,777,216，
+相对 L2 为 3.45e-6。保留舍入点融合的残差逐元素相同，
+输出差异为 410/16,777,216，相对 L2 为 3.29e-6。
+CANN AddRmsNorm 按同一参考的残差也逐元素相同，
+但输出差异为 4,300,386/16,777,216，相对 L2 为
+3.55e-4。安装的 CANN `add_rms_norm.h` 的 310P half
+分支在归一化结果转 FP16 后才乘 gamma，和独立 RMSNorm
+路径的结果一致性需要单独验证。
+
+折半版按 CANN 9.2.1 宽行 RMSNorm 的归约顺序，
+逐行先相加相对的两半，最后一档折叠写成紧凑的
+`tileRows×64`，一次 WholeReduceSum 得到所有行的和。
+对所有已测行数（1/128/6144/8191/8192）及两个 seed
+（77/101），tile8、tile16 和残差融合的输出及 inverse RMS
+均逐元素与分开参考一致，融合的残差也逐元素匹配。
+首次 Python 运行被同目录的 `profile.py` 遮蔽标准库，
+改用独立文件名后复验通过，NPU 二进制未重建。
+
+| 模式 | 8192 行 NPU Event p50 两 seed 范围 (ms) | 设备任务中位数 (ms) |
+| --- | ---: | ---: |
+| 原生 RMSNorm | 1.072–1.090 | 0.954 |
+| 折半归约 tile8 | 0.664–0.674 | — |
+| 折半归约 tile16 | 0.677–0.678 | 0.588 |
+| 分开 Add→RMSNorm | 1.659–1.667 | 0.607 + 0.955 |
+| 保留舍入点的折半融合 | 0.954–0.974 | 0.861 |
+
+设备任务用独立 profile，8192 行、seed 77、预热 5 次，
+每路抓 16 次。折半版 tile16 的 scalar 中位数 190.5 µs，
+原生为 859.9 µs。首版块归约 tile16 为 493.5 µs，但输出
+存在差异。折半融合保留原生舍入路径，设备任务时间较分开两
+项的中位数之和低约 45%。各执行单元统计可能重叠。
+
+四层代理进一步调用真实 `AscendGemmaRMSNorm310`
+入口，A/B 均使用非单位 FP16 Gemma gamma 和同一个索引
+GMM1、路由 V2、WY、Conv、Q RMSNorm 构建。三层 GDN
+加一层全注意力，无 TP 通信、draft 或 verify。沿用第 40 节
+的三种 query 分段和两种路由。A/B/B/A 各预热 4 次、同步
+wall 采样 10 次，下表为两轮 p50 的中位数。
+
+| 输入 | 路由 | 原生 (ms) | 折半融合 (ms) | 降幅 |
+| --- | --- | ---: | ---: | ---: |
+| 8192 对齐前缀 | 均匀 | 216.691 | 213.480 | 1.48% |
+| 8192 对齐前缀 | 偏斜 | 215.955 | 211.583 | 2.02% |
+| 8192 不均匀 | 均匀 | 217.248 | 213.806 | 1.58% |
+| 8192 不均匀 | 偏斜 | 216.130 | 211.506 | 2.14% |
+| 6144 对齐前缀 | 均匀 | 162.456 | 158.320 | 2.55% |
+| 6144 对齐前缀 | 偏斜 | 159.764 | 155.894 | 2.42% |
+
+六组输出、路由、GDN checkpoint、conv/SSM backing
+与全注意力 KV 哈希全部逐位匹配。8192 的四层代理峰值临时
+分配下降约 95 MiB。生产候选 `mnbt8192-hidden-norm`
+启用 FP16、宽度 2048、4096–8192 行的 target prefill
+Gemma 入口，沿用原生折半顺序和 tile8。

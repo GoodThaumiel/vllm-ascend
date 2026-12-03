@@ -73,7 +73,7 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
     optional = ()
     if check_optional_prefill:
         from vllm_ascend._310p.ops.prefill_gmm import load_prefill_route_library
-        from vllm_ascend._310p.ops.prefill_q_norm import load_prefill_q_norm_library
+        from vllm_ascend._310p.ops.prefill_q_norm import load_prefill_hidden_norm_library, load_prefill_q_norm_library
 
         optional = (
             (
@@ -81,6 +81,12 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
                 load_prefill_q_norm_library(),
                 "libprefill_310p_q_norm.so",
                 "libprefill_310p_q_norm_kernel.so",
+            ),
+            (
+                "hidden_norm_bundle_sha256",
+                load_prefill_hidden_norm_library(),
+                "libprefill_310p_hidden_norm.so",
+                "libprefill_310p_hidden_norm_kernel.so",
             ),
             (
                 "moe_route_bundle_sha256",

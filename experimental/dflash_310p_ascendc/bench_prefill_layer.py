@@ -31,6 +31,7 @@ from vllm_ascend._310p.ops import prefill_qkvz
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import _select_chunk_ho_ops, chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkpoint
+from vllm_ascend._310p.ops.layernorm import AscendGemmaRMSNorm310
 from vllm_ascend._310p.ops.prefill_gmm import EXPERTS, TOP_K, dispatch_prequantized, prefill_gmm_ops
 from vllm_ascend.device.device_op import Ascend310PDeviceAdaptor
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -282,6 +283,17 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
     initials = [seed[slots.long()].masked_fill(~warm[:, None, None, None], 0) for seed in state_seeds]
     ops = prefill_gmm_ops()
     model_moe = production_moe(f) if args.moe_path != "manual" else None
+    gemma = None
+    if args.hidden_norm != "manual":
+        gamma_offset = torch.randn(HIDDEN, generator=torch.Generator().manual_seed(2048)) * 0.125
+        gemma = SimpleNamespace(weight=gamma_offset.half().to(device), variance_epsilon=1e-6)
+
+    def norm_hidden(x):
+        if gemma is None:
+            y, _ = torch_npu.npu_rms_norm(x, f.norm, 1e-6)
+            return y
+        return AscendGemmaRMSNorm310.forward_oot(gemma, x)
+
     mode = "baseline"
     padded_cu = [0, *accumulate((length + 63) // 64 * 64 for length in lengths)]
     if tuple(op.__name__ for op in _select_chunk_ho_ops(torch.ops._C_ascend, 128, 128, initials[0], padded_cu)) != (
@@ -347,8 +359,11 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
         projected = F.linear(attn_out, f.out_proj)
         if tp2:
             dist.all_reduce(projected)
-        hidden = residual + projected
-        moe_in, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
+        if gemma is None:
+            hidden = residual + projected
+            moe_in = norm_hidden(hidden)
+        else:
+            moe_in, hidden = AscendGemmaRMSNorm310.forward_oot(gemma, projected, residual)
         probs, ids = f.router._compute_routing(moe_in, logits, torch.int32)
         if model_moe is None:
             quant, scale, reverse_map, groups = dispatch_prequantized(moe_in, ids)
@@ -366,13 +381,13 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
         hidden = x
         checkpoints, routes = [], []
         for conv_state, state, initial in zip(conv_states, states, initials, strict=True):
-            normed, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
+            normed = norm_hidden(hidden)
             attn_out, checkpoint = gdn_attention(normed, conv_state, state, initial, diagnostic)
             hidden, ids = finish_layer(hidden, attn_out)
             checkpoints.append(checkpoint)
             routes.append(ids)
         if attention:
-            normed, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
+            normed = norm_hidden(hidden)
             hidden, ids = finish_layer(hidden, attention.attend(normed))
             routes.append(ids)
         return hidden, checkpoints, routes
@@ -498,6 +513,14 @@ def run(args, device, rank):
             if rank is None:
                 stack.enter_context(patch.object(w8a8_dynamic, "get_tensor_model_parallel_rank", return_value=0))
 
+        if args.hidden_norm != "manual":
+            from vllm_ascend._310p.ops import prefill_q_norm
+
+            if args.hidden_norm == "gemma-tiled" and prefill_q_norm.load_prefill_hidden_norm_library() is None:
+                raise RuntimeError("The selected operator bundle does not include hidden RMSNorm")
+            if args.hidden_norm == "gemma-native":
+                stack.enter_context(patch.object(prefill_q_norm, "_supports_hidden_norm", return_value=False))
+
         for case in args.hybrid_cases or args.cases:
             attention = None
             if args.hybrid_cases:
@@ -526,6 +549,7 @@ def run(args, device, rank):
     report = {
         "runtime": runtime,
         "moe_path": args.moe_path,
+        "hidden_norm": args.hidden_norm,
         "warmup": args.warmup,
         "repeats": args.repeats,
         "cases": cases,
@@ -574,6 +598,7 @@ def main():
     parser.add_argument("--hybrid-cases", nargs="+", choices=HYBRID_CASES)
     parser.add_argument("--split-attention", action="store_true")
     parser.add_argument("--moe-path", choices=("manual", "production-gather", "production-indexed"), default="manual")
+    parser.add_argument("--hidden-norm", choices=("manual", "gemma-native", "gemma-tiled"), default="manual")
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
     args = parser.parse_args()

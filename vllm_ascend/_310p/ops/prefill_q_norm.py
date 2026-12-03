@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dispatch the optional 310P3 target-prefill Q RMSNorm."""
+"""Dispatch the optional 310P3 target-prefill RMSNorm kernels."""
 
 import math
 from pathlib import Path
@@ -16,6 +16,59 @@ FORMAT_ND = 2
 
 def load_prefill_q_norm_library() -> Path | None:
     return load_operator_library("libprefill_310p_q_norm.so", "prefill_310p_q_norm", "forward")
+
+
+def load_prefill_hidden_norm_library() -> Path | None:
+    return load_operator_library(
+        "libprefill_310p_hidden_norm.so", "prefill_310p_hidden_norm", "forward", "with_residual"
+    )
+
+
+def _supports_hidden_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> bool:
+    return (
+        x.ndim == 2
+        and x.shape[1] == 2048
+        and 4096 <= x.shape[0] <= 8192
+        and x.dtype == torch.float16
+        and weight.shape == (2048,)
+        and weight.dtype == x.dtype
+        and weight.device == x.device
+        and math.isfinite(eps)
+        and eps > 0
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.storage_offset() % 16 == 0
+        and weight.storage_offset() % 16 == 0
+        and operators_registered("prefill_310p_hidden_norm", "forward", "with_residual")
+        and supports_device(x.device)
+        and target_prefill()
+        and torch_npu.get_npu_format(x) == FORMAT_ND
+        and torch_npu.get_npu_format(weight) == FORMAT_ND
+    )
+
+
+def prefill_hidden_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    if not _supports_hidden_norm(x, weight, eps):
+        return None
+    y, _ = torch.ops.prefill_310p_hidden_norm.forward(x, weight, eps, 8, True)
+    return y
+
+
+def prefill_add_hidden_norm(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not (
+        _supports_hidden_norm(x, weight, eps)
+        and residual.shape == x.shape
+        and residual.dtype == x.dtype
+        and residual.device == x.device
+        and residual.is_contiguous()
+        and residual.storage_offset() % 16 == 0
+        and torch_npu.get_npu_format(residual) == FORMAT_ND
+    ):
+        return None
+    y, _, summed = torch.ops.prefill_310p_hidden_norm.with_residual(x, residual, weight, eps, True)
+    return y, summed
 
 
 def prefill_q_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:

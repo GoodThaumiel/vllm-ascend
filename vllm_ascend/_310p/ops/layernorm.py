@@ -3,7 +3,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.model_executor.layers.layernorm import RMSNormGated
 
-from vllm_ascend._310p.ops.prefill_q_norm import prefill_q_norm
+from vllm_ascend._310p.ops.prefill_q_norm import prefill_add_hidden_norm, prefill_hidden_norm, prefill_q_norm
 from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm, AscendRMSNorm
 
 
@@ -31,14 +31,20 @@ class AscendGemmaRMSNorm310(AscendGemmaRMSNorm):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        weight = 1.0 + self.weight
         if residual is not None:
+            prefill_out = prefill_add_hidden_norm(x, residual, weight, self.variance_epsilon)
+            if prefill_out is not None:
+                return prefill_out
             orig_dtype = residual.dtype
             x = x + residual.to(x.dtype)
             residual = x.to(orig_dtype)
-            x, _ = torch_npu.npu_rms_norm(x, 1.0 + self.weight, self.variance_epsilon)
+            x, _ = torch_npu.npu_rms_norm(x, weight, self.variance_epsilon)
             return x, residual
 
-        weight = 1.0 + self.weight
+        hidden = prefill_hidden_norm(x, weight, self.variance_epsilon)
+        if hidden is not None:
+            return hidden
         prefill_out = prefill_q_norm(x, weight, self.variance_epsilon)
         if prefill_out is not None:
             return prefill_out

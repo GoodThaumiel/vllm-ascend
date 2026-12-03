@@ -55,6 +55,7 @@ endif()
 option(REPLAYSSM_BUILD_PREFILL_CONV "Build the tiled 310P prefill convolution" OFF)
 option(REPLAYSSM_BUILD_PREFILL_GATED_NORM "Build the 310P prefill gated RMSNorm probe" OFF)
 option(REPLAYSSM_BUILD_PREFILL_Q_NORM "Build the 310P prefill Q RMSNorm probe" OFF)
+option(REPLAYSSM_BUILD_PREFILL_HIDDEN_NORM "Build the 310P hidden-size RMSNorm probe" OFF)
 option(REPLAYSSM_CONV_PREFETCH "Ablation: prefetch the next Conv1d input tile into UB" OFF)
 set(REPLAYSSM_CONV_TILE_ROWS 32 CACHE STRING "310P prefill Conv1d rows per tile")
 set_property(CACHE REPLAYSSM_CONV_TILE_ROWS PROPERTY STRINGS 32 48 64)
@@ -119,7 +120,7 @@ execute_process(
 list(PREPEND CMAKE_PREFIX_PATH "${torch_prefix}")
 find_package(Torch REQUIRED)
 execute_process(
-  COMMAND "${Python3_EXECUTABLE}" -c "import pathlib, torch_npu; print(pathlib.Path(torch_npu.__file__).parent)"
+  COMMAND "${Python3_EXECUTABLE}" -c "from importlib.util import find_spec; print(find_spec('torch_npu').submodule_search_locations[0])"
   OUTPUT_VARIABLE torch_npu_root OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 
 find_library(TORCH_NPU_LIB torch_npu PATHS "${torch_npu_root}/lib" NO_DEFAULT_PATH REQUIRED)
@@ -191,4 +192,10 @@ if(REPLAYSSM_BUILD_PREFILL_Q_NORM)
   ascendc_library(prefill_310p_q_norm_kernel SHARED q_norm_kernel.cpp)
   ascendc_compile_options(prefill_310p_q_norm_kernel PRIVATE --cce-auto-sync=off)
   add_prefill_torch_library(prefill_310p_q_norm q_norm_binding.cpp)
+endif()
+
+if(REPLAYSSM_BUILD_PREFILL_HIDDEN_NORM)
+  ascendc_library(prefill_310p_hidden_norm_kernel SHARED hidden_norm_kernel.cpp)
+  ascendc_compile_options(prefill_310p_hidden_norm_kernel PRIVATE --cce-auto-sync=off)
+  add_prefill_torch_library(prefill_310p_hidden_norm hidden_norm_binding.cpp)
 endif()

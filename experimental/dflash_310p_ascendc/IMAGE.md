@@ -63,10 +63,17 @@ baseline 的容器可用
 路由前量化分派会将唯一激活和排序索引传入 GMM1。
 前置检查应在候选 JSON 中报告 `"gmm1_indexed": true`。
 
+在索引 GMM1 组上验证 Gemma hidden RMSNorm 时，候选用
+`PREFILL_OP_PROFILE=mnbt8192-hidden-norm`，对照用
+`mnbt8192-indexed-gmm1`。候选前置检查应给出
+`hidden_norm_bundle_sha256`。该库用于 target prefill
+的 FP16 宽度 2048、4096–8192 行。服务参数沿用索引 GMM1 组。
+[算子精度与时延](MNBT8192_HOTSPOTS.md#41-2048-hidden-rmsnorm-与-gemma-残差融合)。
+
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用
-`PREFILL_OP_PROFILE=mnbt8192-indexed-gmm1`。在构建机从同一个
+`PREFILL_OP_PROFILE=mnbt8192-hidden-norm`。在构建机从同一个
 已提交的版本构建两侧，启动服务时沿用相同 DFlash K、图大小、
 显存预算、并发和前缀热身。保留现有 `additional_config`，在候选
 侧合并以下键。对照侧使用这些键的缺省值。

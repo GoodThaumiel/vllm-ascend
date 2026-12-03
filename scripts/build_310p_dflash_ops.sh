@@ -8,11 +8,12 @@ wy_flags=(-DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_BUILD_PREFILL_CONV=ON)
 gmm_flags=()
 build_qnorm=false
 build_route=false
+build_hidden_norm=false
 case "$prefill_profile" in
     baseline)
         gmm2=baseline
         ;;
-    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1)
+    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm)
         gmm2=quant16-fused-epi-scale
         wy_flags+=(
             -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON
@@ -24,7 +25,7 @@ case "$prefill_profile" in
         case "$prefill_profile" in
             mnbt8192-wy-cube) wy_flags+=(-DREPLAYSSM_WY_BLOCKED_SOLVE=ON) ;;
             mnbt8192-wy-suffix) wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON) ;;
-            mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1)
+            mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm)
                 build_qnorm=true
                 wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON -DREPLAYSSM_BUILD_PREFILL_Q_NORM=ON)
                 ;;
@@ -37,13 +38,18 @@ case "$prefill_profile" in
 esac
 gmm_flags+=("-DGMM2_ABLATION=$gmm2")
 case "$prefill_profile" in
-    mnbt8192-qnorm-route|mnbt8192-indexed-gmm1)
+    mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm)
         build_route=true
         gmm_flags+=(-DREPLAYSSM_BUILD_PREFILL_ROUTE=ON)
         ;;
 esac
-if [[ "$prefill_profile" == mnbt8192-indexed-gmm1 ]]; then
+if [[ "$prefill_profile" == mnbt8192-indexed-gmm1 || "$prefill_profile" == mnbt8192-hidden-norm ]]; then
     gmm_flags+=(-DREPLAYSSM_GMM1_INDEXED_PROBE=ON)
+fi
+
+if [[ "$prefill_profile" == mnbt8192-hidden-norm ]]; then
+    build_hidden_norm=true
+    wy_flags+=(-DREPLAYSSM_BUILD_PREFILL_HIDDEN_NORM=ON)
 fi
 
 cann=$(realpath "${1:-/usr/local/Ascend/cann-9.2.1}")
@@ -111,6 +117,10 @@ stage_library chunk_gdr_310p_ascendc libreplayssm_310p_compute_wy.so libreplayss
 stage_library chunk_gdr_310p_ascendc libprefill_310p_conv.so libprefill_310p_conv_kernel.so
 if "$build_qnorm"; then
     stage_library chunk_gdr_310p_ascendc libprefill_310p_q_norm.so libprefill_310p_q_norm_kernel.so
+fi
+
+if "$build_hidden_norm"; then
+    stage_library chunk_gdr_310p_ascendc libprefill_310p_hidden_norm.so libprefill_310p_hidden_norm_kernel.so
 fi
 
 build_project gmm_310p_ascendc "${gmm_flags[@]}"
