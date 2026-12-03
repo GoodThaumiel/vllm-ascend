@@ -56,6 +56,33 @@ baseline 的容器可用
 `"prefill_attn_q_norm": true` 和相同的服务参数。
 [路由元数据与算子测试](MNBT8192_HOTSPOTS.md#34-310p-moe-稳定路由元数据)。
 
+### 累计候选的 35B TP2 服务复测
+
+对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用
+`PREFILL_OP_PROFILE=mnbt8192-qnorm-route`。在构建机从同一个
+已提交的版本构建两侧，启动服务时沿用相同 DFlash K、图大小、
+显存预算、并发和前缀热身。保留现有 `additional_config`，在候选
+侧合并以下键。对照侧使用这些键的缺省值。
+
+```json
+{
+  "prefill_gdn_flat_cat": true,
+  "prefill_qkvz_pad_row": true,
+  "prefill_splitfuse_query_split": true,
+  "prefill_attn_q_norm": true,
+  "prefill_moe_route_metadata": true
+}
+```
+
+构建机记录源码 SHA 和两侧的 image ID。容器内 editable 目录的
+`git rev-parse HEAD` 可能仍指向基础镜像。用构建机记录的 SHA
+作为客户端的 `source_commit`。将同一版本的
+`check_mnbt8192_runtime.py` 放入容器或只读挂载脚本目录，分别执行
+`--check-conv --check-optional-prefill` 并保存两侧哈希。
+正式客户端 A/B 关闭 profiler，device task A/B 再单独抓两 rank。
+[客户端口径](MNBT8192_HOTSPOTS.md#8-mnbt-8192-服务-ab-验收) ·
+[设备口径](MNBT8192_HOTSPOTS.md#21-原始-3200-ms-工程口径)
+
 ### 默认路径
 
 - DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。
