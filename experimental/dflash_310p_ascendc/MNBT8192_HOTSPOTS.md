@@ -1558,3 +1558,79 @@ WY、4 次 GMM1 和 4 次 GMM2。下表单位 ms。
 各执行单元时间有重叠。该结果覆盖合成四层 target prefill，
 真实 35B TP2 DFlash 端到端和 3200→2880 ms 的设备任务和仍
 须按第 8、21 节配对验收。
+
+## 33. 310P target Q RMSNorm 路径消融
+
+第 32 节候选的对齐前缀 trace 在全注意力层记录到
+`8192×8×256` FP16 Q RMSNorm 5.770 ms。310P worker 使用
+`AscendGemmaRMSNorm310`，Qwen3Next target 传入按 head 排列的
+Q。检查时用 310P3 卡 0、26.2.rc1、CANN 9.2.1、torch
+2.10.0+cpu / torch_npu 2.10.0.post7，合成 Qwen3.6-35B-A3B TP2
+单 rank 的 8Q/1KV、head dim256，无 MTP。
+
+- 同样的 Q 展成二维 view，4096/6144/8192 行约 3.02/4.47/
+  5.87→3.05/4.47/5.90 ms，FP16 输出与 FP32 rstd 均逐位
+  一致。8191/8000 行及 strided 用例也没有加速。仅改 rank
+  无法消除瓶颈。
+- 8192 行每个 head 复制宽度到 512，完成归一化后裁回 256，
+  输出逐位一致但 p50 5.91→7.26 ms。按 4096 或 8192 个 head
+  行拆成小调用，加上拼接后均超过 6.4 ms。
+- 8192 行用全零残差的 `npu_add_rms_norm` 含生成零缓冲约
+  1.67 ms。直接输出与原生 RMSNorm 相差最多 0.00390625；
+  8192 行非单位 gamma 下有约 25.7% 元素不同。首轮观察到
+  rstd 逐位相同，追查发现是 NPU allocator 复用了刚释放的
+  原生 rstd 页。保持原生张量存活后，融合算子 rstd 为全零。
+  释放前写入哨兵 `-17`，融合算子分配到原地址，9/6144/8192
+  三组的所有元素均保留哨兵。融合算子的 rstd 在这一 310P
+  环境不能用于重建。
+- 用原生 `npu_rms_norm` 返回的 rstd，在 CPU 按
+  `half((float(x) * rstd) * float(gamma))` 重建，五组输出
+  逐位匹配原生。先乘 gamma 或提前 Cast 都会改变输出。
+  第一版 AscendC epilogue 使用原生 rstd 时，9 和 8192 行
+  （零、近零及较大幅值）均逐位通过。随后把归约和求逆平方根
+  一起放入独立 kernel，测试其执行时延和端到端舍入。
+- 另测同尺寸投影的补行。8192×2048 乘 4608×2048 权重
+  4.994→4.495 ms，输出逐位一致。输出宽度 2048 和 32 反而慢。
+  首轮尺寸扫描到 8192 组 6144 输出时容器触发 host OOM，
+  保留了已完成结果，该格使用第 22 节已有实测。
+- 同卡的 MoE 路由诊断里，从 `//8` 改为整数右移能保持
+  排序后 token id 逐位一致。8192 均匀/偏斜下索引链 p50
+  约少 0.25/0.28 ms，4096 均匀无稳定收益。直接用 INT8
+  payload 调用 `MoeInitRoutingV2` 返回 161002，
+  `row_idx_type=1` 的直接映射也未与当前顺序吻合。
+
+### 独立 AscendC 归约
+
+对齐前缀 trace 中，原生 Q RMSNorm 的 block dim 为 8，
+AICore time 5.372 ms，Scalar 5.154 ms，Vector 1.348 ms，各
+pipe 可重叠。候选将 64 个 head 行放进 UB，按 4 组 64 元素
+做 FP32 平方和，向量计算 rstd。最终按上一节的两次 FP32
+乘法后 Cast。rstd 的两种方式分别为 Rsqrt 加两次修正，以及
+Sqrt 后用 FP32 除法求倒数。
+
+```bash
+cmake -S experimental/chunk_gdr_310p_ascendc -B /tmp/310p-qnorm \
+  -DCMAKE_BUILD_TYPE=Release -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.1 \
+  -DREPLAYSSM_BUILD_PREFILL_Q_NORM=ON
+cmake --build /tmp/310p-qnorm --target prefill_310p_q_norm -j1
+python3 -m experimental.chunk_gdr_310p_ascendc.bench_q_norm \
+  --library /tmp/310p-qnorm/libprefill_310p_q_norm.so --root 2 --output "$RESULTS/qnorm-sqrt.jsonl"
+```
+
+同环境、两轮交错顺序，每路径每轮 5 次预热、16 次设备 Event
+计时，输入包含全零、近零和高幅值的 head。两轮 p50 中位数
+如下，单位 ms。表内尾差是与原生 FP16 输出不同的元素数，
+仅用于精度诊断。
+
+| 行数 | 原生 | Rsqrt + 修正 | Sqrt + 除法 | 两版尾差 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 3.02–3.04 | 0.397 | 0.400 | 529 / 190 |
+| 6144 | 4.45–4.47 | 0.554 | 0.548 | 821 / 297 |
+| 8191 | 5.86–5.94 | 0.710 | 0.688 | 1093 / 396 |
+| 8192 | 5.93–5.94 | 0.698 | 0.710 | 1093 / 396 |
+
+两版 8192 输出最大绝对差 0.001953125，Sqrt 版本相对 L2
+为 3.51e-6。两次构建重新验证 9、1024、4096、6144、8191、
+8192 行，使用原生 rstd 的 epilogue 均逐位一致，误差来自
+归约与求根部分。基准脚本通过非零退出标记逐位校验失败，
+仍保存所有诊断和性能结果。服务仍使用原生 Q RMSNorm。
