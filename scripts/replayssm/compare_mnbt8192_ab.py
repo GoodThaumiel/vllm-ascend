@@ -26,7 +26,7 @@ MATCH_FIELDS = (
     "total_output_tokens",
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
-CONV_BUNDLE_FIELD = "conv_bundle_sha256"
+PRESENCE_BUNDLE_FIELDS = ("conv_bundle_sha256", "hidden_norm_bundle_sha256")
 OPTIONAL_PREFILL_BUNDLES = {
     "prefill_attn_q_norm": "qnorm_bundle_sha256",
     "prefill_moe_route_metadata": "moe_route_bundle_sha256",
@@ -95,11 +95,14 @@ def compare(pairs, metric, *, paired_only=False):
             if fields:
                 raise ValueError(f"{path}: different workload fields: {', '.join(fields)}")
         pair_bundles = [{field: data[field] for field in BUNDLE_FIELDS} for data in (baseline, candidate)]
-        if CONV_BUNDLE_FIELD in baseline or CONV_BUNDLE_FIELD in candidate:
+        for field in PRESENCE_BUNDLE_FIELDS:
+            if field not in baseline and field not in candidate:
+                continue
             for data, path, bundle in zip((baseline, candidate), (left, right), pair_bundles, strict=True):
-                if not data.get(CONV_BUNDLE_FIELD):
-                    raise ValueError(f"{path}: missing {CONV_BUNDLE_FIELD} for the Conv1d A/B")
-                bundle[CONV_BUNDLE_FIELD] = data[CONV_BUNDLE_FIELD]
+                value = data.get(field)
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{path}: missing {field}; record the bundle digest or 'absent'")
+                bundle[field] = value
         pair_routes = [{field: "0" for field in ROUTE_FIELDS} for _ in range(2)]
         for field in ROUTE_FIELDS:
             if field in baseline or field in candidate:
@@ -108,8 +111,10 @@ def compare(pairs, metric, *, paired_only=False):
                         raise ValueError(f"{path}: record {field} as 0 or 1")
                     route[field] = data[field]
         for route_field, bundle_field in OPTIONAL_PREFILL_BUNDLES.items():
-            if bundle_field not in baseline and bundle_field not in candidate and not any(
-                route[route_field] == "1" for route in pair_routes
+            if (
+                bundle_field not in baseline
+                and bundle_field not in candidate
+                and not any(route[route_field] == "1" for route in pair_routes)
             ):
                 continue
             for data, path, route, bundle in zip(

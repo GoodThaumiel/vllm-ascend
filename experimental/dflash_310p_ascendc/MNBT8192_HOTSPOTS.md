@@ -372,6 +372,13 @@ Q RMSNorm 或路由元数据参与对照时，两侧均在前置检查加上
 将上述检查的 `--package` 和客户端哈希计算目录换成镜像内的
 实际包路径。
 
+Hidden RMSNorm 参与对照时，从两侧前置检查 JSON 各读取
+`hidden_norm_bundle_sha256`，添加到对应客户端的 `--metadata`。
+基线没有该库时记录 `hidden_norm_bundle_sha256=absent`。
+在两 rank 的设备 trace 中核对候选
+`prefill_310p_hidden_norm` 和 `prefill_310p_hidden_norm_residual`
+的实际调用。
+
 批量客户端窗口用 `--metric window`，逐请求 p50 用
 `--metric request`。当原始 3200 ms 来自设备任务和时，客户端
 加 `--paired-only`，使用同负载的原生实测作为 10% 对照。
@@ -2170,3 +2177,20 @@ Gemma 入口，沿用原生折半顺序和 tile8。
 单帧其余任务和增加约 2.23 ms，含 Slice、GMM1 与
 GMM2 的样本差异。设备任务口径与 A/B/B/A 的 wall
 采样分别记录。真实 35B TP2 服务仍按第 8、21 节验收。
+
+### Hidden RMSNorm 镜像前置检查
+
+`e00dc41` 的候选镜像为 `sha256:1f7a55d10223…`。
+在 110 卡 0、Ascend310P3、CANN 9.2.1、torch_npu
+2.10.0.post7 上，镜像内严格检查映射到 legacy H/O
+和全部 prefill 库，hidden RMSNorm bundle 摘要为
+`3d67fefa86dddf24adf0fb782e6695a44169ec4869865985749f71953f7ec88c`。
+4096/6144/8191/8192 行、seed 77、FP16 2048 宽，
+折半 tile8/tile16 及融合输出和 inverse RMS 均逐元素匹配。
+融合的残差也逐元素匹配。该检查仅运行独立算子。
+
+服务配对脚本会检查两侧记录的 `hidden_norm_bundle_sha256`。
+增量重建时，安装脚本清理 profile 未选择的六个可选
+prefill 库文件。临时目录复现 baseline、Q RMSNorm＋路由、
+完整候选三种安装路径，选中的库被更新，目录中的其他二进制
+保留。

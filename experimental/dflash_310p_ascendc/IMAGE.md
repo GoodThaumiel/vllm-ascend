@@ -17,6 +17,9 @@ vLLM-Ascend 安装指向 `/vllm-workspace/vllm-ascend`。已有同版本容器�
 ### MNBT 8192 候选镜像
 
 对比使用同一个 checkout、同一基础镜像构建两份镜像。
+如果基础镜像或 checkout 带有之前构建的可选 prefill `.so`，
+安装阶段按当前 profile 清理未选中的 Q RMSNorm、路由和
+hidden RMSNorm 产物。
 
 ```bash
 docker build -f Dockerfile.310p-dflash --build-arg PREFILL_OP_PROFILE=baseline \

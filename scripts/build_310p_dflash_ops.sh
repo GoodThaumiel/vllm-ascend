@@ -134,3 +134,14 @@ fi
 mkdir -p "$bundle/lib"
 install -m 755 "$build"/bundle/*.so "$bundle/"
 install -m 755 "$build"/bundle/lib/*.so "$bundle/lib/"
+
+# These files are owned by the build profiles. A reused base image can carry
+# a prefill library that the selected profile does not build.
+for optional in \
+    libprefill_310p_q_norm.so lib/libprefill_310p_q_norm_kernel.so \
+    libprefill_310p_route_torch.so lib/libprefill_310p_route_kernel.so \
+    libprefill_310p_hidden_norm.so lib/libprefill_310p_hidden_norm_kernel.so; do
+    if [[ ! -f "$build/bundle/$optional" ]]; then
+        rm -f -- "$bundle/$optional"
+    fi
+done
