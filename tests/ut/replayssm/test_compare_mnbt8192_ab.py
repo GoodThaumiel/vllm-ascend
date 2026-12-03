@@ -196,6 +196,31 @@ class CollectMnbt8192ComputeTest(unittest.TestCase):
         rank_result = collect(bench, {"windows": [self.window]}, "rank0", self.directory)
         self.assertAlmostEqual(rank_result["prefill_task_sum_ms"], 0.011003)
 
+    def test_collects_kernel_names_from_torch_npu_rank_exports(self):
+        window = deepcopy(self.window)
+        for rank in ("0", "1"):
+            name = f"rank{rank}-kernel_details.csv"
+            (self.directory / name).write_text(
+                "Device_id,Name,Start Time(us),Duration(us)\n"
+                "0,prefill_310p_conv_split_qkv,1796302066084001.001,2.000\n"
+                "0,prefill_310p_conv_split_qkv,1796302066084003.001,1.000\n"
+                "0,replayssm_310p_compute_wy,1796302066084004.001,5.000\n"
+                "0,other_forward,1796302066084018.001,1.000\n"
+            )
+            config = window["ranks"][rank]
+            del config["op_summary"]
+            config.update(trace=name, device_id=0)
+        result = collect({"mnbt": 8192}, {"windows": [window]}, "max_rank", self.directory)
+        self.assertAlmostEqual(result["prefill_task_sum_ms"], 0.008)
+        for rank in result["prefill_compute_windows"][0]["ranks"].values():
+            self.assertEqual(
+                rank["operators"],
+                {
+                    "replayssm_310p_compute_wy": {"task_count": 1, "task_sum_ms": 0.005},
+                    "prefill_310p_conv_split_qkv": {"task_count": 2, "task_sum_ms": 0.003},
+                },
+            )
+
     def test_rejects_partial_tasks_or_duplicate_rank_assignment(self):
         bench = {"mnbt": "8192"}
         window = deepcopy(self.window)

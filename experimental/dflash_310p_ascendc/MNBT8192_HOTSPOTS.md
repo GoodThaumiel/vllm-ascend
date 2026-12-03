@@ -329,7 +329,8 @@ Conv1d 参与对照时，两次检查都加 `--check-conv`。
 `SERVE_CONFIG` 为同一启动脚本，设置 `--max-num-batched-tokens 8192`。
 `PROMPTS`、`PROMPT_COUNT`、`CONCURRENCY`、`OUTPUT_TOKENS` 使用原负载的值。
 每轮启动后检查健康，执行原有暖机。交换 A/B 顺序，按原负载的冷或热状态
-重置前缀。归档 detailed JSON 和服务日志。
+重置前缀。原负载使用限速或指定到达分布时，设置对应的
+`REQUEST_RATE` 和 `BURSTINESS`。归档 detailed JSON 和服务日志。
 
 ```bash
 # 服务 shell。SIDE 为 baseline 或 candidate。
@@ -351,6 +352,8 @@ vllm bench serve --backend vllm --host 127.0.0.1 --port 18083 \
   --dataset-name custom --dataset-path "$PROMPTS" --skip-chat-template \
   --custom-output-len "$OUTPUT_TOKENS" --ignore-eos --temperature 0 --seed 42 \
   --num-prompts "$PROMPT_COUNT" --max-concurrency "$CONCURRENCY" \
+  --request-rate "${REQUEST_RATE:-inf}" --burstiness "${BURSTINESS:-1}" \
+  --num-warmups 0 --ready-check-timeout-sec 0 \
   --save-result --save-detailed --result-dir "$RESULTS" --result-filename "$SIDE-$ROUND.json" \
   --metadata mnbt=8192 "source_commit=$(git rev-parse HEAD)" \
     "server_config_sha256=$(sha256sum "$SERVE_CONFIG" | cut -d ' ' -f 1)" \
@@ -857,8 +860,12 @@ forward。输出 scheduler 有效 query 长度，按批内顺序填入下面
 step 数。正式客户端 A/B 关闭 profiler 和阶段日志。
 
 对每个 forward，在设备时间线中选取目标算子的完整边界。下面的
-`start_us`、`end_us` 用各 rank 的 op_summary CSV 同一时间坐标，
-保留完整精度。两个 rank 可以引用同一个 CSV 中的不同 `device_id`。
+`start_us`、`end_us` 用各 rank 的 CSV 时间坐标，保留完整精度。
+`trace` 可指向 msprof 的 `op_summary.csv` 或 torch_npu profiler 的
+`kernel_details.csv`。两个 rank 可以引用同一个 CSV 中不同的
+`device_id`，或者引用各自导出的 CSV。各设备窗口的 `operators`
+保存实际算子名称、任务数和耗时合计，核对候选的 WY、GMM 和
+直接写回 Q/K/V 等路径是否命中。
 从后续采样和 drafter 开始之前结束窗口，带形状及 operator hit 的
 trace 连同 JSON 一起归档。
 
@@ -870,8 +877,8 @@ trace 连同 JSON 一起归档。
       "verify_query_lens": [8, 8, 8, 8],
       "decode_tokens": 0,
       "ranks": {
-        "0": {"op_summary": "op_summary.csv", "device_id": 0, "start_us": "rank0 start", "end_us": "rank0 end"},
-        "1": {"op_summary": "op_summary.csv", "device_id": 1, "start_us": "rank1 start", "end_us": "rank1 end"}
+        "0": {"trace": "op_summary.csv", "device_id": 0, "start_us": "rank0 start", "end_us": "rank0 end"},
+        "1": {"trace": "op_summary.csv", "device_id": 1, "start_us": "rank1 start", "end_us": "rank1 end"}
       }
     }
   ]
@@ -2765,3 +2772,41 @@ A/B/B/A 各 4 次预热、8 次同步 wall 采样。K5
 K7 为 29.744→27.969 / 31.123→29.927 ms。
 四组输出、conv/SSM 缓存和保留槽逐位一致。
 两侧仅切换同一镜像中的 Conv 输出方式。
+
+## 50. WY 合并 Gather 的上板消融
+
+用 `69af559` 的 Vector suffix 路径作对照。保持 64 行
+chunk、FP32 前代和每个元素的列累加顺序。一个候选把相邻
+两组系数合并 Gather，在两块既有 UB 内分别广播。另一个
+候选一次把全部 2,304 个 FP32 系数 Gather 到已释放的
+半精度 staging，占 9 KiB。后者仍逐组广播，减少了
+七次 Gather 与对应的同步。两案均未增加 UB 分配。
+CPU 核对了所有有效行数共 43,680 个前代依赖访问。
+
+110 的第二颗 Ascend310P3、CANN 9.2.1、
+torch 2.10.0+cpu、torch_npu 2.10.0.post7。
+合成 35B-A3B TP2 单 rank，HK8/HV16、K/V dim128，
+B1、纯 WY。一次 Gather 对照以 A/B/B/A 执行，
+每档预热 5 次、NPU Event 采样 25 次，取同侧
+两轮 p50 中位数。
+
+| WY 行数 | 原 suffix (ms) | 一次 Gather (ms) | 降幅 |
+| ---: | ---: | ---: | ---: |
+| 128 | 0.4964 | 0.4869 | 1.90% |
+| 6144 | 9.4350 | 9.4272 | 0.08% |
+| 8192 | 12.6146 | 12.5942 | 0.16% |
+
+五个 WY 输出指纹全部一致。补测 dim64、B2 和 2048 行也
+逐位一致，6144/8192 行带尾块的一组测量为
+9.427→9.400 / 12.601→12.392 ms。8192 行不均匀分段
+3601/3599/992，经实际 chunk GDN 和 legacy H/O 后，
+输出及 checkpoint 逐位一致，一组同步 wall 为
+23.635→23.217 ms。尾块和整层各只有一对，各档预热 5 次，
+尾块采样 16 次，整层采样 12 次。
+
+双组 Gather 的首次候选进程返回 launch error 207001。
+同一二进制在空闲卡上单独复跑 128/8192 行成功，
+与先前对照逐位一致。独立 p50 为 0.611/12.533 ms，
+先前对照为 0.469/12.657 ms，两轮之间未做反序配对。
+两个消融均未建立主负载的稳定时延收益，保留当前
+`mnbt8192-direct-qkv` 的 WY 路径。

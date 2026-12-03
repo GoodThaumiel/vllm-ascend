@@ -4,11 +4,15 @@
 import argparse
 import csv
 import json
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from statistics import median
 
-CSV_COLUMNS = ("Device_id", "Task Start Time(us)", "Task Duration(us)")
+CSV_SCHEMAS = (
+    ("Task Start Time(us)", "Task Duration(us)", "Op Name"),
+    ("Start Time(us)", "Duration(us)", "Name"),
+)
 RANK_POLICIES = ("rank0", "rank1", "max_rank")
 
 
@@ -23,29 +27,43 @@ def tasks_by_device(path):
     tasks = {}
     with path.open(newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
-        if any(column not in (reader.fieldnames or ()) for column in CSV_COLUMNS):
-            raise ValueError(f"{path}: expected msprof op_summary columns {CSV_COLUMNS}")
+        columns = set(reader.fieldnames or ())
+        schema = next((s for s in CSV_SCHEMAS if {"Device_id", *s[:2]} <= columns), None)
+        if schema is None:
+            raise ValueError(f"{path}: expected msprof op_summary or torch_npu kernel_details columns")
+        start_column, duration_column, name_column = schema
         for row in reader:
-            device, start, duration = (row[column] for column in CSV_COLUMNS)
-            start = microseconds(start)
-            duration = microseconds(duration)
+            device = row["Device_id"].strip()
+            start = microseconds(row[start_column])
+            duration = microseconds(row[duration_column])
             if duration < 0:
                 raise ValueError(f"{path}:{reader.line_num}: negative task duration")
             if duration:
-                tasks.setdefault(device.strip(), []).append((start, start + duration))
+                name = (row.get(name_column) or "").strip()
+                tasks.setdefault(device, []).append((start, start + duration, name))
     return tasks
 
 
 def rank_measurement(tasks, first, last):
-    spans = [(a, b) for a, b in tasks if a < last and b > first]
+    spans = [(a, b, name) for a, b, name in tasks if a < last and b > first]
     if not spans:
         raise ValueError("no device tasks in target-forward window")
-    if any(a < first or b > last for a, b in spans):
+    if any(a < first or b > last for a, b, _ in spans):
         raise ValueError("a device task straddles the target-forward window")
+    counts = Counter()
+    durations = Counter()
+    for start, end, name in spans:
+        if name:
+            counts[name] += 1
+            durations[name] += end - start
     return {
         "task_count": len(spans),
-        "task_sum_ms": float(sum(b - a for a, b in spans) / 1000),
-        "device_span_ms": float((max(b for _, b in spans) - min(a for a, _ in spans)) / 1000),
+        "task_sum_ms": float(sum(b - a for a, b, _ in spans) / 1000),
+        "device_span_ms": float((max(b for _, b, _ in spans) - min(a for a, _, _ in spans)) / 1000),
+        "operators": {
+            name: {"task_count": counts[name], "task_sum_ms": float(duration / 1000)}
+            for name, duration in durations.most_common()
+        },
     }
 
 
@@ -83,7 +101,8 @@ def collect(bench, manifest, rank_policy, base_dir):
         for rank, config in sorted(window["ranks"].items()):
             if rank not in ("0", "1"):
                 raise ValueError("expected TP rank keys 0 and 1")
-            path = (base_dir / config["op_summary"]).resolve(strict=True)
+            trace_field = "trace" if "trace" in config else "op_summary"
+            path = (base_dir / config[trace_field]).resolve(strict=True)
             device = str(config["device_id"])
             identity = (path, device)
             if identity in identities:
@@ -97,7 +116,7 @@ def collect(bench, manifest, rank_policy, base_dir):
             if path not in caches:
                 caches[path] = tasks_by_device(path)
             measurements[rank] = {
-                "op_summary": str(path),
+                trace_field: str(path),
                 "device_id": device,
                 "start_us": str(first),
                 "end_us": str(last),
