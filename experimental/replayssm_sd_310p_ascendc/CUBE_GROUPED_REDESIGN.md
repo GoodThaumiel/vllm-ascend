@@ -304,23 +304,62 @@ RGDR 端在计时前把已提交的 history 物化成 FP16 state。所有状态�
 6 个 token 会触发下一轮 flush。真实数据以服务的 accepted length
 和 flush 直方图校准。
 
-使用新目录构建 Replay 库，避免 CANN 9.2.1 的 M200 增量链接重新消费
-已合并 object。先验证 K5 的 smoke、sequence、graph，分别用
-`--status-variant 1` 和 `2`。K5 默认服务走六位置 Vector verify，
-这里的 `2` 验证同一整窗 Cube kernel 的六位置 ABI。
+复用已经构建、运行中的 `replayssm-310p-dflash:0.30` 容器。容器需要已挂载
+至少一张空闲 310P3。镜像已带原生 V310 和 grouped RGDR。Replay 算子仍从
+独立目录运行，测试无需模型权重或启动服务。
+
+若容器里还没有新版测试目录，在宿主机的本分支 checkout 中执行以下命令。
+记录宿主机输出的 commit，以便区分测试源码与镜像继承的 Git 元数据。
 
 ```bash
+CONTAINER=your-running-container
+git rev-parse HEAD
+git archive HEAD experimental/replayssm_sd_310p_ascendc | \
+  docker cp - "$CONTAINER:/vllm-workspace/vllm-ascend/"
+docker exec -it "$CONTAINER" bash
+```
+
+以下在容器内执行。默认复用 `build-k5-pair` 的 Replay 库。如之前已在其他
+目录通过 K5 smoke、sequence、graph（verify variant 1 和 2），则用 `REPLAY_SO`
+指定那份 binding 的绝对路径并保留同目录下的 `lib/`。默认路径缺少库时，
+脚本只构建独立的 Replay 扩展。容器内若可见多张卡，可用
+`ASCEND_RT_VISIBLE_DEVICES` 指定一张空闲卡，脚本使用可见设备 0。
+
+```bash
+(
+set -e
+set +o pipefail
+source /usr/local/Ascend/cann-9.2.1/set_env.sh
+set -o pipefail
+cd /vllm-workspace/vllm-ascend
 op=experimental/replayssm_sd_310p_ascendc
 build="$op/build-k5-pair"
-cmake -S "$op" -B "$build" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$build" -j 1
+replay_so="${REPLAY_SO:-$build/libreplayssm_sd_310p_torch.so}"
+grouped_so="$PWD/vllm_ascend/_310p/_operator_libs/librgdr_v310_cube_fp16_torch.so"
+: "${RESULTS:=$PWD/level310p-results/k5-pair}"
+if [[ ! -f "$replay_so" && -z "${REPLAY_SO:-}" ]]; then
+  cmake -S "$op" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DSOC_VERSION=Ascend310P3 -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.1 \
+    -DPython3_EXECUTABLE="$(command -v python3)"
+  cmake --build "$build" -j 1
+fi
+for so in "$replay_so" "$grouped_so"; do
+  if [[ ! -f "$so" ]]; then
+    printf 'Shared library file not found: %s\n' "$so" >&2
+    exit 1
+  fi
+done
 for batch in 52 80; do
-  python3 "$op/run.py" --library "$build/libreplayssm_sd_310p_torch.so" \
-    --rgdr-library "$GROUPED_SO" --mtp 5 --batch "$batch" --tile-v 64 \
-    --stage capacity_perf --compact-variant 2 --capacity-workload steady \
+  python3 "$op/run.py" --device 0 --library "$replay_so" \
+    --rgdr-library "$grouped_so" --mtp 5 --batch "$batch" --tile-v 64 \
+    --stage capacity_perf --cores 7 --compact-variant 2 --capacity-workload steady \
     --warmup 20 --iterations 100 --output "$RESULTS/k5-b$batch-steady.json"
 done
+)
 ```
+
+回传 `k5-b52-steady.json` 和 `k5-b80-steady.json`，确认 `status=PASSED`。
+每组 `capacity_perf[0].rgdr` 应包含 `native` 和 `grouped`，且 `grouped.probe=11`。
 
 K5 的 compact v2 对照固定 compact，并比较原有 Vector verify 与 Cube
 verify。compact v3 对照只把 v2 的外积 `Mul + Add` 改为

@@ -43,6 +43,15 @@ def capacity_paths(args: argparse.Namespace):
     return CAPACITY_PATHS[args.compact_variant]
 
 
+def library_file(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("expected a shared library file path, got an empty value")
+    path = Path(value)
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"expected an existing shared library file, got {str(path)!r}")
+    return path.resolve()
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, default=Path(__file__).parent / "build/libreplayssm_sd_310p_torch.so")
@@ -78,8 +87,10 @@ def parse_args() -> argparse.Namespace:
         help="Run just one capacity workload for profiling",
     )
     parser.add_argument("--capacity-b32", type=Path, help="Compare scaling against a matching B32 capacity_perf report")
-    parser.add_argument("--rgdr-library", type=Path, help="Pair capacity timings with native and grouped RGDR")
-    parser.add_argument("--native-library", type=Path, help="Load the vllm_ascend_C extension directly for paired timing")
+    parser.add_argument("--rgdr-library", type=library_file, help="Pair capacity timings with native and grouped RGDR")
+    parser.add_argument(
+        "--native-library", type=library_file, help="Load the vllm_ascend_C extension directly for paired timing"
+    )
     args = parser.parse_args()
     if args.stage == "capacity_perf" and args.batch not in (32, 52, 64, 80, 96, 128):
         parser.error("capacity_perf requires B32/B52/B64/B80/B96/B128")
@@ -1122,13 +1133,11 @@ def main() -> None:
             report["graph"] = graph_and_perf(args, device, args.stage in ("perf", "all"))
         if args.stage == "capacity_perf":
             if args.rgdr_library:
-                rgdr_library = args.rgdr_library.resolve(strict=True)
-                torch.ops.load_library(str(rgdr_library))
-                report["rgdr_library"] = str(rgdr_library)
+                torch.ops.load_library(str(args.rgdr_library))
+                report["rgdr_library"] = str(args.rgdr_library)
                 if args.native_library:
-                    native_library = args.native_library.resolve(strict=True)
-                    torch.ops.load_library(str(native_library))
-                    report["native_library"] = str(native_library)
+                    torch.ops.load_library(str(args.native_library))
+                    report["native_library"] = str(args.native_library)
                 else:
                     from vllm_ascend.utils import enable_custom_op
 
