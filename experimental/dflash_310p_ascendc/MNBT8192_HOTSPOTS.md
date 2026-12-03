@@ -617,3 +617,26 @@ done
 输出上用 CANN 原生 GMM2 验证合并后的结果。对照两个库的输出 SHA256
 和 p50/p90。单算子 Event 与整条 MoE 流的 Event、同步 wall 分别记录。
 该探针不含模型 gate 投影、shared expert、TP 归约或服务调度。
+
+## 17. 带公共前缀的 target SplitFuse
+
+按 Qwen3.6-35B-A3B 配置的 TP2 单 rank，使用 8 个 query heads、
+1 个 KV head 和 head dim 256。310P 对 head dim 与物理页大小的
+乘积限制为 16384，当前 runner 给 target 组选 64-token 物理页。
+服务的 768-token 前缀对齐是管理页尺寸。 [Qwen 模型配置](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8/blob/main/config.json)
+
+两种 mask 使用相同 FP16 Q/K/V、共享的 1536-token 前缀及非连续
+物理页。覆盖短边界、纯 8192 行 prefill 和含四个 8-token verify
+请求的混合 8192 行，取每条请求首尾及中间位置与 FP32 CPU 参考
+比对。所有输出元素都检查有限性。两组 mask 均在计时前构建。
+
+```bash
+for mask in compressed explicit; do
+  python3 -m experimental.dflash_310p_ascendc.bench_target_attention \
+    --mask "$mask" --page 64 --measure-mask-build --output "$RESULTS/target-attn-$mask-64.json"
+done
+```
+
+此处 compressed 对应 target 生产路径的 SplitFuse v2，explicit
+对应同一 causal 语义的 SplitFuse v1。DFlash drafter 的显式滑窗和
+非因果 mask 另用 LEVEL1 验证。

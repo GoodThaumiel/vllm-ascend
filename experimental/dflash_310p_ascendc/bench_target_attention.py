@@ -116,13 +116,16 @@ def run(args, report):
         query_lens = torch.tensor(lengths, dtype=torch.int32)
         if args.mask == "compressed":
             op = torch_npu._npu_paged_attention_splitfuse_v2
-            mask = AttentionMaskBuilder310.get_compressed_splitfuse_mask(device)
+            prepare_mask = partial(AttentionMaskBuilder310.get_compressed_splitfuse_mask, device)
             options = {"mask_type": MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION}
         else:
             op = torch_npu._npu_paged_attention_splitfuse
-            metadata = SimpleNamespace(query_start_loc=torch.tensor(starts, dtype=torch.int32), seq_lens=seq_lens)
-            mask = AttentionMaskBuilder310.get_splitfuse_mask(metadata, device)
+            metadata = SimpleNamespace(
+                query_start_loc=torch.tensor(starts, dtype=torch.int32, device=device), seq_lens=seq_lens
+            )
+            prepare_mask = partial(AttentionMaskBuilder310.get_splitfuse_mask, metadata, device)
             options = {}
+        mask = prepare_mask()
 
         forward = partial(
             op,
@@ -154,9 +157,12 @@ def run(args, report):
             "table_shape": list(table.shape),
             "mask_shape": list(mask.shape),
             "mask_format": torch_npu.get_npu_format(mask),
+            "mask_bytes": mask.numel() * mask.element_size(),
             "max_sample_abs_error": max_abs,
             **measure(forward, args.warmup, args.repeats),
         }
+        if args.measure_mask_build:
+            case["mask_build"] = measure(prepare_mask, args.warmup, args.repeats)
         report["cases"].append(case)
         print(json.dumps(case), flush=True)
     report["status"] = "PASSED"
@@ -165,12 +171,13 @@ def run(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--page", type=int, choices=(64, 128), default=128)
+    parser.add_argument("--page", type=int, choices=(64, 128), default=64)
     parser.add_argument("--mask", choices=("explicit", "compressed"), required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--max-len", type=int, default=4096)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=25)
+    parser.add_argument("--measure-mask-build", action="store_true", help="Also time the production mask builder")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     needs_context = max(max(CASES[name][1]) for name in args.cases)
