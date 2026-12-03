@@ -21,7 +21,6 @@ from vllm_ascend._310p.attention.attention_mask import AttentionMaskBuilder310, 
 from vllm_ascend._310p.attention.attention_v1 import MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION
 from vllm_ascend._310p.attention.metadata_builder import set_query_lens_cpu
 from vllm_ascend._310p.attention.splitfuse_prefill import make_query_schedule
-from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 QUERY_HEADS = 8
@@ -237,7 +236,7 @@ def measure_dispatch(query, keys, values, query_lens, seq_lens, table, output, r
     set_query_lens_cpu(metadata, query_lens)
     context = SimpleNamespace(attn_metadata={"target": metadata}, is_draft_model=False)
     forward = partial(impl.forward_chunked_prefill_310, query, metadata, output)
-    config = AscendConfig(prefill_splitfuse_query_split=False)
+    config = SimpleNamespace(prefill_splitfuse_query_split=False)
     with override_forward_context(context), patch.object(attention_v1, "get_ascend_config", return_value=config):
         native = measure(forward, args.warmup, args.repeats)
         config.prefill_splitfuse_query_split = True

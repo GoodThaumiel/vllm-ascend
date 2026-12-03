@@ -31,7 +31,6 @@ from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import _select_chunk_ho_op
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkpoint
 from vllm_ascend._310p.ops.prefill_gmm import EXPERTS, TOP_K, dispatch_prequantized, prefill_gmm_ops
-from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.device.device_op import Ascend310PDeviceAdaptor
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
@@ -410,7 +409,7 @@ def run(args, device, rank):
         patch.object(
             attention_v1,
             "get_ascend_config",
-            return_value=AscendConfig(prefill_splitfuse_query_split=args.split_attention),
+            return_value=SimpleNamespace(prefill_splitfuse_query_split=args.split_attention),
         ),
     ):
         for case in args.hybrid_cases or args.cases:
