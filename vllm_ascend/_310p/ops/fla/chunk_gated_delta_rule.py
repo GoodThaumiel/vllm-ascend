@@ -548,7 +548,7 @@ def chunk_gated_delta_rule_310(
 
     scale = k.shape[-1] ** -0.5 if scale is None else scale
     fwd_h, fwd_o = _select_chunk_ho_ops(torch.ops._C_ascend, k.shape[-1], v.shape[-1], initial_state, cu_list)
-    wy = compute_wy_for_prefill(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
+    wy = compute_wy_for_prefill(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE, seq_ranges=seq_ranges)
     if wy is None:
         wy = _compute_kernel_inputs_from_torch_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
     q_kernel, k_kernel, w_kernel, u_kernel, g_kernel = wy

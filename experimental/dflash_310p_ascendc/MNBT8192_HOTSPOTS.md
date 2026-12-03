@@ -342,3 +342,36 @@ python3 scripts/replayssm/compare_mnbt8192_ab.py --metric window \
   --pair "$RESULTS/baseline-2.json" "$RESULTS/candidate-2.json" \
   --output "$RESULTS/e2e-ab.json"
 ```
+
+## 9. WY 跳过尾块的 padding 求解
+
+每个序列对齐到 64 行。padding 的 K、V、β、G 为零，W/U 尾部的 RHS 为零，
+有效行的三角求解只依赖前面的有效行。因此可减少尾块中 W/U 扫过的列数
+和目标行数。算子保留完整的 Q/K/W/U 布局和累计 G，后续 H/O 算子仍然
+看到原对齐长度。优化只改变 paired solve。全长块或超过 512 块时走完整
+求解。每核有效行数表最多占 2 KiB UB，通过一次对齐的 MTE2 搬入。
+
+一个有效行数为 `r` 的尾块，W/U 各自的目标行更新量从 2016 降到
+`r*(r-1)/2`。例如 32 行时为 496。模型收益取决于实际 workload 的
+尾块数量和长度，全对齐合成输入用于检验回归。
+
+```bash
+for trim in OFF ON; do
+  build="$RESULTS/build-wy-trim-$trim"
+  cmake -S experimental/chunk_gdr_310p_ascendc -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_WY_TRIM_PADDED_SOLVE="$trim"
+  cmake --build "$build" -j1 --target replayssm_310p_compute_wy
+  lib="$build/libreplayssm_310p_compute_wy.so"
+  sha256sum "$lib" >> "$RESULTS/wy-trim-sha256.txt"
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --library "$lib" \
+    --wy-tokens 128 6144 8192 --iterations 25 --fingerprint | tee "$RESULTS/wy-trim-$trim-full.jsonl"
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --library "$lib" \
+    --wy-tokens 128 6144 8192 --iterations 25 --fingerprint --padded-tails | tee "$RESULTS/wy-trim-$trim-padded.jsonl"
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage chunk --library "$lib"
+done
+```
+
+分别逐位比较两组指纹；再核对 irregular chunk GDN 输出和 checkpoint。
+记录两类输入的 p50/p90。带 padding 的合成输入每 256 行放一个尾块，
+尾块有效行在 1、16、33、63 之间循环。服务 trace 提供实际尾块分布，
+合成用例的改善不能直接换算为端到端收益。

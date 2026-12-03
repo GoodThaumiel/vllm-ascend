@@ -78,6 +78,7 @@ def check_wy(
     iterations: int = 0,
     profile_only: bool = False,
     fingerprint: bool = False,
+    padded_tails: bool = False,
 ) -> None:
     shapes = (
         [(1, tokens, 8, 128) for tokens in token_counts]
@@ -88,12 +89,25 @@ def check_wy(
         case = f"WY B={batch} T={tokens} D={dim}"
         phase(case, "prepare inputs")
         host = inputs(batch, tokens, heads, dim, "cpu", seed=310)
-        tensors = tuple(t.to(device) for t in host)
+        seq_ranges = None
+        if padded_tails:
+            # Alternate long spans of full chunks and short final chunks.
+            # Each span is a sequence in the already padded WY inputs.
+            seq_ranges = []
+            for b in range(batch):
+                for first in range(0, tokens, 256):
+                    padded_end = min(first + 256, tokens)
+                    tail = (1, 16, 33, 63)[(first // 256 + b) % 4]
+                    end = padded_end - 64 + tail
+                    for tensor in host:
+                        tensor[b, end:padded_end].zero_()
+                    seq_ranges.append((b, first, end))
+        run_wy = partial(chunk.compute_wy_for_prefill, *[t.to(device) for t in host], 64, seq_ranges=seq_ranges)
         torch.npu.synchronize()
 
-        report = {"batch": batch, "tokens": tokens, "dim": dim}
+        report = {"batch": batch, "tokens": tokens, "dim": dim, "padded_tails": padded_tails}
         if not profile_only:
-            actual = run_npu_phase(case, "AscendC", chunk.compute_wy_for_prefill, *tensors, 64)
+            actual = run_npu_phase(case, "AscendC", run_wy)
             assert actual is not None
             phase(case, "copy outputs to CPU")
             actual = tuple(t.cpu() for t in actual)
@@ -110,13 +124,13 @@ def check_wy(
                 }
         if iterations:
             for _ in range(5):
-                chunk.compute_wy_for_prefill(*tensors, 64)
+                run_wy()
             torch.npu.synchronize()
             start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
             samples = []
             for _ in range(iterations):
                 start.record()
-                chunk.compute_wy_for_prefill(*tensors, 64)
+                run_wy()
                 end.record()
                 end.synchronize()
                 samples.append(start.elapsed_time(end))
@@ -129,7 +143,7 @@ def check_wy(
         print(json.dumps(report), flush=True)
 
 
-def compute_wy_on_cpu(q, k, v, g, beta, chunk_size):
+def compute_wy_on_cpu(q, k, v, g, beta, chunk_size, *, seq_ranges=None):
     inputs_cpu = tuple(t.cpu() for t in (q, k, v, g, beta))
     result = chunk._compute_kernel_inputs_from_torch_wy(*inputs_cpu, chunk_size)
     return tuple(t.to(q.device) for t in result)
@@ -163,10 +177,10 @@ def cpu_chunk_reference(tensors, state, cu_seqlens):
 def run_chunk(case, prepare_wy, tensors, kwargs):
     snapshots = {}
 
-    def prepare(*args):
+    def prepare(*args, **kwargs):
         phase(case, "synchronize input padding")
         torch.npu.synchronize()
-        result = run_npu_phase(case, "compute WY", prepare_wy, *args)
+        result = run_npu_phase(case, "compute WY", prepare_wy, *args, **kwargs)
         if result is None:
             raise RuntimeError("compute WY did not dispatch for the smoke shape")
         snapshots.update({name: value.cpu() for name, value in zip(WY_NAMES, result, strict=True)})
@@ -287,6 +301,9 @@ def main():
     parser.add_argument("--iterations", type=int, default=0, help="Timed WY samples per shape")
     parser.add_argument("--profile-only", action="store_true", help="Time a WY stage cutoff without reading outputs")
     parser.add_argument("--fingerprint", action="store_true", help="Hash the raw bytes of each WY output")
+    parser.add_argument(
+        "--padded-tails", action="store_true", help="Inject zero padding in the last chunk of each span"
+    )
     args = parser.parse_args()
     if args.iterations < 0 or any(t <= 0 or t % 64 for t in args.wy_tokens or ()):
         parser.error("WY lengths must be positive multiples of 64 and iterations must be non-negative")
@@ -294,6 +311,8 @@ def main():
         parser.error("--profile-only requires --stage wy, a positive iteration count and an isolated --library")
     if args.fingerprint and (args.profile_only or args.stage == "chunk"):
         parser.error("--fingerprint requires the WY output comparison")
+    if args.padded_tails and args.stage != "wy":
+        parser.error("--padded-tails requires --stage wy")
     device = torch.device(f"npu:{args.device}")
     phase("startup", f"initialize {device}")
     torch.npu.set_device(device)
@@ -308,7 +327,7 @@ def main():
     if library is None:
         raise RuntimeError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
     if args.stage != "chunk":
-        check_wy(device, args.wy_tokens, args.iterations, args.profile_only, args.fingerprint)
+        check_wy(device, args.wy_tokens, args.iterations, args.profile_only, args.fingerprint, args.padded_tails)
     if args.stage != "wy":
         check_chunk(device)
 

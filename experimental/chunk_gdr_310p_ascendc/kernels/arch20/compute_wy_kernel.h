@@ -57,7 +57,7 @@ class KernelComputeWy {
  public:
   __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR qKernel,
                               GM_ADDR kKernel, GM_ADDR wKernel, GM_ADDR uKernel, GM_ADDR gKernel, GM_ADDR workspace,
-                              const ChunkGatedDeltaRuleComputeWyTilingData* tiling, TPipe* pipe) {
+                              const ChunkGatedDeltaRuleComputeWyTilingData* tiling, TPipe* pipe, GM_ADDR chunkRows) {
     valid_ = false;
     pipe_ = pipe;
     batch_ = static_cast<uint32_t>(tiling->launch.batch);
@@ -154,6 +154,19 @@ class KernelComputeWy {
     pipe_->InitBuffer(betaOffBuf_, FIXED_CHUNK_SIZE * sizeof(uint32_t));
     pipe_->InitBuffer(lane0OffBuf_, SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE * sizeof(uint32_t));
     pipe_->InitBuffer(betaHalfBuf_, FIXED_CHUNK_SIZE * sizeof(half));
+#ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
+    if (chunkRows != nullptr) {
+      const uint32_t bytes = AlignUp(batch_ * numChunks_ * sizeof(uint32_t), WY_CHUNK_ROWS_ALIGNMENT);
+      GlobalTensor<uint32_t> rowsGm;
+      rowsGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(chunkRows));
+      pipe_->InitBuffer(chunkRowsBuf_, bytes);
+      DataCopy(chunkRowsBuf_.Get<uint32_t>(), rowsGm, bytes / sizeof(uint32_t));
+      SyncEvent<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+      trimPaddedSolve_ = true;
+    }
+#else
+    (void)chunkRows;
+#endif
     BuildLambdaTable();
     BuildColumnGatherTables();
     valid_ = true;
@@ -659,11 +672,11 @@ class KernelComputeWy {
 #ifdef REPLAYSSM_WY_PAIRED
   __aicore__ inline void SolvePair(
       const LocalTensor<float> matrix, LocalTensor<float> w, LocalTensor<float> u,
-      LocalTensor<float> coefficients, LocalTensor<float> broadcast) {
+      LocalTensor<float> coefficients, LocalTensor<float> broadcast, uint32_t solveRows) {
     const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(alignK_ / FLOAT_PER_BLOCK), 0, 1};
     const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(alignV_ / FLOAT_PER_BLOCK), 0, 1};
     constexpr uint32_t coeffCount = SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE;
-    for (uint32_t col = 0; col + 1 < FIXED_CHUNK_SIZE; ++col) {
+    for (uint32_t col = 0; col + 1 < solveRows; ++col) {
       const uint32_t colInBatch = col % SOLVE_COLUMN_BATCH;
       if (colInBatch == 0) {
         Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>(),
@@ -674,7 +687,7 @@ class KernelComputeWy {
         PipeBarrier<PIPE_V>();
       }
       auto scales = broadcast[(colInBatch * FIXED_CHUNK_SIZE + col + 1) * FLOAT_PER_BLOCK];
-      const uint8_t rows = static_cast<uint8_t>(FIXED_CHUNK_SIZE - col - 1);
+      const uint8_t rows = static_cast<uint8_t>(solveRows - col - 1);
       for (uint32_t offset = 0; offset < kHeadDim_; offset += FLOAT_VEC_LEN) {
         MulAddDst(w[(col + 1) * alignK_ + offset], w[col * alignK_ + offset],
                   scales, static_cast<uint64_t>(FLOAT_VEC_LEN), rows, wParams);
@@ -775,10 +788,18 @@ class KernelComputeWy {
     PipeBarrier<PIPE_ALL>();
     return;
 #endif
+    uint32_t solveRows = FIXED_CHUNK_SIZE;
+#ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
+    // Padding has k/v/beta zero, so its W/U right-hand sides and incoming
+    // coefficients are zero. Prefix rows only depend on earlier prefix rows.
+    if (trimPaddedSolve_) {
+      solveRows = chunkRowsBuf_.Get<uint32_t>().GetValue(b * numChunks_ + chunkIdx);
+    }
+#endif
 #ifdef REPLAYSSM_WY_BATCH_SOLVE_COLUMNS
-    SolvePair(attnLocal, rhs, u, halfLocal.template ReinterpretCast<float>(), scratch);
+    SolvePair(attnLocal, rhs, u, halfLocal.template ReinterpretCast<float>(), scratch, solveRows);
 #else
-    SolvePair(attnLocal, rhs, u, expGLocal, scratch);
+    SolvePair(attnLocal, rhs, u, expGLocal, scratch, solveRows);
 #endif
 #ifdef REPLAYSSM_WY_STOP_SOLVE
     PipeBarrier<PIPE_ALL>();
@@ -860,6 +881,10 @@ class KernelComputeWy {
   uint32_t batch_{0}, seqlen_{0}, kNumHead_{0}, vNumHead_{0}, kHeadDim_{0}, vHeadDim_{0};
   uint32_t chunkSize_{0}, numChunks_{0}, headGroups_{0}, alignK_{0}, alignV_{0}, chunkKElems_{0}, chunkVElems_{0};
   uint32_t maxAlign_{0};
+#ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
+  bool trimPaddedSolve_{false};
+  TBuf<TPosition::VECCALC> chunkRowsBuf_;
+#endif
   uint32_t localWorkspaceSize_{0}, perCoreWorkspaceBytes_{0}, usedCoreNum_{1};
   GlobalTensor<half> qGm_, kGm_, vGm_, betaGm_, qKernelGm_, kKernelGm_, wKernelGm_, uKernelGm_;
   GlobalTensor<float> gGm_, gKernelGm_;

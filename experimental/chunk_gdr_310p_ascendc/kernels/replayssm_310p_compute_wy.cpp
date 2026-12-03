@@ -26,6 +26,13 @@ extern "C" __global__ __aicore__ void replayssm_310p_compute_wy(
     // HAVE_WORKSPACE sets the system workspace and passes the user workspace here.
     TPipe pipe;
     ChunkGatedDeltaRuleComputeWy::KernelComputeWy op;
-    op.Init(q, k, v, g, beta, q_kernel, k_kernel, w_kernel, u_kernel, g_kernel, workspace, &tilingData, &pipe);
+    GM_ADDR chunkRows = nullptr;
+#ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
+    if (tilingData.launch.chunkRowsOffset != 0) {
+        chunkRows = tiling + tilingData.launch.chunkRowsOffset;
+    }
+#endif
+    op.Init(q, k, v, g, beta, q_kernel, k_kernel, w_kernel, u_kernel, g_kernel, workspace,
+            &tilingData, &pipe, chunkRows);
     op.Process();
 }

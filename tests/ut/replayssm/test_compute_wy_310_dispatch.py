@@ -67,3 +67,17 @@ class ComputeWy310DispatchTest(unittest.TestCase):
             self.assertIsNone(dispatch(q, q, v, g, beta, 32))
             self.assertIsNone(dispatch(q, q, v, g, tensor(beta.shape, torch.float32), 64))
             op.assert_not_called()
+
+            ranges = [(0, 0, 127), (0, 127, 8190)]
+            self.assertIs(dispatch(q, q, v, g, beta, 64, seq_ranges=ranges), op.return_value)
+            padded = Mock()
+            ops.replayssm_310p_compute_wy.prepare_padded = padded
+            self.assertIs(dispatch(q, q, v, g, beta, 64, seq_ranges=ranges), padded.return_value)
+            self.assertEqual(padded.call_args.args[-1], [64, 63, *([64] * 125), 63])
+            padded.reset_mock()
+            self.assertIs(dispatch(q, q, v, g, beta, 64, seq_ranges=[(0, 0, 8192)]), op.return_value)
+            padded.assert_not_called()
+
+    def test_chunk_rows_keep_batch_order_and_ignore_empty_sequences(self):
+        rows = self.api["packed_chunk_rows"]
+        self.assertEqual(rows([(1, 0, 64), (0, 0, 0), (0, 0, 129), (1, 64, 73)], 2, 64), [64, 64, 1, 64, 9])
