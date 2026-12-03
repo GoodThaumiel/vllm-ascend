@@ -31,7 +31,7 @@ def bundle_digest(loaded, directory, binding, kernel, mapped):
     return hashlib.sha256(("\n".join(hashes) + "\n").encode()).hexdigest()
 
 
-def inspect_runtime(package, device):
+def inspect_runtime(package, device, *, check_conv=False):
     import torch
     import torch_npu
 
@@ -65,6 +65,11 @@ def inspect_runtime(package, device):
     bundle = package / "_310p/_operator_libs"
     gmm_binding = load_prefill_gmm_library()
     wy_binding = load_compute_wy_library()
+    conv_binding = None
+    if check_conv:
+        from vllm_ascend._310p.ops.gdn_prefill import load_prefill_conv_library
+
+        conv_binding = load_prefill_conv_library()
     mapped = loaded_paths()
     if opapi.resolve() not in mapped:
         raise RuntimeError(f"The process did not map {opapi}")
@@ -82,7 +87,7 @@ def inspect_runtime(package, device):
         "libreplayssm_310p_compute_wy_kernel.so",
         mapped,
     )
-    return {
+    report = {
         "package": str(package),
         "device": device_name,
         "torch": torch.__version__,
@@ -92,16 +97,22 @@ def inspect_runtime(package, device):
         "gmm_bundle_sha256": gmm,
         "wy_bundle_sha256": wy,
     }
+    if check_conv:
+        report["conv_bundle_sha256"] = bundle_digest(
+            conv_binding, bundle, "libprefill_310p_conv.so", "libprefill_310p_conv_kernel.so", mapped
+        )
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True, help="Expected staged vllm_ascend package directory")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--check-conv", action="store_true", help="Check the staged Conv1d binding and kernel")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = inspect_runtime(args.package, args.device)
+        report = inspect_runtime(args.package, args.device, check_conv=args.check_conv)
     except (OSError, RuntimeError) as exc:
         parser.error(str(exc))
     args.output.write_text(json.dumps(report, indent=2) + "\n")

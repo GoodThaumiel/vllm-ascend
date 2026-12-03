@@ -10,7 +10,7 @@ compare = run_path(str(ROOT / "scripts/replayssm/compare_mnbt8192_ab.py"))["comp
 
 
 class CompareMnbt8192ABTest(unittest.TestCase):
-    def run_pair(self, baseline_s=3.20, candidate_s=2.88, metric="window", **changes):
+    def run_pair(self, baseline_s=3.20, candidate_s=2.88, metric="window", conv_baseline=None, **changes):
         baseline = {
             "source_commit": "a1",
             "server_config_sha256": "a2",
@@ -37,6 +37,8 @@ class CompareMnbt8192ABTest(unittest.TestCase):
             "median_e2el_ms": 3200,
         }
         candidate = {**baseline, "gmm_bundle_sha256": "b4", "duration": candidate_s, **changes}
+        if conv_baseline is not None:
+            baseline["conv_bundle_sha256"] = conv_baseline
         with tempfile.TemporaryDirectory() as directory:
             pair = [Path(directory) / name for name in ("baseline.json", "candidate.json")]
             for path, data in zip(pair, (baseline, candidate), strict=True):
@@ -61,3 +63,10 @@ class CompareMnbt8192ABTest(unittest.TestCase):
         self.assertTrue(result["latency_target_met"])
         self.assertFalse(result["passed"])
         self.assertEqual(result["pairs"][0]["candidate_text_changes"], 1)
+
+    def test_compares_conv_bundle_when_present(self):
+        result = self.run_pair(conv_baseline="a6", conv_bundle_sha256="b6", gmm_bundle_sha256="a4")
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["bundles"]["candidate"]["conv_bundle_sha256"], "b6")
+        with self.assertRaisesRegex(ValueError, "missing conv_bundle_sha256"):
+            self.run_pair(conv_bundle_sha256="b6")

@@ -26,6 +26,7 @@ MATCH_FIELDS = (
     "total_output_tokens",
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
+CONV_BUNDLE_FIELD = "conv_bundle_sha256"
 METRICS = {"window": ("duration", 1000.0), "request": ("median_e2el_ms", 1.0)}
 
 
@@ -73,8 +74,13 @@ def compare(pairs, metric):
             if fields:
                 raise ValueError(f"{path}: different workload fields: {', '.join(fields)}")
         pair_bundles = [{field: data[field] for field in BUNDLE_FIELDS} for data in (baseline, candidate)]
+        if CONV_BUNDLE_FIELD in baseline or CONV_BUNDLE_FIELD in candidate:
+            for data, path, bundle in zip((baseline, candidate), (left, right), pair_bundles, strict=True):
+                if not data.get(CONV_BUNDLE_FIELD):
+                    raise ValueError(f"{path}: missing {CONV_BUNDLE_FIELD} for the Conv1d A/B")
+                bundle[CONV_BUNDLE_FIELD] = data[CONV_BUNDLE_FIELD]
         if pair_bundles[0] == pair_bundles[1]:
-            raise ValueError(f"{right}: GMM and WY bundles both match baseline")
+            raise ValueError(f"{right}: all operator bundles match baseline")
         if bundles is None:
             bundles = pair_bundles
         if pair_bundles != bundles:
