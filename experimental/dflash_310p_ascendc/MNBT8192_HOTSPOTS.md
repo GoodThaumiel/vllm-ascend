@@ -363,14 +363,25 @@ vllm bench serve --backend vllm --host 127.0.0.1 --port 18083 \
 Conv1d 参与对照时，两个客户端命令都设置 `INCLUDE_CONV=1`，并将
 记录的 bundle SHA256 同两份前置检查 JSON 核对。
 
-用和 3200 ms 基线一致的口径。批量客户端窗口用 `--metric window`，
-逐请求 p50 用 `--metric request`。如果原值来自 server forward 或
-profiler 算子累计，两种客户端口径都要单列。脚本校验逐请求 token 数、
-实际完成数、输出文本和库哈希，报告各对时延以及中位改善。服务端内核命中
-和实际调度由此前的两 rank trace 核对。
+Q RMSNorm 或路由元数据参与对照时，两侧均在前置检查加上
+`--check-optional-prefill`。从返回的 JSON 将
+`qnorm_bundle_sha256` 和 `moe_route_bundle_sha256` 加到客户端
+`--metadata`，基线未安装的库记录为 `absent`。另外显式记录
+`prefill_attn_q_norm=0|1` 和 `prefill_moe_route_metadata=0|1`，
+具体值取服务实际使用的 `additional_config`。从完整镜像运行时，
+将上述检查的 `--package` 和客户端哈希计算目录换成镜像内的
+实际包路径。
+
+批量客户端窗口用 `--metric window`，逐请求 p50 用
+`--metric request`。当原始 3200 ms 来自设备任务和时，客户端
+加 `--paired-only`，使用同负载的原生实测作为 10% 对照。
+脚本校验逐请求 token 数、实际完成数、输出文本和库哈希，报告
+各对时延以及中位改善。服务端内核命中和实际调度由两 rank
+trace 核对。`--metric compute` 仍同时验收 2880 ms 设备目标
+和相对 10%。
 
 ```bash
-python3 scripts/replayssm/compare_mnbt8192_ab.py --metric window \
+python3 scripts/replayssm/compare_mnbt8192_ab.py --metric window --paired-only \
   --pair "$RESULTS/baseline-1.json" "$RESULTS/candidate-1.json" \
   --pair "$RESULTS/baseline-2.json" "$RESULTS/candidate-2.json" \
   --output "$RESULTS/e2e-ab.json"

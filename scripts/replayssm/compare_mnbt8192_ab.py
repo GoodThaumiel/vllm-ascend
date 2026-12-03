@@ -27,12 +27,17 @@ MATCH_FIELDS = (
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
 CONV_BUNDLE_FIELD = "conv_bundle_sha256"
+OPTIONAL_PREFILL_BUNDLES = {
+    "prefill_attn_q_norm": "qnorm_bundle_sha256",
+    "prefill_moe_route_metadata": "moe_route_bundle_sha256",
+}
 ROUTE_FIELDS = (
     "prefill_qkvz_nz",
     "prefill_gdn_flat_cat",
     "prefill_qkvz_pad_row",
     "prefill_gdn_index_ops",
     "prefill_splitfuse_query_split",
+    *OPTIONAL_PREFILL_BUNDLES,
 )
 METRICS = {
     "window": ("duration", 1000.0),
@@ -68,9 +73,11 @@ def load_result(path, metric, match_fields):
     return data, latency
 
 
-def compare(pairs, metric):
+def compare(pairs, metric, *, paired_only=False):
     if not pairs:
         raise ValueError("At least one baseline/candidate pair is required")
+    if paired_only and metric == "compute":
+        raise ValueError("The device compute comparison requires the absolute target")
     match_fields = MATCH_FIELDS + COMPUTE_MATCH_FIELDS if metric == "compute" else MATCH_FIELDS
     rows = []
     workload = None
@@ -100,6 +107,20 @@ def compare(pairs, metric):
                     if data.get(field) not in ("0", "1"):
                         raise ValueError(f"{path}: record {field} as 0 or 1")
                     route[field] = data[field]
+        for route_field, bundle_field in OPTIONAL_PREFILL_BUNDLES.items():
+            if bundle_field not in baseline and bundle_field not in candidate and not any(
+                route[route_field] == "1" for route in pair_routes
+            ):
+                continue
+            for data, path, route, bundle in zip(
+                (baseline, candidate), (left, right), pair_routes, pair_bundles, strict=True
+            ):
+                value = data.get(bundle_field)
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{path}: record {bundle_field} as a digest or 'absent'")
+                if value == "absent" and route[route_field] == "1":
+                    raise ValueError(f"{path}: {route_field} is enabled but {bundle_field} is absent")
+                bundle[bundle_field] = value
         if pair_bundles[0] == pair_bundles[1] and pair_routes[0] == pair_routes[1]:
             raise ValueError(f"{right}: all operator bundles and routes match baseline")
         if bundles is None:
@@ -122,9 +143,9 @@ def compare(pairs, metric):
         )
     candidate_p50_ms = statistics.median(row["candidate_ms"] for row in rows)
     paired_ratio_p50 = statistics.median(row["latency_ratio"] for row in rows)
-    target_ms = BASELINE_MS * TARGET_RATIO
+    target_ms = None if paired_only else BASELINE_MS * TARGET_RATIO
     exact = all(not row["baseline_text_changes"] and not row["candidate_text_changes"] for row in rows)
-    latency_met = candidate_p50_ms <= target_ms and paired_ratio_p50 <= TARGET_RATIO
+    latency_met = paired_ratio_p50 <= TARGET_RATIO and (target_ms is None or candidate_p50_ms <= target_ms)
     return {
         "metric": metric,
         "scope": "target_forward_device_task_sum" if metric == "compute" else "client",
@@ -145,11 +166,12 @@ def compare(pairs, metric):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metric", choices=METRICS, default="window")
+    parser.add_argument("--paired-only", action="store_true", help="Use the paired relative target for client latency")
     parser.add_argument("--pair", nargs=2, type=Path, action="append", metavar=("BASELINE", "CANDIDATE"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = compare(args.pair, args.metric)
+        report = compare(args.pair, args.metric, paired_only=args.paired_only)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     args.output.write_text(json.dumps(report, indent=2) + "\n")

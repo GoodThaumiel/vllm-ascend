@@ -31,7 +31,7 @@ def bundle_digest(loaded, directory, binding, kernel, mapped):
     return hashlib.sha256(("\n".join(hashes) + "\n").encode()).hexdigest()
 
 
-def inspect_runtime(package, device, *, check_conv=False):
+def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill=False):
     import torch
     import torch_npu
 
@@ -70,6 +70,25 @@ def inspect_runtime(package, device, *, check_conv=False):
         from vllm_ascend._310p.ops.gdn_prefill import load_prefill_conv_library
 
         conv_binding = load_prefill_conv_library()
+    optional = ()
+    if check_optional_prefill:
+        from vllm_ascend._310p.ops.prefill_gmm import load_prefill_route_library
+        from vllm_ascend._310p.ops.prefill_q_norm import load_prefill_q_norm_library
+
+        optional = (
+            (
+                "qnorm_bundle_sha256",
+                load_prefill_q_norm_library(),
+                "libprefill_310p_q_norm.so",
+                "libprefill_310p_q_norm_kernel.so",
+            ),
+            (
+                "moe_route_bundle_sha256",
+                load_prefill_route_library(),
+                "libprefill_310p_route_torch.so",
+                "libprefill_310p_route_kernel.so",
+            ),
+        )
     mapped = loaded_paths()
     if opapi.resolve() not in mapped:
         raise RuntimeError(f"The process did not map {opapi}")
@@ -101,6 +120,8 @@ def inspect_runtime(package, device, *, check_conv=False):
         report["conv_bundle_sha256"] = bundle_digest(
             conv_binding, bundle, "libprefill_310p_conv.so", "libprefill_310p_conv_kernel.so", mapped
         )
+    for name, loaded, binding, kernel in optional:
+        report[name] = bundle_digest(loaded, bundle, binding, kernel, mapped) if loaded is not None else "absent"
     return report
 
 
@@ -109,10 +130,13 @@ def main():
     parser.add_argument("--package", type=Path, required=True, help="Expected staged vllm_ascend package directory")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--check-conv", action="store_true", help="Check the staged Conv1d binding and kernel")
+    parser.add_argument("--check-optional-prefill", action="store_true", help="Record Q RMSNorm and MoE route bundles")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = inspect_runtime(args.package, args.device, check_conv=args.check_conv)
+        report = inspect_runtime(
+            args.package, args.device, check_conv=args.check_conv, check_optional_prefill=args.check_optional_prefill
+        )
     except (OSError, RuntimeError) as exc:
         parser.error(str(exc))
     args.output.write_text(json.dumps(report, indent=2) + "\n")

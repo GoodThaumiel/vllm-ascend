@@ -13,7 +13,14 @@ collect = run_path(str(ROOT / "scripts/replayssm/collect_mnbt8192_compute.py"))[
 
 class CompareMnbt8192ABTest(unittest.TestCase):
     def run_pair(
-        self, baseline_s=3.20, candidate_s=2.88, metric="window", conv_baseline=None, baseline_routes=None, **changes
+        self,
+        baseline_s=3.20,
+        candidate_s=2.88,
+        metric="window",
+        conv_baseline=None,
+        baseline_routes=None,
+        paired_only=False,
+        **changes,
     ):
         baseline = {
             "source_commit": "a1",
@@ -48,7 +55,7 @@ class CompareMnbt8192ABTest(unittest.TestCase):
             pair = [Path(directory) / name for name in ("baseline.json", "candidate.json")]
             for path, data in zip(pair, (baseline, candidate), strict=True):
                 path.write_text(json.dumps(data))
-            return compare([pair], metric)
+            return compare([pair], metric, paired_only=paired_only)
 
     def test_accepts_exact_target(self):
         self.assertTrue(self.run_pair()["passed"])
@@ -57,6 +64,14 @@ class CompareMnbt8192ABTest(unittest.TestCase):
     def test_checks_both_latency_thresholds(self):
         self.assertFalse(self.run_pair(baseline_s=3.6, candidate_s=3.0)["latency_target_met"])
         self.assertFalse(self.run_pair(baseline_s=3.0, candidate_s=2.76)["latency_target_met"])
+
+    def test_paired_only_uses_actual_client_baseline(self):
+        result = self.run_pair(baseline_s=22.0, candidate_s=19.0, paired_only=True)
+        self.assertTrue(result["passed"])
+        self.assertIsNone(result["target_ms"])
+        self.assertFalse(self.run_pair(baseline_s=22.0, candidate_s=20.0, paired_only=True)["passed"])
+        with self.assertRaisesRegex(ValueError, "requires the absolute target"):
+            self.run_pair(metric="compute", paired_only=True)
 
     def test_rejects_mixed_workload_and_identical_bundles(self):
         for field, value in (("input_lens", [4097, 4095]), ("gmm_bundle_sha256", "a4"), ("completed", 1)):
@@ -93,6 +108,21 @@ class CompareMnbt8192ABTest(unittest.TestCase):
         self.assertEqual(result["prefill_gdn_flat_cat"], {"baseline": "0", "candidate": "1"})
         with self.assertRaisesRegex(ValueError, "record prefill_gdn_flat_cat"):
             self.run_pair(prefill_gdn_flat_cat="1")
+
+    def test_compares_new_prefill_routes_with_matching_operator_packages(self):
+        for route, bundle in (
+            ("prefill_attn_q_norm", "qnorm_bundle_sha256"),
+            ("prefill_moe_route_metadata", "moe_route_bundle_sha256"),
+        ):
+            with self.subTest(route=route):
+                controls = {route: "0", bundle: "absent"}
+                result = self.run_pair(baseline_routes=controls, gmm_bundle_sha256="a4", **{route: "1", bundle: "b7"})
+                self.assertTrue(result["passed"])
+                self.assertEqual(result["bundles"]["candidate"][bundle], "b7")
+                with self.assertRaisesRegex(ValueError, bundle):
+                    self.run_pair(baseline_routes=controls, **{route: "1", bundle: "absent"})
+                with self.assertRaisesRegex(ValueError, bundle):
+                    self.run_pair(baseline_routes={route: "0"}, **{route: "1", bundle: "b7"})
 
     def test_compares_matched_compute_workload_with_explicit_scope(self):
         matching = {
