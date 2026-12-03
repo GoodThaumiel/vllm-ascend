@@ -7,7 +7,9 @@ import json
 import math
 import statistics
 import sys
+import time
 from functools import partial
+from itertools import accumulate
 from pathlib import Path
 from unittest.mock import patch
 
@@ -245,17 +247,16 @@ def report_chunk_comparison(name, lengths, actual, expected):
     return passed
 
 
-def check_chunk(device: torch.device) -> None:
-    # Use packed, unaligned rows and a nonzero incoming checkpoint.
-    lengths = [111, 2082]
+def check_chunk(device: torch.device, lengths: list[int], iterations: int = 0) -> None:
+    # Use packed rows and a nonzero incoming checkpoint.
     case = f"chunk GDN lengths={lengths}"
     phase(case, "prepare inputs")
     host = inputs(1, sum(lengths), 8, 128, "cpu", seed=311)
     tensors = tuple(tensor.to(device) for tensor in host)
-    cu_cpu = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+    cu_cpu = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
     cu = cu_cpu.to(device)
     generator = torch.Generator().manual_seed(312)
-    state_cpu = (0.02 * torch.randn((2, 16, 128, 128), generator=generator)).half()
+    state_cpu = (0.02 * torch.randn((len(lengths), 16, 128, 128), generator=generator)).half()
     state = state_cpu.to(device)
     kwargs = dict(initial_state=state, output_final_state=True, cu_seqlens=cu, use_qk_l2norm_in_kernel=True)
     torch.npu.synchronize()
@@ -271,6 +272,7 @@ def check_chunk(device: torch.device) -> None:
         report_chunk_comparison("candidate_ascendc_vs_cpu_chunk", lengths, actual, golden),
         report_chunk_comparison("candidate_cpu_wy_vs_cpu_chunk", lengths, cpu_wy, golden),
     ]
+    del cpu_wy
     with (
         patch.object(
             chunk, "_select_chunk_ho_ops", lambda ops, *_: (ops.chunk_gated_delta_rule_fwd_h_vllm, ops.chunk_fwd_o_vllm)
@@ -278,10 +280,11 @@ def check_chunk(device: torch.device) -> None:
         patch.object(chunk, "_maybe_l2norm", lambda x, enabled: chunk.l2norm_310p(x) if enabled else x),
     ):
         baseline = run_chunk(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill, tensors, kwargs)
+        checks.append(report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline))
+        del actual
         baseline_cpu_wy = run_chunk(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu, tensors, kwargs)
     checks.extend(
         (
-            report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline),
             report_chunk_comparison("v30_baseline_ascendc_vs_same_ho_cpu_wy", lengths, baseline, baseline_cpu_wy),
             report_chunk_comparison("v30_baseline_ascendc_vs_cpu_chunk", lengths, baseline, golden),
             report_chunk_comparison("v30_baseline_cpu_wy_vs_cpu_chunk", lengths, baseline_cpu_wy, golden),
@@ -289,6 +292,36 @@ def check_chunk(device: torch.device) -> None:
     )
     if not all(checks):
         raise AssertionError("chunk GDN comparison failed; see per-stage and per-sequence JSON above")
+    del baseline, baseline_cpu_wy, golden, golden_out, golden_state
+    if iterations:
+        # Use the normal service dispatch, without diagnostic hooks or
+        # synchronizations between input preparation, WY, H and O.
+        run = partial(chunk.chunk_gated_delta_rule_310, *tensors, **kwargs)
+        warmup = 5
+        for _ in range(warmup):
+            run()
+        torch.npu.synchronize()
+        elapsed = []
+        for _ in range(iterations):
+            start = time.perf_counter()
+            run()
+            torch.npu.synchronize()
+            elapsed.append((time.perf_counter() - start) * 1000)
+        print(
+            json.dumps(
+                {
+                    "scope": "single_layer_chunk_gdn",
+                    "lengths": lengths,
+                    "tokens": sum(lengths),
+                    "padded_tokens": sum((length + 63) // 64 * 64 for length in lengths),
+                    "chunk_wall_p50_ms": statistics.median(elapsed),
+                    "chunk_wall_p90_ms": sorted(elapsed)[math.ceil(iterations * 0.9) - 1],
+                    "warmup": warmup,
+                    "iterations": iterations,
+                }
+            ),
+            flush=True,
+        )
 
 
 @torch.inference_mode()
@@ -299,6 +332,8 @@ def main():
     parser.add_argument("--library", type=Path, help="Use an isolated AscendC WY build")
     parser.add_argument("--wy-tokens", type=int, nargs="+", help="Override the WY smoke lengths")
     parser.add_argument("--iterations", type=int, default=0, help="Timed WY samples per shape")
+    parser.add_argument("--chunk-lengths", type=int, nargs="+", help="Override the packed GDN sequence lengths")
+    parser.add_argument("--chunk-iterations", type=int, default=0, help="Timed single-layer GDN samples")
     parser.add_argument("--profile-only", action="store_true", help="Time a WY stage cutoff without reading outputs")
     parser.add_argument("--fingerprint", action="store_true", help="Hash the raw bytes of each WY output")
     parser.add_argument(
@@ -313,6 +348,10 @@ def main():
         parser.error("--fingerprint requires the WY output comparison")
     if args.padded_tails and args.stage != "wy":
         parser.error("--padded-tails requires --stage wy")
+    if args.chunk_iterations < 0 or any(length <= 0 for length in args.chunk_lengths or ()):
+        parser.error("GDN sequence lengths must be positive and iterations must be non-negative")
+    if args.stage == "wy" and (args.chunk_lengths or args.chunk_iterations):
+        parser.error("GDN lengths and timings require --stage chunk or all")
     device = torch.device(f"npu:{args.device}")
     phase("startup", f"initialize {device}")
     torch.npu.set_device(device)
@@ -329,7 +368,7 @@ def main():
     if args.stage != "chunk":
         check_wy(device, args.wy_tokens, args.iterations, args.profile_only, args.fingerprint, args.padded_tails)
     if args.stage != "wy":
-        check_chunk(device)
+        check_chunk(device, args.chunk_lengths or [111, 2082], args.chunk_iterations)
 
 
 if __name__ == "__main__":

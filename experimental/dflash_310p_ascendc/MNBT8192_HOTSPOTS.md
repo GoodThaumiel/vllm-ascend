@@ -454,3 +454,26 @@ done
 
 通过第 4 节的五输出指纹比对后，对最快候选跑 `--stage chunk`，核对
 有不规则长度的服务入口及最后 checkpoint。
+
+## 12. 8192 行的合成单层 GDN
+
+使用相同的 FP16 输入和非零初始 checkpoint，分别加载 paired 对照和
+通过 WY 指纹对比的候选。长度 3601/3599/992 合计 8192，WY 按 64 行
+对齐后为 8320 行。先走完整 chunk GDN 正确性检查，再计同一入口的
+同步 wall。计时包括输入归一化、padding、WY、H/O 和输出裁切，关闭
+诊断 hooks，不在中间阶段插入同步。初始化及 CPU 比对在计时窗口外。
+
+```bash
+for mode in baseline candidate; do
+  case "$mode" in
+    baseline) lib="$WY_BASELINE_LIB" ;;
+    candidate) lib="$WY_CANDIDATE_LIB" ;;
+  esac
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage chunk --library "$lib" \
+    --chunk-lengths 3601 3599 992 --chunk-iterations 25 | tee "$RESULTS/gdn-chunk-$mode.jsonl"
+done
+```
+
+比较 `chunk_wall_p50_ms`、`chunk_wall_p90_ms` 和两边 CPU reference
+的输出及 checkpoint 误差。这组覆盖真实服务使用的单层 GDN 入口和
+合成 packed 输入。模型、DFlash 调度、MoE 及 TP2 通信由第 8 节验证。
