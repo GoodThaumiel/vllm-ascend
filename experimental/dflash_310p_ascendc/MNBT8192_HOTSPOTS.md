@@ -2754,3 +2754,14 @@ torch_npu 2.10.0.post7。三层 GDN、一层全注意力、四层
 205.792→201.039 ms、206.098→200.695 ms。
 三次原有 Conv 均换成 `prefill_310p_conv_split_qkv`，
 每次各少三次 Slice 和一次 Concat。其余 kernel 次数一致。
+
+镜像 `codex-direct-qkv-4bfc045` 的短 ID 为
+`04090e4805fa`，profile 为 `mnbt8192-direct-qkv`。
+在该镜像内重新加载库并执行 8192 行的 K5/K7 混排，
+4 个 prefill 请求加 4 或 48 个 verify 请求。仍用
+align、grouped RGDR、合成 TP2 单 rank 和第二颗卡。
+A/B/B/A 各 4 次预热、8 次同步 wall 采样。K5
+分别为 29.488→27.943 / 31.930→29.813 ms，
+K7 为 29.744→27.969 / 31.123→29.927 ms。
+四组输出、conv/SSM 缓存和保留槽逐位一致。
+两侧仅切换同一镜像中的 Conv 输出方式。

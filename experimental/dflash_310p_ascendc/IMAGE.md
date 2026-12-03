@@ -116,7 +116,7 @@ index-copy 的 prefill 条件且至少 4096 条 prefill 行的
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用
-`PREFILL_OP_PROFILE=mnbt8192-indexed-conv`。在构建机从同一个
+`PREFILL_OP_PROFILE=mnbt8192-direct-qkv`。在构建机从同一个
 已提交的版本构建两侧，启动服务时沿用相同 DFlash K、图大小、
 显存预算、并发和前缀热身。保留现有 `additional_config`，在候选
 侧合并以下键。对照侧使用这些键的缺省值。
@@ -141,6 +141,8 @@ index-copy 的 prefill 条件且至少 4096 条 prefill 行的
 作为客户端的 `source_commit`。将同一版本的
 `check_mnbt8192_runtime.py` 放入容器或只读挂载脚本目录，分别执行
 `--check-conv --check-optional-prefill` 并保存两侧哈希。
+候选应报告 `conv_split_qkv=true`、`conv_indexed=true`、
+`gated_norm_folded=true` 与 `gmm1_indexed=true`。
 两侧基础镜像均需要注册 legacy GDN H/O，并安装对应的
 `libcust_opapi.so`。如果只注册了 `*Vllm` H/O，请选用已包含
 legacy H/O 的同版服务镜像作为 `BASE_IMAGE` 后再跑前置检查。
