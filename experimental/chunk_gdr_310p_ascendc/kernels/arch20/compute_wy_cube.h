@@ -85,19 +85,21 @@ class WyCubeGemm {
     bGm_.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(workspace + coreBase + WY_CUBE_STAGING_B_OFF));
   }
 
-  // C[64,64] = A[64,K] @ B[64,K]^T
+  // C[64,64] = K[64,D] @ K[64,D]^T.
   // K is split into <=64 slices and accumulated in UB: on 310P a gram matmul whose inner
   // K exceeds 64 (i.e. needs more than one K iteration) hangs the AI core (aicore timeout).
-  __aicore__ inline void GemmATransB(LocalTensor<float> cUb, const LocalTensor<half> aUb, const LocalTensor<half> bUb,
-                                     LocalTensor<float> accScratch, uint32_t kDim, uint32_t aLda, uint32_t bLda)
+  __aicore__ inline void GemmGram(LocalTensor<float> cUb, const LocalTensor<half> kUb,
+                                  LocalTensor<float> accScratch, uint32_t kDim, uint32_t lda)
   {
     // Each K slice is restaged contiguously so no cube call — including its
     // OrgShape strides — ever sees a dimension above 64 (128 hangs the aicore).
     for (uint32_t k0 = 0; k0 < kDim; k0 += WY_CUBE_CHUNK) {
       const uint32_t kCur = (kDim - k0) < WY_CUBE_CHUNK ? (kDim - k0) : WY_CUBE_CHUNK;
       WaitVToMte3();
-      CopyHalfRowsToGm(aGm_, aUb[k0], WY_CUBE_CHUNK, kCur, aLda);
-      CopyHalfRowsToGm(bGm_, bUb[k0], WY_CUBE_CHUNK, kCur, bLda);
+      CopyHalfRowsToGm(aGm_, kUb[k0], WY_CUBE_CHUNK, kCur, lda);
+#ifndef REPLAYSSM_WY_GRAM_SINGLE_STAGING
+      CopyHalfRowsToGm(bGm_, kUb[k0], WY_CUBE_CHUNK, kCur, lda);
+#endif
       WaitMte3ToMte2();
 
       // Re-configuring shapes between IterateAll calls wedges the 310P matmul;
@@ -107,7 +109,11 @@ class WyCubeGemm {
         mmAttn_.SetSingleShape(WY_CUBE_CHUNK, WY_CUBE_CHUNK, static_cast<int>(kCur));
       }
       mmAttn_.SetTensorA(aGm_, false);
+#ifdef REPLAYSSM_WY_GRAM_SINGLE_STAGING
+      mmAttn_.SetTensorB(aGm_, true);
+#else
       mmAttn_.SetTensorB(bGm_, true);
+#endif
       if (k0 == 0) {
         mmAttn_.IterateAll(cUb);
       } else {

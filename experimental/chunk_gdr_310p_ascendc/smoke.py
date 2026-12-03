@@ -4,8 +4,10 @@
 import argparse
 import json
 import math
+import statistics
 import sys
 from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -69,25 +71,52 @@ def inputs(batch, tokens, heads, dim, device, seed):
     return q, k, v, g, beta
 
 
-def check_wy(device: torch.device) -> None:
-    for batch, tokens, heads, dim in ((1, 128, 8, 64), (2, 128, 8, 128), (1, 2048, 8, 128)):
+def check_wy(
+    device: torch.device, token_counts: list[int] | None = None, iterations: int = 0, profile_only: bool = False
+) -> None:
+    shapes = (
+        [(1, tokens, 8, 128) for tokens in token_counts]
+        if token_counts
+        else [(1, 128, 8, 64), (2, 128, 8, 128), (1, 2048, 8, 128)]
+    )
+    for batch, tokens, heads, dim in shapes:
         case = f"WY B={batch} T={tokens} D={dim}"
         phase(case, "prepare inputs")
         host = inputs(batch, tokens, heads, dim, "cpu", seed=310)
         tensors = tuple(t.to(device) for t in host)
         torch.npu.synchronize()
 
-        actual = run_npu_phase(case, "AscendC", chunk.compute_wy_for_prefill, *tensors, 64)
-        assert actual is not None
-        phase(case, "copy outputs to CPU")
-        actual = tuple(t.cpu() for t in actual)
-        phase(case, "compute reference and compare on CPU")
-        expected = chunk._compute_kernel_inputs_from_torch_wy(*host, 64)
-        for i in (0, 1):
-            torch.testing.assert_close(actual[i], expected[i], rtol=0, atol=0)
-        torch.testing.assert_close(actual[4], expected[4], rtol=1e-5, atol=1e-5)
-        metrics = {name: compare(actual[i], expected[i], name, 0.01) for i, name in ((2, "w"), (3, "u"))}
-        print(json.dumps({"batch": batch, "tokens": tokens, "dim": dim, **metrics}), flush=True)
+        report = {"batch": batch, "tokens": tokens, "dim": dim}
+        if not profile_only:
+            actual = run_npu_phase(case, "AscendC", chunk.compute_wy_for_prefill, *tensors, 64)
+            assert actual is not None
+            phase(case, "copy outputs to CPU")
+            actual = tuple(t.cpu() for t in actual)
+            phase(case, "compute reference and compare on CPU")
+            expected = chunk._compute_kernel_inputs_from_torch_wy(*host, 64)
+            for i in (0, 1):
+                torch.testing.assert_close(actual[i], expected[i], rtol=0, atol=0)
+            torch.testing.assert_close(actual[4], expected[4], rtol=1e-5, atol=1e-5)
+            report.update({name: compare(actual[i], expected[i], name, 0.01) for i, name in ((2, "w"), (3, "u"))})
+        if iterations:
+            for _ in range(5):
+                chunk.compute_wy_for_prefill(*tensors, 64)
+            torch.npu.synchronize()
+            start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+            samples = []
+            for _ in range(iterations):
+                start.record()
+                chunk.compute_wy_for_prefill(*tensors, 64)
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end))
+            report.update(
+                wy_device_p50_ms=statistics.median(samples),
+                wy_device_p90_ms=sorted(samples)[math.ceil(iterations * 0.9) - 1],
+                warmup=5,
+                iterations=iterations,
+            )
+        print(json.dumps(report), flush=True)
 
 
 def compute_wy_on_cpu(q, k, v, g, beta, chunk_size):
@@ -243,18 +272,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--stage", choices=("all", "wy", "chunk"), default="all")
+    parser.add_argument("--library", type=Path, help="Use an isolated AscendC WY build")
+    parser.add_argument("--wy-tokens", type=int, nargs="+", help="Override the WY smoke lengths")
+    parser.add_argument("--iterations", type=int, default=0, help="Timed WY samples per shape")
+    parser.add_argument("--profile-only", action="store_true", help="Time a WY stage cutoff without reading outputs")
     args = parser.parse_args()
+    if args.iterations < 0 or any(t <= 0 or t % 64 for t in args.wy_tokens or ()):
+        parser.error("WY lengths must be positive multiples of 64 and iterations must be non-negative")
+    if args.profile_only and (args.stage != "wy" or args.iterations == 0 or args.library is None):
+        parser.error("--profile-only requires --stage wy, a positive iteration count and an isolated --library")
     device = torch.device(f"npu:{args.device}")
     phase("startup", f"initialize {device}")
     torch.npu.set_device(device)
     if args.stage != "wy" and not enable_custom_op():
         raise RuntimeError("The stock 310P fwd_h/fwd_o extension is required")
     phase("startup", "load compute WY library")
-    library = load_compute_wy_library()
+    if args.library is not None:
+        library = args.library.resolve(strict=True)
+        torch.ops.load_library(str(library))
+    else:
+        library = load_compute_wy_library()
     if library is None:
         raise RuntimeError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
     if args.stage != "chunk":
-        check_wy(device)
+        check_wy(device, args.wy_tokens, args.iterations, args.profile_only)
     if args.stage != "wy":
         check_chunk(device)
 

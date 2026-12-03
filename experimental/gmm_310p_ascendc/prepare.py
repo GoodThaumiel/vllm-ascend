@@ -6,6 +6,8 @@ import argparse
 import shutil
 from pathlib import Path
 
+GMM2_ABLATIONS = ("baseline", "reuse-row", "epi32", "both")
+
 
 def replace_once(text, old, new):
     if text.count(old) != 1:
@@ -13,8 +15,10 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def prepare(source, target):
+def prepare(source, target, gmm2_ablation="baseline"):
     target.mkdir(parents=True, exist_ok=True)
+    reuse_row = gmm2_ablation in ("reuse-row", "both")
+    epi_rows = 32 if gmm2_ablation in ("epi32", "both") else 16
     for part in ("config", "tiling_key", "utils", "kernel", "init", "phase_x", "phase_mm", "phase_d"):
         name = f"quant_grouped_matmul_dequant_{part}.h"
         text = (source / name).read_text()
@@ -26,10 +30,14 @@ def prepare(source, target):
     GM_ADDR prequantScale_ = nullptr;
     LocalTensor<uint32_t> epiIndices_;
     __aicore__ inline void LoadPrequantX(uint32_t start, uint32_t rows);
+    __aicore__ inline void QuantizeGMM2ReusingRow(uint64_t start, uint32_t rows);
     __aicore__ inline void ScaleEpilogue(LocalTensor<half> output, LocalTensor<half> input,
                                          uint32_t rows, uint32_t columns);
 
-    // Phase-level helpers""",
+"""
+                f"    static constexpr bool GMM2_REUSE_ROW = {str(reuse_row).lower()};\n"
+                f"    static constexpr uint32_t GMM2_EPI_ROWS = {epi_rows};\n\n"
+                "    // Phase-level helpers",
             )
             text = replace_once(
                 text,
@@ -46,7 +54,7 @@ def prepare(source, target):
                 text,
                 "    (void)phaseXStart;",
                 """    // Top-of-UB space is disjoint from the two fixed tile layouts.
-    const uint32_t strip = tiling_->prequant ? 8 : 16;
+    const uint32_t strip = tiling_->prequant ? 8 : GMM2_EPI_ROWS;
     epiIndices_ = arena[UB_BYTES - strip * Nb * sizeof(uint32_t)].ReinterpretCast<uint32_t>();
     auto indices = epiIndices_.template ReinterpretCast<int32_t>();
     for (uint32_t row = 0; row < strip; ++row) {
@@ -61,6 +69,8 @@ def prepare(source, target):
                 "    PhaseXDynamicQuant(mStart, mCount);",
                 """    if (tiling_->prequant) {
         LoadPrequantX(mStart, mCount);
+    } else if constexpr (GMM2_REUSE_ROW) {
+        QuantizeGMM2ReusingRow(mStart, mCount);
     } else {
         PhaseXDynamicQuant(mStart, mCount);
     }""",
@@ -82,5 +92,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
+    parser.add_argument("--gmm2-ablation", choices=GMM2_ABLATIONS, default="baseline")
     args = parser.parse_args()
-    prepare(args.source, args.target)
+    prepare(args.source, args.target, args.gmm2_ablation)

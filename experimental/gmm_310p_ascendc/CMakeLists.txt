@@ -12,6 +12,8 @@ endif()
 set(GMM_KERNEL_SOURCE
   "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_grouped_matmul_dequant/op_kernel"
   CACHE PATH "CANN 9.2.1 grouped matmul source")
+set(GMM2_ABLATION baseline CACHE STRING "GMM2 isolated experiment: baseline, reuse-row, epi32, or both")
+set_property(CACHE GMM2_ABLATION PROPERTY STRINGS baseline reuse-row epi32 both)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_file(ASCENDC_CMAKE ascendc.cmake
   PATHS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake"
@@ -21,7 +23,7 @@ include("${ASCENDC_CMAKE}")
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS prepare.py prefill_paths.h)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py"
-  "${GMM_KERNEL_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/source"
+  "${GMM_KERNEL_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/source" --gmm2-ablation "${GMM2_ABLATION}"
   COMMAND_ERROR_IS_FATAL ANY)
 ascendc_library(replayssm_310p_prefill_gmm_kernel SHARED kernel.cpp)
 ascendc_include_directories(replayssm_310p_prefill_gmm_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/source")

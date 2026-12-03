@@ -702,7 +702,11 @@ class KernelComputeWy {
     // Cube first forms K @ K^T from the original fp16 K values. Applying beta
     // afterwards in fp32 avoids the old extra rounding of fp16(beta*K) in the
     // Gram operand while preserving the same mathematical row scaling.
-    cubeGemm_.GemmATransB(attnLocal, halfLocal, halfLocal, scratch, kHeadDim_, alignK_, alignK_);
+    cubeGemm_.GemmGram(attnLocal, halfLocal, scratch, kHeadDim_, alignK_);
+#ifdef REPLAYSSM_WY_STOP_GRAM
+    PipeBarrier<PIPE_ALL>();
+    return;
+#endif
     BroadcastMulRowsFloat(attnLocal, attnLocal, betaLocal, scratch,
                           FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE,
                           FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
@@ -721,7 +725,15 @@ class KernelComputeWy {
     Cast(u, halfLocal, RoundMode::CAST_NONE, chunkVElems_);
     PipeBarrier<PIPE_V>();
     BroadcastMulRowsFloat(u, u, betaLocal, scratch, FIXED_CHUNK_SIZE, vHeadDim_, alignV_, alignV_);
+#ifdef REPLAYSSM_WY_STOP_RHS
+    PipeBarrier<PIPE_ALL>();
+    return;
+#endif
     SolvePair(attnLocal, rhs, u, expGLocal, scratch);
+#ifdef REPLAYSSM_WY_STOP_SOLVE
+    PipeBarrier<PIPE_ALL>();
+    return;
+#endif
 
     auto store = storeBuf_.Get<half>();
     Cast(store, rhs, RoundMode::CAST_NONE, chunkKElems_);

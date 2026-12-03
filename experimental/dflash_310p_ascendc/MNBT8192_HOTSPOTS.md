@@ -1,0 +1,111 @@
+# 310P3 MNBT 8192 热点消融
+
+目标为 35B-A3B W8A8 TP2 的同工作负载端到端降低 10%。MNBT 8192 是调度
+上限，profile 另记录每次 forward 的实际 prefill 行数和 speculative 行数。
+用户 profile 中，GMM2、Compute WY、PagedAttention、MatmulWeightNz 累计为
+495.63、439.21、302.88、288.59 ms，占所列算子时间的 46.92%。
+
+算子分项合计 3252.93 ms。请用原 trace 确认端到端单位、步数、TP rank 和测量
+边界。如果同一窗口的端到端是 3700 ms，则需要回收 370 ms；只靠前两项意味着
+平均缩短约 39.6%。独立算子消融用于筛选候选，最终以同输入、无 profiler 的端到端
+时间验收。累计算子 duration 不能解释跨 rank 或跨 stream 的重叠。
+
+## 1. 第一轮矩阵
+
+使用现有镜像的 CANN 9.2.1、torch_npu 2.10.0.post7、Ascend310P3。合成
+数据按单 rank 的 35B TP2 形状，GMM2 为 256 experts、top-8、K256/N2048，
+WY 为 8 个 key heads、16 个 value heads、K/V dim128、chunk64。
+
+| 实验 | 独立变量 | 对照 |
+| --- | --- | --- |
+| GMM2 `reuse-row` | 同一 UB 行完成 amax 和量化，省去第二次 512B GM 输入搬运及其等待 | 固定 INT8 舍入、FP32 token/weight scale、M/N/K tile 和 epi16 |
+| GMM2 `epi32` | 反量化对 32 行发出一组 Gather/Cast/Mul/Cast | 固定 Phase X 和 Cube |
+| GMM2 `both` | 两个变体组合 | 检查收益能否叠加 |
+| WY `gram` | 同一份只读 GM staging 同时作为 K×Kᵀ 的 A/B | 固定 K 轴切片、FP32 累加和 paired W/U 求解 |
+
+GMM2 8192 组最多 65536 展开行，`reuse-row` 省一遍共约 32 MiB 逻辑 GM 读；
+缓存命中或 Vector/Scalar 开销会影响回收量。`epi32` 复用 Phase D 已释放的
+64 KiB NZ 缓冲，按固定 CANN 布局重算的 Phase X/Phase D 结束位置为
+174880/203264 字节，索引表始于 229376。WY 每个 K 轴切片少一次 64×64 FP16
+staging 写。两个候选都保持 fused 路径的计算精度约定及生产默认值。
+
+上一轮独立 baseline 的 GMM2 8192 设备 p50 为均匀 11.748 ms、偏斜 11.670 ms；
+paired WY 的 8192 同步 wall p50 约 15.4 ms。早期 4001 token 的 GMM2 分阶段
+探针用的是逐行尾部，仅用于定位原始瓶颈。首轮复测以本次同卡生成的 baseline 为准。
+
+## 2. 构建、校验和算子计时
+
+从分支根目录执行，设置 `RESULTS` 为可归档路径。首轮用相同卡、镜像和 seed，
+各变体单独启动进程，避免重复注册同名 Torch 算子。
+
+```bash
+set -e
+set +o pipefail
+source /usr/local/Ascend/cann-9.2.1/set_env.sh
+set -o pipefail
+export ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 TASK_QUEUE_ENABLE=0
+export MAX_COMPILE_CORE_NUMBER=1 TE_PARALLEL_COMPILER=1
+RESULTS=${RESULTS:-$PWD/mnbt8192-hotspots}
+mkdir -p "$RESULTS"
+git rev-parse HEAD > "$RESULTS/source-commit.txt"
+npu-smi info > "$RESULTS/npu-smi.txt"
+python3 -m pip show torch torch-npu vllm vllm-ascend > "$RESULTS/packages.txt"
+
+gmm=experimental/gmm_310p_ascendc
+for mode in baseline reuse-row epi32 both; do
+  build="$RESULTS/build-gmm-$mode"
+  cmake -S "$gmm" -B "$build" -DCMAKE_BUILD_TYPE=Release -DGMM2_ABLATION="$mode"
+  cmake --build "$build" -j1
+  lib="$build/libreplayssm_310p_prefill_gmm_torch.so"
+  sha256sum "$lib" >> "$RESULTS/gmm-sha256.txt"
+  python3 -m experimental.gmm_310p_ascendc.smoke --stage gmm2 --library "$lib" \
+    --tokens 128 513 6144 8192 --iterations 25 --output "$RESULTS/gmm2-$mode.json"
+done
+
+wy=experimental/chunk_gdr_310p_ascendc
+for gram in OFF ON; do
+  build="$RESULTS/build-wy-gram-$gram"
+  cmake -S "$wy" -B "$build" -DCMAKE_BUILD_TYPE=Release -DREPLAYSSM_WY_PAIRED=ON \
+    -DREPLAYSSM_WY_GRAM_SINGLE_STAGING="$gram"
+  cmake --build "$build" -j1 --target replayssm_310p_compute_wy
+  lib="$build/libreplayssm_310p_compute_wy.so"
+  sha256sum "$lib" >> "$RESULTS/wy-sha256.txt"
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --library "$lib" \
+    --wy-tokens 128 6144 8192 --iterations 25 | tee "$RESULTS/wy-gram-$gram.jsonl"
+done
+```
+
+GMM2 与本轮原生参考逐元素一致；WY 记录 W/U 的 max abs、relative L2，候选的
+误差不应超过 paired baseline。报告设备 p50/p90、预热和每组样本数，另保留 GMM2
+含路由的 wall 比较。用 `msprof` 对相同独立命令抓原始 task 记录，拆出 GMM2 本体与
+MoE 路由。之前的自定义 kernel profile 有些行仅含 task duration，若 engine 字段为 0，
+保留原始 CSV 并用 A/B 差分归因。A/B 取同卡、同路由、同输入的两轮重复；出现设备
+异常或精度回归的变体退出性能比较。
+
+WY 完整版通过后，同卡编译三条时间探针。它们分别保留到 Gram、两个右端项
+就绪、paired solve 完成。以同 shape 的四条累计曲线求相邻差，末段包含输出写回。
+删段会改变流水重叠，差值只作为选择优化点的证据。探针输出未写全，专用于计时。
+
+```bash
+for stage in gram rhs solve; do
+  build="$RESULTS/build-wy-stage-$stage"
+  cmake -S experimental/chunk_gdr_310p_ascendc -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_WY_STAGE_CUTOFF="$stage"
+  cmake --build "$build" -j1 --target replayssm_310p_compute_wy
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --profile-only \
+    --library "$build/libreplayssm_310p_compute_wy.so" --wy-tokens 6144 8192 \
+    --iterations 25 | tee "$RESULTS/wy-stage-$stage.jsonl"
+done
+```
+
+## 3. 服务复测与下一轮
+
+- 固定两边的权重、DFlash K、Replay 分派、前缀状态及暖机，先对齐实际 packed
+  prefill 行数和输出 token 数。对通过的候选分别在同一次服务 profile 核对算子命中，
+  去掉 profiler 后再对比端到端 p50/p90 及输出吞吐。保持基线镜像可独立启动。
+- WY 还可按相同 key head 的两条 value-head 任务复用 K 的 Gram。先分别测 Gram
+  staging、Gram Cube 与 paired FP32 求解占比，再决定任务融合是否值得引入新的 UB
+  布局。PagedAttention 与 MatmulWeightNz 先按实际 M/N/K、padding、GDN/全注意力
+  与 draft/target 分类，测同输入同输出才能决定下一候选。
+- 目标达成以同一端到端窗口改善至少 10%、输出质量和有效并发通过为准。单层设备
+  计时和模型 forward 计时分别报告。

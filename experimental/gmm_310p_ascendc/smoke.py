@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import statistics
 import time
 from pathlib import Path
@@ -119,6 +120,26 @@ def check_case(stage, ops, weight, scale, tokens, routing, device, iterations):
     if iterations:
         result["native_wall_p50_ms"] = measure(baseline, 3, iterations)
         result["variant_wall_p50_ms"] = measure(variant, 3, iterations)
+        if stage == "gmm2":
+            sorted_x, _, groups = route(x, ids)
+            groups = groups.long()
+            for _ in range(5):
+                ops.gmm2(sorted_x, weight, scale, groups)
+            torch.npu.synchronize()
+            start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+            samples = []
+            for _ in range(iterations):
+                start.record()
+                ops.gmm2(sorted_x, weight, scale, groups)
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end))
+            result.update(
+                gmm2_device_p50_ms=statistics.median(samples),
+                gmm2_device_p90_ms=sorted(samples)[math.ceil(iterations * 0.9) - 1],
+                warmup=5,
+                iterations=iterations,
+            )
     return result
 
 
