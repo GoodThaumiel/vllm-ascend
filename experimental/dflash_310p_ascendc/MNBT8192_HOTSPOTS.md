@@ -972,3 +972,102 @@ spec、prefill 两个 IndexPut 的任务 p50 为 0.422、3.788 ms。
 候选分别出现 0.034、1.027 ms 的 ScatterUpdate，以及约 3 µs
 的索引 TensorMove。所有数据分区和围栏仍通过，profile 任务
 耗时与同步 wall 分别记录。
+
+## 24. GDN 输出端 gated RMSNorm 融合消融
+
+基线依次调用原生 RMSNorm、SiLU 和乘法。GDN 的 gate 来自 QKVZ
+投影切片，先展开 head 时需要复制有行间距的 view。候选用 32B 对齐的
+步进搬运，从投影 view 直接取 gate，单核独占每个 64 行输出 tile。
+RMS 归约在 FP32 UB 完成。两种实验分别在相乘前将 RMSNorm 和 SiLU
+结果转成 FP16，或让中间结果保持 FP32。`--diagnose` 把 FP16 实验的
+两个中间结果写回，单独检验归一化、激活及最后的乘法。
+
+```bash
+cmake -S experimental/chunk_gdr_310p_ascendc -B /tmp/310p-gated-norm \
+  -DCMAKE_BUILD_TYPE=Release -DREPLAYSSM_BUILD_PREFILL_GATED_NORM=ON
+cmake --build /tmp/310p-gated-norm --target prefill_310p_gated_norm -j 1
+python3 -m experimental.chunk_gdr_310p_ascendc.bench_gated_norm \
+  --library /tmp/310p-gated-norm/libprefill_310p_gated_norm.so \
+  --tokens 5 6144 8192 --diagnose --output "$RESULTS/gated-norm.json"
+```
+
+形状来自 35B-A3B TP2 单 rank 的 16 个 value head、head dim128。
+合成 FP16 输入、权重和 gate，packed view 的 token stride 为 6144
+元素，offset 为 4096 元素。测量使用单张 Ascend310P3、CANN 9.2.1、
+torch_npu 2.10.0.post7，8 次预热后交错计时 30 次。JSON 同时包含
+NPU Event 与同步 wall 时延，数学参考在 CPU FP32 计算。误差统计
+包含逐位差异、幅值下降计数及超过 `atol=2^-12, rtol=2^-8` 的元素数。
+这些是算子代理，没有服务的权重、请求调度、MTP 或 ring flush。
+
+首轮 FP16 中间结果实验的 Event p50 如下，单位 ms。
+
+| token 行 | gate | 原生链路 | 融合候选 |
+| ---: | --- | ---: | ---: |
+| 6144 | dense | 1.992 | 1.410 |
+| 6144 | packed | 2.359 | 1.420 |
+| 8192 | dense | 2.581 | 1.838 |
+| 8192 | packed | 3.165 | 1.870 |
+
+首轮 max abs 为 0.03125–0.046875，相对 L2 为 0.001256–0.001259，
+约 78% 元素与原生链路存在逐位差异。8192 packed 有 7 个元素超出
+混合容差。两路服务入口继续使用原生链路。
+
+第二轮加入中间值探针和 FP32 中间结果版本。5、6144 两种长度的
+两个布局均显示 SiLU 逐位等于原生，最终乘法逐位等于对应两个中间
+值的乘积。偏差始于 RMSNorm，FP32 中间结果仍有约 0.00123 的
+相对 L2（相对只在最后 Cast 的 CPU 数学参考）。该轮 8192 用例在
+容器宿主侧内存限额触发 OOM 后中止。第三轮把 CPU reference 分块，
+并增加使用原始 `mean(x²)+eps` 进行两次 Newton 修正的 `Rsqrt` 消融。
+
+第三轮同输入 Event p50，单位 ms。
+
+| token 行 | gate | 原生链路 | FP16 中间值 | FP32 中间值 | FP16 + 两次 Rsqrt 修正 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 6144 | dense | 1.990 | 1.402 | 1.374 | 1.441 |
+| 6144 | packed | 2.374 | 1.415 | 1.389 | 1.465 |
+| 8192 | dense | 2.617 | 1.826 | 1.801 | 1.891 |
+| 8192 | packed | 3.097 | 1.851 | 1.816 | 1.915 |
+
+修正版在 8192 packed 相对原生的 L2 为 6.27e-6，905/16,777,216
+个元素逐位不同，max abs 为 0.00390625。六组修正版输出对数学参考
+均无元素超出混合容差。修正前后只改变 reciprocal square root 的
+精度，保留原生链路的两次 FP16 中间舍入。这将主要误差定位到近似
+`Rsqrt`，也解释了为何把中间值改成 FP32 无法消除误差。
+
+可用已有的 GDN→MoE 单层代理检查这组运算在当前三库候选中的耗时。
+按原生、融合、融合、原生的顺序重复两次对照。比较输出误差，且
+逐位核对 conv state、checkpoint、GDN state 和 MoE 路由索引。
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.bench_prefill_layer \
+  --package "$PACKAGE" --modes flat_pad flat_pad_gated flat_pad_gated flat_pad \
+  --gated-norm-library /tmp/310p-gated-norm/libprefill_310p_gated_norm.so \
+  --warmup 5 --repeats 16 --output "$RESULTS/gated-layer.json"
+```
+
+8192 的三段/十段 × balanced/skewed 四组中，融合输出本身的相对
+L2 为 5.20e-6–6.14e-6，packed gate 与显式展平后的 dense gate
+逐位一致。经过输出投影和 MoE 后，整层相对 L2 为 0.00103–0.00108，
+约 1.83%–2.04% 的元素超出混合容差。缓存和路由指纹逐位一致。
+按同模式两次 p50 取均值，完整融合可省 0.76–0.83 ms/层，但该
+组报告为 `FAILED`。`flat_pad_gate_only` 消融使用原生 RMSNorm，
+只把 gate 的步进读取、SiLU 和 FP16 乘法放进一次 kernel。该
+模式的整层输出和缓存、路由都要求逐位一致。把上述命令中的
+`flat_pad_gated` 换成 `flat_pad_gate_only` 即可测这条路径。
+
+8192 的 gate-only 单算子代理两种布局均与原生链路逐位一致。
+packed 的 Event p50 从 3.066 降到 2.221 ms（−27.6%），其中原生
+RMSNorm 仍计入时延。dense 从 2.570 降到 2.218 ms（−13.7%）。
+
+同样的四组 8192 单层代理也通过逐位校验。每档 5 次预热和
+16 次同步 wall 计时，表中对同模式的两次 p50 求均值，单位 ms。
+
+| prefill 分段数 | MoE 路由 | 当前链路 | gate-only | 节省 |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | balanced | 61.526 | 61.011 | 0.514 |
+| 3 | skewed | 60.234 | 59.738 | 0.495 |
+| 10 | balanced | 62.520 | 62.104 | 0.415 |
+| 10 | skewed | 61.523 | 61.006 | 0.517 |
+
+gate-only 目前仅通过显式实验入口构建和分派。真实 TP2 服务还需
+确认原始 gate view 的命中、输出一致性以及配对 prefill forward 耗时。

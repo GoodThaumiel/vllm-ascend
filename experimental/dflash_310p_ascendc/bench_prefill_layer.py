@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import statistics
 import time
 from itertools import accumulate
@@ -30,7 +31,10 @@ HIDDEN = 2048
 HEAD_DIM = 128
 KEY_HEADS = 8
 VALUE_HEADS = 16
-MODES = ("baseline", "flat", "flat_nz", "flat_pad")
+GATED_MODE = "flat_pad_gated"
+GATE_ONLY_MODE = "flat_pad_gate_only"
+GATED_MODES = (GATED_MODE, GATE_ONLY_MODE)
+MODES = ("baseline", "flat", "flat_nz", "flat_pad", *GATED_MODES)
 
 
 def weight(n, k, device):
@@ -74,6 +78,29 @@ def exact_layout(conv_out, rows):
     )
 
 
+def output_delta(actual, expected, *, rows_per_chunk):
+    max_abs = squared_error = squared_reference = 0.0
+    outside = mismatches = 0
+    for start in range(0, actual.size(0), rows_per_chunk):
+        end = start + rows_per_chunk
+        left = actual[start:end].cpu()
+        right = expected[start:end].cpu()
+        current, reference = left.float(), right.float()
+        diff = current - reference
+        max_abs = max(max_abs, diff.abs().max().item())
+        squared_error += diff.square().sum().item()
+        squared_reference += reference.square().sum().item()
+        outside += (~torch.isclose(current, reference, atol=2**-12, rtol=2**-8)).count_nonzero().item()
+        mismatches += (left.view(torch.int16) != right.view(torch.int16)).count_nonzero().item()
+    return {
+        "max_abs": max_abs,
+        "relative_l2": math.sqrt(squared_error / max(squared_reference, 1e-24)),
+        "outside_tolerance": outside,
+        "exact_mismatches": mismatches,
+        "elements": actual.numel(),
+    }
+
+
 def measure_case(f, lengths, routing, device, modes, warmup, repeats):
     rows = sum(lengths)
     requests = len(lengths)
@@ -102,7 +129,7 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
         state.copy_(state_seed)
         torch.npu.synchronize()
 
-    def call():
+    def call(diagnostic=None):
         normed, _ = torch_npu.npu_rms_norm(x, f.norm, 1e-6)
         projection = f.qkvz.apply(f.qkvz_layer, normed)
         mixed, z = projection.split((4096, HIDDEN), dim=-1)
@@ -125,8 +152,28 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
             flat_varlen_padding=mode != "baseline",
         )
         store_prefill_checkpoint(state, slots, checkpoint.to(state.dtype), allow_index_copy=True)
-        gdn, _ = torch_npu.npu_rms_norm(gdn.reshape(-1, HEAD_DIM), f.head_norm, 1e-6)
-        hidden = x + F.linear((gdn * F.silu(z.reshape(-1, HEAD_DIM))).reshape(rows, HIDDEN), f.out_proj)
+        gdn = gdn.reshape(-1, HEAD_DIM)
+        if mode in GATED_MODES:
+            gate = z.view(rows, VALUE_HEADS, HEAD_DIM)
+            normed_gdn = None
+            if mode == GATE_ONLY_MODE or diagnostic is not None:
+                normed_gdn, _ = torch_npu.npu_rms_norm(gdn, f.head_norm, 1e-6)
+            kernel_input, variant = (normed_gdn, 4) if mode == GATE_ONLY_MODE else (gdn, 3)
+            fused_op = torch.ops.prefill_310p_gated_norm.forward
+            gated, _ = fused_op(kernel_input, gate, f.head_norm, 1e-6, variant)
+            if diagnostic is not None:
+                dense_gate = z.reshape(-1, HEAD_DIM)
+                native_gated = normed_gdn * F.silu(dense_gate)
+                fused_dense, _ = fused_op(kernel_input, dense_gate, f.head_norm, 1e-6, variant)
+                diagnostic["input_formats"] = [torch_npu.get_npu_format(t) for t in (kernel_input, gate, dense_gate)]
+                diagnostic["gate_stride"] = list(gate.stride())
+                diagnostic["gate_offset"] = gate.storage_offset()
+                diagnostic["packed_vs_native"] = output_delta(gated, native_gated, rows_per_chunk=8192)
+                diagnostic["packed_vs_dense"] = output_delta(gated, fused_dense, rows_per_chunk=8192)
+        else:
+            gdn, _ = torch_npu.npu_rms_norm(gdn, f.head_norm, 1e-6)
+            gated = gdn * F.silu(z.reshape(-1, HEAD_DIM))
+        hidden = x + F.linear(gated.reshape(rows, HIDDEN), f.out_proj)
         moe_in, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
         probs, ids = f.router._compute_routing(moe_in, logits, torch.int32)
         quant, scale, reverse_map, groups = dispatch_prequantized(moe_in, ids)
@@ -138,13 +185,19 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
 
     # Measure the whole chain on one stream, with state reset before each sample.
     cases = []
+    flat_pad_output = None
+    test_gated = any(mode in GATED_MODES for mode in modes)
     for mode in modes:
-        flags = SimpleNamespace(prefill_qkvz_nz=mode == "flat_nz", prefill_qkvz_pad_row=mode == "flat_pad")
+        flags = SimpleNamespace(
+            prefill_qkvz_nz=mode == "flat_nz", prefill_qkvz_pad_row=mode in ("flat_pad", *GATED_MODES)
+        )
         with patch.object(prefill_qkvz, "get_ascend_config", return_value=flags):
             reset()
-            out, checkpoint, routed = call()
+            diagnostic = {} if mode in GATED_MODES else None
+            out, checkpoint, routed = call(diagnostic)
             torch.npu.synchronize()
-            if not bool(torch.isfinite(out.cpu()).all()):
+            output_cpu = out.cpu()
+            if not bool(torch.isfinite(output_cpu).all()):
                 raise AssertionError("Nonfinite layer output")
             digests = {
                 "output": fingerprint(out),
@@ -153,6 +206,14 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
                 "gdn_state": fingerprint(state),
                 "routes": fingerprint(routed),
             }
+            numeric = None
+            if test_gated:
+                if mode == "flat_pad":
+                    flat_pad_output = output_cpu
+                elif mode in GATED_MODES:
+                    numeric = output_delta(output_cpu, flat_pad_output, rows_per_chunk=512)
+                    numeric["gated_output"] = diagnostic
+            del output_cpu
             del out, checkpoint, routed
             for _ in range(warmup):
                 reset()
@@ -172,17 +233,22 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
             peak = (torch.npu.max_memory_allocated(device) - current) / (1024 * 1024)
             del outputs
         samples.sort()
-        cases.append(
-            {
-                "mode": mode,
-                "p50_ms": statistics.median(samples),
-                "p90_ms": samples[(9 * repeats - 1) // 10],
-                "peak_allocated_mib": peak,
-                "fingerprints": digests,
-            }
-        )
-    if any(case["fingerprints"] != cases[0]["fingerprints"] for case in cases):
-        raise AssertionError(f"Toggling prefill paths changed layer outputs for {lengths}/{routing}")
+        sample = {
+            "mode": mode,
+            "p50_ms": statistics.median(samples),
+            "p90_ms": samples[(9 * repeats - 1) // 10],
+            "peak_allocated_mib": peak,
+            "fingerprints": digests,
+        }
+        if numeric is not None:
+            sample["gated_vs_flat_pad"] = numeric
+        cases.append(sample)
+    for case in cases:
+        for name, digest in cases[0]["fingerprints"].items():
+            if name == "output" and case["mode"] in GATED_MODES:
+                continue  # The experiment above compares this output numerically.
+            if case["fingerprints"][name] != digest:
+                raise AssertionError(f"{case['mode']} changed {name} for {lengths}/{routing}")
     return {"lengths": lengths, "tokens": rows, "routing": routing, "cases": cases}
 
 
@@ -195,16 +261,22 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=sorted(CASES), default=("irregular8192", "mixed8192"))
     parser.add_argument("--routing", nargs="+", choices=("balanced", "skewed"), default=("balanced", "skewed"))
     parser.add_argument("--modes", nargs="+", choices=MODES, default=("baseline", "flat", "flat_nz"))
+    parser.add_argument("--gated-norm-library", type=Path)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=25)
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
+    gated_positions = [i for i, mode in enumerate(args.modes) if mode in GATED_MODES]
+    if gated_positions and (args.gated_norm_library is None or "flat_pad" not in args.modes[: gated_positions[0]]):
+        parser.error("gated modes require --gated-norm-library and a preceding flat_pad mode")
     torch.manual_seed(313)
     torch.set_num_threads(1)
     torch.npu.set_compile_mode(jit_compile=False)
     torch.npu.config.allow_internal_format = True
     runtime = inspect_runtime(args.package, args.device, check_conv=True)
+    if gated_positions:
+        torch.ops.load_library(str(args.gated_norm_library.resolve(strict=True)))
     device = torch.device(f"npu:{args.device}")
     f = fixture(device)
     context = SimpleNamespace(attn_metadata={"gdn": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
@@ -218,8 +290,23 @@ def main():
                 result = measure_case(f, CASES[case], routing, device, args.modes, args.warmup, args.repeats)
                 print(json.dumps(result), flush=True)
                 cases.append(result)
-    report = {"runtime": runtime, "warmup": args.warmup, "repeats": args.repeats, "cases": cases, "status": "PASSED"}
+    passed = all(
+        not sample.get("gated_vs_flat_pad", {}).get(
+            "exact_mismatches" if sample["mode"] == GATE_ONLY_MODE else "outside_tolerance", 0
+        )
+        for case in cases
+        for sample in case["cases"]
+    )
+    report = {
+        "runtime": runtime,
+        "warmup": args.warmup,
+        "repeats": args.repeats,
+        "cases": cases,
+        "status": "PASSED" if passed else "FAILED",
+    }
     args.output.write_text(json.dumps(report, indent=2) + "\n")
+    if not passed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
