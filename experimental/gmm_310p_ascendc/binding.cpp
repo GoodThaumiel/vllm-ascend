@@ -72,9 +72,20 @@ at::Tensor gmm2(const at::Tensor& x, const at::Tensor& weight, const at::Tensor&
 
 TORCH_LIBRARY(replayssm_310p_prefill_gmm, m) {
     m.def("gmm1(Tensor x, Tensor weight, Tensor scale, Tensor groups, Tensor token_scale) -> Tensor");
+#ifdef GMM2_PROBE_OP
+    m.def(GMM2_PROBE_OP "(Tensor x, Tensor weight, Tensor scale, Tensor groups) -> ()");
+#else
     m.def("gmm2(Tensor x, Tensor weight, Tensor scale, Tensor groups) -> Tensor");
+#endif
 }
 TORCH_LIBRARY_IMPL(replayssm_310p_prefill_gmm, PrivateUse1, m) {
     m.impl("gmm1", &gmm1);
+#ifdef GMM2_PROBE_OP
+    m.impl(GMM2_PROBE_OP, [](const at::Tensor& x, const at::Tensor& weight, const at::Tensor& scale,
+                            const at::Tensor& groups) {
+        (void)gmm2(x, weight, scale, groups);
+    });
+#else
     m.impl("gmm2", &gmm2);
+#endif
 }

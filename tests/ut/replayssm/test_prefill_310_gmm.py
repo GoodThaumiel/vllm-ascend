@@ -73,7 +73,7 @@ class Prefill310GmmTest(unittest.TestCase):
         ):
             with self.subTest(rows=rows):
                 self.assertEqual(self.ops["supports_rows"](rows), expected)
-        ops = SimpleNamespace(gmm1=Mock())
+        ops = SimpleNamespace(gmm1=Mock(), gmm2_quant_probe=Mock())
         with patch.object(torch.ops, "replayssm_310p_prefill_gmm", ops):
             self.assertFalse(self.ops["prefill_gmm_available"]())
             ops.gmm2 = Mock()

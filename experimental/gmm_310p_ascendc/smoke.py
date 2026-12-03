@@ -52,7 +52,40 @@ def measure(callback, warmup, iterations):
     return statistics.median(samples)
 
 
-def check_case(stage, ops, weight, scale, tokens, routing, device, iterations, quant_edge_cases=False):
+def measure_gmm2(callback, iterations):
+    warmup = 5
+    for _ in range(warmup):
+        callback()
+    torch.npu.synchronize()
+    start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+    samples = []
+    for _ in range(iterations):
+        start.record()
+        callback()
+        end.record()
+        end.synchronize()
+        samples.append(start.elapsed_time(end))
+    return {
+        "gmm2_device_p50_ms": statistics.median(samples),
+        "gmm2_device_p90_ms": sorted(samples)[math.ceil(iterations * 0.9) - 1],
+        "warmup": warmup,
+        "iterations": iterations,
+    }
+
+
+def check_case(
+    stage,
+    ops,
+    weight,
+    scale,
+    tokens,
+    routing,
+    device,
+    iterations,
+    quant_edge_cases=False,
+    *,
+    gmm2_cutoff="full",
+):
     k = weight.shape[-1]
     x = (torch.randn(tokens, k) * 0.15).half()
     if quant_edge_cases:
@@ -69,6 +102,16 @@ def check_case(stage, ops, weight, scale, tokens, routing, device, iterations, q
     if routing == "skewed":
         row = row % 13
     ids = ((row + expert_offset) % 256).int().to(device)
+    result = {"stage": stage, "tokens": tokens, "routing": routing, "quant_edge_cases": quant_edge_cases}
+    if gmm2_cutoff != "full":
+        probe = getattr(ops, f"gmm2_{gmm2_cutoff}_probe")
+        sorted_x, _, groups = route(x, ids)
+        groups = groups.long()
+        result.update(
+            gmm2_cutoff=gmm2_cutoff,
+            **measure_gmm2(lambda: probe(sorted_x, weight, scale, groups), iterations),
+        )
+        return result
 
     def baseline():
         sorted_x, source_to_sorted, groups = route(x, ids)
@@ -125,29 +168,16 @@ def check_case(stage, ops, weight, scale, tokens, routing, device, iterations, q
     if errors["relative_l2"] > 0.01:
         raise AssertionError(f"{stage} {tokens} {routing}: {errors}")
 
-    result = {"stage": stage, "tokens": tokens, "routing": routing, "quant_edge_cases": quant_edge_cases, **errors}
+    result.update(errors)
     if iterations:
         result["native_wall_p50_ms"] = measure(baseline, 3, iterations)
         result["variant_wall_p50_ms"] = measure(variant, 3, iterations)
         if stage == "gmm2":
             sorted_x, _, groups = route(x, ids)
             groups = groups.long()
-            for _ in range(5):
-                ops.gmm2(sorted_x, weight, scale, groups)
-            torch.npu.synchronize()
-            start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
-            samples = []
-            for _ in range(iterations):
-                start.record()
-                ops.gmm2(sorted_x, weight, scale, groups)
-                end.record()
-                end.synchronize()
-                samples.append(start.elapsed_time(end))
             result.update(
-                gmm2_device_p50_ms=statistics.median(samples),
-                gmm2_device_p90_ms=sorted(samples)[math.ceil(iterations * 0.9) - 1],
-                warmup=5,
-                iterations=iterations,
+                gmm2_cutoff=gmm2_cutoff,
+                **measure_gmm2(lambda: ops.gmm2(sorted_x, weight, scale, groups), iterations),
             )
     return result
 
@@ -160,6 +190,7 @@ def main():
     parser.add_argument("--device", default=0, type=int)
     parser.add_argument("--tokens", nargs="+", default=[128, 513, 4001, 4096], type=int)
     parser.add_argument("--iterations", default=0, type=int)
+    parser.add_argument("--gmm2-cutoff", choices=("full", "quant", "cube", "layout"), default="full")
     parser.add_argument("--quant-edge-cases", action="store_true", help="Also check GMM2 scale and rounding boundaries")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -167,6 +198,10 @@ def main():
         parser.error("--tokens must be between 128 and 8192")
     if args.quant_edge_cases and args.stage != "gmm2":
         parser.error("--quant-edge-cases requires --stage gmm2")
+    if args.iterations < 0:
+        parser.error("--iterations must be non-negative")
+    if args.gmm2_cutoff != "full" and (args.stage != "gmm2" or not args.iterations or args.quant_edge_cases):
+        parser.error("GMM2 cutoffs require --stage gmm2, positive --iterations and regular inputs")
 
     torch.set_num_threads(1)
     torch.manual_seed(173)
@@ -177,12 +212,17 @@ def main():
         raise RuntimeError(f"Expected Ascend310P3, got {torch.npu.get_device_name(device)}")
     torch.ops.load_library(str(args.library.resolve(strict=True)))
     ops = prefill_gmm_ops()
+    if args.stage == "gmm2":
+        op_name = "gmm2" if args.gmm2_cutoff == "full" else f"gmm2_{args.gmm2_cutoff}_probe"
+        if not hasattr(ops, op_name):
+            raise RuntimeError(f"Library does not register {op_name}; check -DGMM2_CUTOFF")
     n, k = (512, 2048) if args.stage == "gmm1" else (2048, 256)
     report = {
         "status": "RUNNING",
         "device": torch.npu.get_device_name(device),
         "torch": torch.__version__,
         "torch_npu": torch_npu.__version__,
+        "timing_only": args.gmm2_cutoff != "full",
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +240,16 @@ def main():
             for routing in ("balanced", "skewed"):
                 print(f"{args.stage} tokens={tokens} routing={routing}", flush=True)
                 case = check_case(
-                    args.stage, ops, weight, scale, tokens, routing, device, args.iterations, args.quant_edge_cases
+                    args.stage,
+                    ops,
+                    weight,
+                    scale,
+                    tokens,
+                    routing,
+                    device,
+                    args.iterations,
+                    args.quant_edge_cases,
+                    gmm2_cutoff=args.gmm2_cutoff,
                 )
                 report["cases"].append(case)
                 print(json.dumps(case), flush=True)

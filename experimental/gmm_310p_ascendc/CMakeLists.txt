@@ -14,6 +14,13 @@ set(GMM_KERNEL_SOURCE
   CACHE PATH "CANN 9.2.1 grouped matmul source")
 set(GMM2_ABLATION baseline CACHE STRING "GMM2 isolated experiment")
 set_property(CACHE GMM2_ABLATION PROPERTY STRINGS baseline reuse-row epi32 both quant8 quant8-epi32)
+set(GMM2_CUTOFF full CACHE STRING "GMM2 timing prefix: full, quant, cube, or layout")
+set(gmm2_cutoffs full quant cube layout)
+set_property(CACHE GMM2_CUTOFF PROPERTY STRINGS ${gmm2_cutoffs})
+list(FIND gmm2_cutoffs "${GMM2_CUTOFF}" gmm2_probe_stage)
+if(gmm2_probe_stage LESS 0)
+  message(FATAL_ERROR "Unknown GMM2 cutoff: ${GMM2_CUTOFF}")
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_file(ASCENDC_CMAKE ascendc.cmake
   PATHS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake"
@@ -28,6 +35,9 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/pre
 ascendc_library(replayssm_310p_prefill_gmm_kernel SHARED kernel.cpp)
 ascendc_include_directories(replayssm_310p_prefill_gmm_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/source")
 ascendc_compile_options(replayssm_310p_prefill_gmm_kernel PRIVATE --cce-auto-sync=off)
+if(gmm2_probe_stage GREATER 0)
+  ascendc_compile_definitions(replayssm_310p_prefill_gmm_kernel PRIVATE GMM2_PROBE_STAGE=${gmm2_probe_stage})
+endif()
 
 execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import torch; print(torch.utils.cmake_prefix_path)"
   OUTPUT_VARIABLE torch_prefix OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -43,6 +53,9 @@ find_library(ASCENDCL_LIB ascendcl
 separate_arguments(torch_cxx_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 
 add_library(replayssm_310p_prefill_gmm_torch SHARED binding.cpp)
+if(gmm2_probe_stage GREATER 0)
+  target_compile_definitions(replayssm_310p_prefill_gmm_torch PRIVATE GMM2_PROBE_OP="gmm2_${GMM2_CUTOFF}_probe")
+endif()
 add_dependencies(replayssm_310p_prefill_gmm_torch replayssm_310p_prefill_gmm_kernel)
 target_include_directories(replayssm_310p_prefill_gmm_torch PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/include"

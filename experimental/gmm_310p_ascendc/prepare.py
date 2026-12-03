@@ -89,6 +89,47 @@ def prepare(source, target, gmm2_ablation="baseline"):
 """
                 + text[end:]
             )
+            text = replace_once(
+                text,
+                "    PhaseXWriteXL1(mCount);",
+                """    PhaseXWriteXL1(mCount);
+#if defined(GMM2_PROBE_STAGE) && GMM2_PROBE_STAGE == 1
+    if (!tiling_->prequant) {
+        // Consume xL1-ready on MTE1 and re-prime xL1 and UB for the next mTile.
+        WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+        SetFlag<HardEvent::MTE1_MTE3>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID5);
+        return;
+    }
+#endif""",
+            )
+            text = replace_once(
+                text,
+                "    DataCopyEnhancedParams vdeqP;",
+                """#if defined(GMM2_PROBE_STAGE) && GMM2_PROBE_STAGE == 2
+    if (!tiling_->prequant) {
+        // The Cube and scale-load waits are complete. Return the three slots
+        // that the omitted epilogue normally re-primes.
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+        SetFlag<HardEvent::V_M>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID6);
+        return;
+    }
+#endif
+
+    DataCopyEnhancedParams vdeqP;""",
+            )
+            text = replace_once(
+                text,
+                "    ScaleEpilogue(finalOut, scatterDst, mCount, nSize);",
+                """#if defined(GMM2_PROBE_STAGE) && GMM2_PROBE_STAGE == 3
+    if (!tiling_->prequant) {
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID6);
+        return;
+    }
+#endif
+    ScaleEpilogue(finalOut, scatterDst, mCount, nSize);""",
+            )
         (target / name).write_text(text)
     shutil.copyfile(Path(__file__).with_name("prefill_paths.h"), target / "prefill_paths.h")
 

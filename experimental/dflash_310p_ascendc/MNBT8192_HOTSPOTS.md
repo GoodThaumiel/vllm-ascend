@@ -200,3 +200,43 @@ done
 若边界用例失败，使用第 2 节生成的 baseline 库对同一输入复测，区分偏差
 来自新量化路径还是原生对照。保留两种路由的 NPU Event 结果和 msprof，
 设备收益待同卡实测。
+
+## 6. GMM2 分段计时
+
+按同一设备、seed 和路由分别测 `quant`、`cube`、`layout` 和 `full`。
+每个截断点保留前面的步骤、相同的 tiling 和权重格式。
+
+| 截断点 | 累计工作 |
+| --- | --- |
+| `quant` | FP16 原始激活搬运、amax、INT8 量化、激活写 L1 |
+| `cube` | 上述步骤、权重与 scale 加载、Cube 计算 |
+| `layout` | 上述步骤、VDEQ16 和 NZ→ND |
+| `full` | 上述步骤、逐 token scale 和结果写回 GM |
+
+沿用第 2 节环境。先用第 2、5 节的 `full` 构建做原生零容差检查并取得
+完整版的 p50/p90，再跑下列截断。每次用独立 Python 进程加载一个库。
+探针库的 GMM2 入口仅计时，返回 `None`，报告带 `timing_only=true`。
+`vllm serve` 仅使用 `full` 构建。
+
+```bash
+gmm=experimental/gmm_310p_ascendc
+for mode in baseline quant8 quant8-epi32; do
+  for stage in quant cube layout; do
+    build="$RESULTS/build-gmm-$mode-$stage"
+    cmake -S "$gmm" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+      -DGMM2_ABLATION="$mode" -DGMM2_CUTOFF="$stage"
+    cmake --build "$build" -j1
+    lib="$build/libreplayssm_310p_prefill_gmm_torch.so"
+    sha256sum "$lib" >> "$RESULTS/gmm-sha256.txt"
+    python3 -m experimental.gmm_310p_ascendc.smoke --stage gmm2 --library "$lib" \
+      --gmm2-cutoff "$stage" --tokens 128 513 6144 8192 --iterations 25 \
+      --output "$RESULTS/gmm2-$mode-$stage.json"
+  done
+done
+```
+
+在相同 token 数、路由和变体下，用相邻累计时间相减，估计各阶段的开销。
+不同截断会改变 Cube、Vector 与搬运的重叠。差值用于定位热点，同时结合
+msprof 原始 task 时间和完整版 A/B 判断收益。优先对比 8192 行的
+`baseline/full`、`quant8/full` 和 `quant8-epi32/full`。若只有
+`quant` 缩短而 `full` 接近，继续拆反量化与 GM 写回。
