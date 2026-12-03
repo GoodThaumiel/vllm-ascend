@@ -89,41 +89,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Optional path to a JSON config for the 310P single-request eager trace.
     # Default: unset. The path itself is not sensitive. Trace data contains tokens and model tensors.
     "VLLM_ASCEND_REPLAYSSM_310_TRACE_CONFIG": lambda: os.getenv("VLLM_ASCEND_REPLAYSSM_310_TRACE_CONFIG"),
-    # Absolute path to the experimental 310P3 grouped RGDR Torch library.
-    # Unset uses native V310. The path is local and is not sensitive.
-    "VLLM_ASCEND_310P_GROUPED_RGDR_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_GROUPED_RGDR_LIBRARY"),
-    # Absolute path to the experimental 310P MRv1 prefill compute WY Torch library.
-    # Unset uses Torch WY. The path is local and is not sensitive.
-    "VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY"),
-    # Absolute path to the optional tiled 310P3 prefill Conv1d Torch library.
-    # Default: unset (native convolution). The local path is not sensitive.
-    "VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY"),
-    # Use index_copy_ for FP16 GDN prefill checkpoint writeback on 310P3.
-    # Default: 0. Valid values: 0 or 1. This configuration is not sensitive.
-    "VLLM_ASCEND_310P_PREFILL_GDN_CKPT_INDEX_COPY": lambda: _strict_binary_env(
-        "VLLM_ASCEND_310P_PREFILL_GDN_CKPT_INDEX_COPY"
-    ),
-    # Optional 310P3 prefill GMM Torch extension path (default unset, non-sensitive).
-    "VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY": lambda: os.getenv("VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY"),
-    # Quantize W8A8 GMM1 tokens before top-8 expansion on 310P3 (0/1, default 0, non-sensitive).
-    "VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT": lambda: _strict_binary_env("VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT"),
-    # Batch the W8A8 GMM2 FP32 epilogue on 310P3 (0/1, default 0, non-sensitive).
-    "VLLM_ASCEND_310P_PREFILL_GMM2_EPI16": lambda: _strict_binary_env("VLLM_ASCEND_310P_PREFILL_GMM2_EPI16"),
-    # Use TopK on logits followed by selected softmax in the 310P prefill router.
-    # Default: 0. Valid values: 0 or 1. This configuration is not sensitive.
-    "VLLM_ASCEND_310P_PREFILL_SELECTED_SOFTMAX": lambda: _strict_binary_env(
-        "VLLM_ASCEND_310P_PREFILL_SELECTED_SOFTMAX"
-    ),
-    # Use the v24 310P FwdH/FwdO pair in chunk GDN prefill. Compute WY is configured separately.
-    # Default: 0. Valid values: 0 or 1. This configuration is not sensitive.
-    "VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO": lambda: _strict_binary_env("VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO"),
-    # Align 128-wide chunk GDN Q/K RMSNorm rows to 16 on 310P.
-    # Default: 0. Valid values: 0 or 1. This configuration is not sensitive.
-    "VLLM_ASCEND_310P_PREFILL_RMSNORM_PAD16": lambda: _strict_binary_env("VLLM_ASCEND_310P_PREFILL_RMSNORM_PAD16"),
-    # Use shared backing across compatible 310P DFlash MRv1 KV groups.
-    "VLLM_ASCEND_310P_DFLASH_SHARED_KV": lambda: _strict_binary_env("VLLM_ASCEND_310P_DFLASH_SHARED_KV", "1"),
-    # Size the shared DFlash pool using v24's logical bytes per block.
-    "VLLM_ASCEND_310P_DFLASH_V24_KV_BUDGET": lambda: _strict_binary_env("VLLM_ASCEND_310P_DFLASH_V24_KV_BUDGET"),
     # Number of initial 310P DFlash scheduler steps to log per TP rank.
     # Default 0; valid values >=0. Diagnostic only and not sensitive.
     "VLLM_ASCEND_310P_DFLASH_STAGE_TRACE": lambda: int(os.getenv("VLLM_ASCEND_310P_DFLASH_STAGE_TRACE") or 0),

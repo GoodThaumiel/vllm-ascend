@@ -1,5 +1,7 @@
 # 310P GDN prefill · AscendC compute WY
 
+> 当前 310P3 镜像的构建与默认启动方式见 [收束镜像](../dflash_310p_ascendc/IMAGE.md)。 下文的服务环境变量属于早期消融记录，可在提交 `1f172c0` 上复现。
+
 这个实验替换 310P MRv1 chunk GDN 的 WY 准备阶段，可用于 TP2 DFlash 服务。输入仍由 0.30 的 GDN prefill 做归一化、按请求填充到 64-token chunk，状态更新和输出继续由现有的 `fwd_h` 与 `fwd_o` 计算。可和 grouped RGDR 的 decode/verify 开关同时启用。
 
 算子计算沿用 [v24 DFlash 分支 1989b04](https://github.com/HaonanWu1/vllm-ascend/tree/1989b04c04e6ec5cb8c2e394bc8ebd107422196a/csrc/moe/chunk_gated_delta_rule_compute_wy) 的 310P 实现。它支持 128 维 head，保留原有分块三角计算及数值敏感输入的 FP32 分支。公开 [#11941](https://github.com/vllm-project/vllm-ascend/pull/11941) 的当前版本限制为 64 维。[#13122](https://github.com/vllm-project/vllm-ascend/pull/13122) 支持 128 维，使用另一套低阶 Cube 实现。[#12607](https://github.com/vllm-project/vllm-ascend/pull/12607) 提交的是 A3 的整段 fused prefill。本目录只保留一个 310P AscendC kernel，调用改为直调，Matmul tiling 和 workspace 由独立 Torch binding 提供。

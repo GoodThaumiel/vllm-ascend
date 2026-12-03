@@ -15,11 +15,6 @@ ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend/_310p"
 
 class Prefill310DispatchTest(unittest.TestCase):
     def setUp(self):
-        self.envs = SimpleNamespace(
-            VLLM_ASCEND_310P_PREFILL_SELECTED_SOFTMAX=True,
-            VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO=True,
-            VLLM_ASCEND_310P_PREFILL_RMSNORM_PAD16=True,
-        )
         self.npu = SimpleNamespace(
             npu_rms_norm=Mock(
                 side_effect=lambda x, w, eps: (
@@ -41,7 +36,6 @@ class Prefill310DispatchTest(unittest.TestCase):
             "sys.modules",
             {
                 "torch_npu": self.npu,
-                "vllm_ascend": SimpleNamespace(envs=self.envs),
                 "vllm.forward_context": SimpleNamespace(
                     get_forward_context=lambda: self.context, is_forward_context_available=lambda: True
                 ),
@@ -121,9 +115,7 @@ class Prefill310DispatchTest(unittest.TestCase):
         self.assertEqual(select(ops, 128, 128, fp16, [0, 0, 64]), (v30_h, v30_o))
         self.assertEqual(select(ops, 128, 256, fp16, None), (v30_h, v30_o))
         self.assertEqual(select(ops, 128, 128, SimpleNamespace(dtype=torch.float32), None), (v30_h, v30_o))
-        with self.assertRaisesRegex(RuntimeError, "Rebuild"):
-            select(SimpleNamespace(chunk_gated_delta_rule_fwd_h=legacy_h), 128, 128, fp16, None)
-        self.envs.VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO = False
+        del ops.chunk_fwd_o
         self.assertEqual(select(ops, 128, 128, fp16, None), (v30_h, v30_o))
 
     def test_legacy_h_snapshot_decodes_nz_layout(self):

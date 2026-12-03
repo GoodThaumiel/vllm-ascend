@@ -24,8 +24,8 @@ from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend import envs as ascend_envs
 from vllm_ascend._310p.dflash_config import dflash_prefix_align_enabled
+from vllm_ascend._310p.operator_libraries import operators_registered
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
@@ -126,9 +126,19 @@ def npu_recurrent_gated_delta_rule_310(
         k = l2norm_310p(k)
 
     total_tokens = v.shape[1]
-    if use_grouped and total_tokens:
-        if g is None or num_accepted_tokens is None or ssm_state_indices.ndim != 2:
-            raise ValueError("310P grouped RGDR requires gate, previous acceptance and a per-row candidate slot table")
+    if (
+        use_grouped
+        and total_tokens
+        and g is not None
+        and num_accepted_tokens is not None
+        and ssm_state_indices.ndim == 2
+        and 1 <= ssm_state_indices.shape[1] <= 8
+        and q.shape[-2:] in ((8, 128), (16, 128))
+        and v.shape[-2:] == (2 * q.shape[-2], 128)
+        and state.dtype == torch.float16
+        and state.shape[1:] == (v.shape[-2], 128, 128)
+        and state.stride()[-3:] == (128 * 128, 128, 1)
+    ):
         cores, probe = grouped_rgdr_launch_config()
         probe_args = (probe,) if probe is not None else ()
         out = torch.empty_like(v, dtype=torch.float16, memory_format=torch.contiguous_format)
@@ -438,7 +448,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                         num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens[:num_spec],
                         use_qk_l2norm_in_kernel=True,
                         trace_layer=self.prefix,
-                        use_grouped=bool(ascend_envs.VLLM_ASCEND_310P_GROUPED_RGDR_LIBRARY),
+                        use_grouped=operators_registered("rgdr_v310_cube_fp16", "run_"),
                     )
             else:
                 core_attn_out_spec = None

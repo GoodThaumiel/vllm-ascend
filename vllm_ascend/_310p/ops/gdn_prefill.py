@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in 310P GDN prefill convolution and checkpoint writeback."""
+"""Optimized 310P GDN prefill convolution and checkpoint writeback."""
 
 from pathlib import Path
 
@@ -7,7 +7,7 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend import envs
+from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 from vllm_ascend._310p.ops.prefill_gmm import supports_device
 
 CONV_WIDTH = 4
@@ -20,23 +20,13 @@ BASE_NPU_FORMATS = (0, 2)  # NCHW and ND have no fractal packing.
 
 
 def load_prefill_conv_library() -> Path | None:
-    setting = envs.VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY
-    if not setting:
-        return None
-    library = Path(setting).expanduser()
-    if not library.is_absolute() or not library.is_file():
-        raise ValueError("VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY must be an absolute path to the built .so")
-    library = library.resolve()
-    torch.ops.load_library(str(library))
-    if not hasattr(torch.ops.prefill_310p_conv, "conv_tile32"):
-        raise RuntimeError(f"310P prefill Conv library did not register prefill_310p_conv.conv_tile32: {library}")
-    return library
+    return load_operator_library("libprefill_310p_conv.so", "prefill_310p_conv", "conv_tile32")
 
 
 def prefill_conv(x, weight, state, offsets, slots, has_state):
     """Dispatch the tiled width-four SiLU convolution for packed prefill rows."""
     if (
-        not envs.VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY
+        not operators_registered("prefill_310p_conv", "conv_tile32")
         or not supports_device(x.device)
         or x.ndim != 2
         or not 0 < x.shape[0] <= CONV_MAX_TOKENS
@@ -77,7 +67,6 @@ def prefill_conv(x, weight, state, offsets, slots, has_state):
 def store_prefill_checkpoint(state, slots, checkpoint, *, allow_index_copy):
     if (
         allow_index_copy
-        and envs.VLLM_ASCEND_310P_PREFILL_GDN_CKPT_INDEX_COPY
         and supports_device(state.device)
         and state.ndim == 4
         and state.dtype == torch.float16

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in 310P3 W8A8 prefill GMM dispatch."""
+"""Optimized 310P3 W8A8 prefill GMM dispatch."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -8,7 +8,7 @@ import torch
 import torch_npu
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
-from vllm_ascend import envs
+from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 
 EXPERTS = 256
 TOP_K = 8
@@ -58,20 +58,16 @@ def supports_weights(weight: torch.Tensor, scale: torch.Tensor, *, k: int, n: in
     )
 
 
-@lru_cache(maxsize=1)
-def load_library(path: str):
-    torch.ops.load_library(str(Path(path).resolve(strict=True)))
-    ops = torch.ops.replayssm_310p_prefill_gmm
-    if not hasattr(ops, "gmm1") or not hasattr(ops, "gmm2"):
-        raise RuntimeError(f"310P prefill GMM operators were not registered by {path}")
-    return ops
+def load_prefill_gmm_library() -> Path | None:
+    return load_operator_library("libreplayssm_310p_prefill_gmm_torch.so", "replayssm_310p_prefill_gmm", "gmm1", "gmm2")
+
+
+def prefill_gmm_available() -> bool:
+    return operators_registered("replayssm_310p_prefill_gmm", "gmm1", "gmm2")
 
 
 def prefill_gmm_ops():
-    path = envs.VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY
-    if not path:
-        raise RuntimeError("Set VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY to the built Torch library")
-    return load_library(path)
+    return torch.ops.replayssm_310p_prefill_gmm
 
 
 def source_tokens_by_sorted_row(expanded_row_idx: torch.Tensor) -> torch.Tensor:

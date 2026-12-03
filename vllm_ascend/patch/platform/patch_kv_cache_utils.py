@@ -612,8 +612,7 @@ def _get_dflash_bucket_kv_cache_groups(
         return shared_groups
     if dflash_prefix_align_enabled(spec, vllm_config.cache_config):
         raise ValueError(
-            "310P DFlash prefix caching requires aligned target, draft and GDN pages "
-            "with VLLM_ASCEND_310P_DFLASH_SHARED_KV=1."
+            "310P DFlash prefix caching requires aligned shared target, draft and GDN pages."
         )
     common_page_size = max(layer_spec.page_size_bytes for layer_spec in kv_cache_spec.values())
     # The runner may already have padded target attention to the Mamba page.

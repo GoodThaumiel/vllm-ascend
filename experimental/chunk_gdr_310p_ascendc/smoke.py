@@ -4,7 +4,6 @@
 import argparse
 import json
 import math
-import os
 import sys
 from functools import partial
 from unittest.mock import patch
@@ -12,7 +11,6 @@ from unittest.mock import patch
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend import envs
 from vllm_ascend._310p.ops.compute_wy import load_compute_wy_library
 from vllm_ascend._310p.ops.fla import chunk_gated_delta_rule as chunk
 from vllm_ascend.utils import enable_custom_op
@@ -220,24 +218,22 @@ def check_chunk(device: torch.device) -> None:
         report_chunk_comparison("candidate_ascendc_vs_cpu_chunk", lengths, actual, golden),
         report_chunk_comparison("candidate_cpu_wy_vs_cpu_chunk", lengths, cpu_wy, golden),
     ]
-    if envs.VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO or envs.VLLM_ASCEND_310P_PREFILL_RMSNORM_PAD16:
-        with patch.dict(
-            os.environ,
-            {
-                "VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO": "0",
-                "VLLM_ASCEND_310P_PREFILL_RMSNORM_PAD16": "0",
-            },
-        ):
-            baseline = run_chunk(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill, tensors, kwargs)
-            baseline_cpu_wy = run_chunk(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu, tensors, kwargs)
-        checks.extend(
-            (
-                report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline),
-                report_chunk_comparison("v30_baseline_ascendc_vs_same_ho_cpu_wy", lengths, baseline, baseline_cpu_wy),
-                report_chunk_comparison("v30_baseline_ascendc_vs_cpu_chunk", lengths, baseline, golden),
-                report_chunk_comparison("v30_baseline_cpu_wy_vs_cpu_chunk", lengths, baseline_cpu_wy, golden),
-            )
+    with (
+        patch.object(
+            chunk, "_select_chunk_ho_ops", lambda ops, *_: (ops.chunk_gated_delta_rule_fwd_h_vllm, ops.chunk_fwd_o_vllm)
+        ),
+        patch.object(chunk, "_maybe_l2norm", lambda x, enabled: chunk.l2norm_310p(x) if enabled else x),
+    ):
+        baseline = run_chunk(f"{case} v30 baseline AscendC WY", chunk.compute_wy_for_prefill, tensors, kwargs)
+        baseline_cpu_wy = run_chunk(f"{case} v30 baseline CPU Torch WY", compute_wy_on_cpu, tensors, kwargs)
+    checks.extend(
+        (
+            report_chunk_comparison("candidate_vs_v30_baseline_ascendc_wy", lengths, actual, baseline),
+            report_chunk_comparison("v30_baseline_ascendc_vs_same_ho_cpu_wy", lengths, baseline, baseline_cpu_wy),
+            report_chunk_comparison("v30_baseline_ascendc_vs_cpu_chunk", lengths, baseline, golden),
+            report_chunk_comparison("v30_baseline_cpu_wy_vs_cpu_chunk", lengths, baseline_cpu_wy, golden),
         )
+    )
     if not all(checks):
         raise AssertionError("chunk GDN comparison failed; see per-stage and per-sequence JSON above")
 
@@ -256,7 +252,7 @@ def main():
     phase("startup", "load compute WY library")
     library = load_compute_wy_library()
     if library is None:
-        raise RuntimeError("Set VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY before running the smoke test")
+        raise RuntimeError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
     if args.stage != "chunk":
         check_wy(device)
     if args.stage != "wy":

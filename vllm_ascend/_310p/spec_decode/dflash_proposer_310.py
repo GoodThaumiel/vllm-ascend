@@ -25,6 +25,7 @@ from vllm_ascend._310p.dflash_config import (
     usable_decode_sizes,
     validate_packed_context,
 )
+from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 from vllm_ascend.ascend_forward_context import set_ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendMetadata
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
@@ -187,12 +188,16 @@ class AscendDFlashProposer310(AscendDflashProposer):
                     f"310P DFlash FULL_DECODE_ONLY needs a usable capture size divisible by {self.query_width}"
                 )
             logger.info("310P DFlash exact capture token sizes: %s", sorted(sizes))
-        if not hasattr(torch.ops.dflash_310p, "prepare_"):
+        if not operators_registered("dflash_310p", "prepare_"):
             root = Path(__file__).resolve().parents[3]
-            library = root / "experimental/dflash_310p_ascendc/build/libdflash_310p_torch.so"
-            if not library.is_file():
-                raise FileNotFoundError(f"Build the 310P DFlash Level 1 operator first: {library}")
-            torch.ops.load_library(str(library))
+            library = load_operator_library(
+                "libdflash_310p_torch.so",
+                "dflash_310p",
+                "prepare_",
+                fallback=root / "experimental/dflash_310p_ascendc/build/libdflash_310p_torch.so",
+            )
+            if library is None:
+                raise FileNotFoundError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
         self._context_capacity = (self.max_num_tokens + 7) // 8 * 8
         self._positions_in = torch.empty(self._context_capacity, dtype=torch.int32, device=self.device)
         self._context_out = torch.empty(

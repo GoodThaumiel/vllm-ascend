@@ -134,8 +134,7 @@ def test_dflash_private_pages_charge_backing_bytes_without_changing_cache_geomet
     assert get_310p_dflash_private_page_bytes(config, groups) is None
 
 
-def test_310p_dflash_grouping_reuses_slots_and_preserves_draft_attention(monkeypatch) -> None:
-    monkeypatch.setenv("VLLM_ASCEND_310P_DFLASH_SHARED_KV", "1")
+def test_310p_dflash_grouping_reuses_slots_and_preserves_draft_attention() -> None:
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=7),
         use_v2_model_runner=False,
@@ -213,12 +212,12 @@ def test_310p_dflash_grouping_reuses_slots_and_preserves_draft_attention(monkeyp
         name: replace(spec, block_size=640) if isinstance(spec, MambaSpec) else spec for name, spec in specs.items()
     }
     assert make_dflash_shared_kv_groups(config, unaligned_specs) is None
-    monkeypatch.setenv("VLLM_ASCEND_310P_DFLASH_SHARED_KV", "0")
+    config.parallel_config.tensor_parallel_size = 1
     assert make_dflash_shared_kv_groups(config, specs) is None
     assert dflash_shared_kv_layout(config, groups) is None
 
 
-@pytest.mark.parametrize("mode, expected_blocks", [("physical", 6), ("v24", 10), ("explicit", 6)])
+@pytest.mark.parametrize("mode, expected_blocks", [("physical", 6), ("auto", 10), ("explicit", 6)])
 def test_310p_dflash_worker_advertises_the_correct_number_of_blocks(monkeypatch, mode, expected_blocks) -> None:
     from vllm_ascend._310p import worker_310p
 

@@ -1,5 +1,7 @@
 # 310P DFlash MRv1 · L2A / L2B 服务验证
 
+> 当前 310P3 镜像的构建与默认启动方式见 [收束镜像](IMAGE.md)。 §1–10 保留早期消融记录，其中的优化环境变量适用于当时的提交。
+
 硬件为 Ascend310P3，两张空闲卡，CANN 9.2.1，vLLM / vLLM-Ascend 0.30.0。复用通过 LEVEL1 的 `experimental/dflash_310p_ascendc/build/libdflash_310p_torch.so`。本轮 Python-only，已有该库时无需重新编译 AscendC 或 vLLM-Ascend。
 
 使用现有 35B-A3B W8A8 target 及对应版本的 DFlash 权重。确认 3.5 或 3.6 配对、记录两个 checkpoint 的配置和 revision。首轮只测文本、TP2/DP1/PP1、FP16、greedy、K=7、原生 RGDR。关闭 async scheduling、prefix caching、grouped RGDR 和 ReplaySSM。
@@ -242,8 +244,6 @@ export VLLM_USE_V2_MODEL_RUNNER=0
 将启动参数中的 `--no-enable-prefix-caching --mamba-cache-mode none` 替换为以下选项，保留已有的 prefill 优化开关及 capture sizes。服务采用本地 KV 池，使用默认 hash 配置。
 
 ```bash
-export VLLM_USE_V2_MODEL_RUNNER=0
-export VLLM_ASCEND_310P_DFLASH_SHARED_KV=1
 # Add to the existing serving command:
 # --enable-prefix-caching --mamba-cache-mode align --enable-chunked-prefill
 # --enable-prompt-tokens-details --max-model-len 4096

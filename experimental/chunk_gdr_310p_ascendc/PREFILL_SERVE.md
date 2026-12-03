@@ -1,5 +1,7 @@
 # Ascend310P3 GDN prefill 上机清单
 
+> 当前 310P3 镜像的构建与默认启动方式见 [收束镜像](../dflash_310p_ascendc/IMAGE.md)。 下文的服务环境变量属于早期消融记录，可在提交 `1f172c0` 上复现。
+
 使用 Qwen3.6-35B-A3B W8A8、Ascend310P3 ×2、vLLM/vLLM-Ascend 0.30.0、CANN 9.2.1、torch_npu 2.10.0.post7、MRv1、TP2。沿用已通过的 DFlash K、显式 KV 预算和 capture sizes。用 `max-num-batched-tokens=4096` 跑同一组 2k/400 请求。各轮保持现有 GMM1/GMM2、TopK、RMSNorm、legacy H/O 和 RGDR 配置一致，关闭 prefix cache，使用 `--mamba-cache-mode none`。
 
 ## 构建和单算子

@@ -18,7 +18,6 @@ import torch
 import torch_npu
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
-from vllm_ascend import envs
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
 
@@ -62,8 +61,7 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
         router_logits = router_logits.to(torch.float16)
 
         if (
-            envs.VLLM_ASCEND_310P_PREFILL_SELECTED_SOFTMAX
-            and self.renormalize
+            self.renormalize
             and router_logits.ndim == 2
             and (router_logits.shape[-1], self.top_k) == self.SELECTED_SOFTMAX_GEOMETRY
             and _has_target_prefill()

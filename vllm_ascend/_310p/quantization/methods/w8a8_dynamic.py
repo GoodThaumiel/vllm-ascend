@@ -23,12 +23,12 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_rank
 from vllm.logger import logger
 
-from vllm_ascend import envs
 from vllm_ascend._310p.fused_moe.token_dispatcher import TokenDispatcherWithAllGather310
 from vllm_ascend._310p.ops.prefill_gmm import (
     EXPERTS,
     GMM1_MIN_PREFILL_TOKENS,
     TOP_K,
+    prefill_gmm_available,
     prefill_gmm_ops,
     supports_device,
     supports_rows,
@@ -115,7 +115,7 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         moe_comm_method = _EXTRA_CTX.moe_comm_method
         activation = getattr(layer, "activation", "silu")
         prequantize_gmm1 = (
-            envs.VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT
+            prefill_gmm_available()
             and self.prefill_gmm_tp2
             and isinstance(moe_comm_method.token_dispatcher, TokenDispatcherWithAllGather310)
             and self.supports_fused_activation(activation)
@@ -139,8 +139,6 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
             and target_prefill()
             and supports_weights(layer.w13_weight, layer.w13_weight_scale, k=2048, n=512)
         )
-        if prequantize_gmm1:
-            prefill_gmm_ops()
 
         final_hidden_states = moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
@@ -202,7 +200,7 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         x = mlp_compute_input.hidden_states
         group_list = self._get_group_list(mlp_compute_input)
         token_scale = mlp_compute_input.dynamic_scale
-        if token_scale is not None and x.dtype == torch.int8 and envs.VLLM_ASCEND_310P_PREFILL_GMM1_PREQUANT:
+        if token_scale is not None and x.dtype == torch.int8 and prefill_gmm_available():
             logger.info_once(
                 "310P prefill GMM1 prequant/epi8 active on TP rank %d",
                 get_tensor_model_parallel_rank(),
@@ -223,7 +221,7 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(layer)
         group_list = self._get_group_list(mlp_compute_input)
         if (
-            envs.VLLM_ASCEND_310P_PREFILL_GMM2_EPI16
+            prefill_gmm_available()
             and self.prefill_gmm_tp2
             and mlp_compute_input.lora_context is None
             and layer.ascend_expert_map is None

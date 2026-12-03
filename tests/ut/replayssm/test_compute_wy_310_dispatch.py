@@ -13,29 +13,31 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class ComputeWy310DispatchTest(unittest.TestCase):
     def setUp(self):
-        self.envs = SimpleNamespace(VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY=None)
-        logger = SimpleNamespace(logger=Mock())
-        with patch.dict("sys.modules", {"vllm.logger": logger, "vllm_ascend": SimpleNamespace(envs=self.envs)}):
+        bundle = run_path(str(ROOT / "vllm_ascend/_310p/operator_libraries.py"))
+        self.bundle = bundle["load_operator_library"].__globals__
+        with patch.dict(
+            "sys.modules",
+            {
+                "vllm.logger": SimpleNamespace(logger=Mock()),
+                "vllm_ascend._310p.operator_libraries": SimpleNamespace(**bundle),
+            },
+        ):
             self.api = run_path(str(ROOT / "vllm_ascend/_310p/ops/compute_wy.py"))
 
-    def test_opt_in_library_must_register_the_expected_operator(self):
+    def test_library_is_discovered_and_checked_without_environment_variables(self):
         load = self.api["load_compute_wy_library"]
-        self.assertIsNone(load())
-        self.envs.VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY = "relative.so"
-        with self.assertRaisesRegex(ValueError, "absolute path"):
-            load()
-        with TemporaryDirectory() as directory:
-            library = Path(directory) / "compute_wy.so"
+        with TemporaryDirectory() as directory, patch.dict(self.bundle, BUNDLE=Path(directory)):
+            self.assertIsNone(load())
+            library = Path(directory) / "libreplayssm_310p_compute_wy.so"
             library.touch()
             loader = Mock()
             ops = SimpleNamespace(load_library=loader, replayssm_310p_compute_wy=SimpleNamespace())
             with patch.object(torch, "ops", ops):
-                self.envs.VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY = str(library)
                 with self.assertRaisesRegex(RuntimeError, "did not register"):
                     load()
                 ops.replayssm_310p_compute_wy.prepare = Mock()
-                self.assertEqual(load(), library.resolve())
-                loader.assert_called_with(str(library.resolve()))
+                self.assertEqual(load(), library)
+                loader.assert_called_once_with(str(library))
 
     def test_dispatches_production_prefill_shape_and_preserves_fallback(self):
         def tensor(shape, dtype=torch.float16):
@@ -47,10 +49,11 @@ class ComputeWy310DispatchTest(unittest.TestCase):
         beta = tensor((1, 8192, 16))
         dispatch = self.api["compute_wy_for_prefill"]
         op = Mock()
-        with patch.object(torch, "ops", SimpleNamespace(replayssm_310p_compute_wy=SimpleNamespace(prepare=op))):
+        ops = SimpleNamespace(replayssm_310p_compute_wy=SimpleNamespace())
+        with patch.object(torch, "ops", ops):
             self.assertIsNone(dispatch(q, q, v, g, beta, 64))
             op.assert_not_called()
-            self.envs.VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY = "/compute_wy.so"
+            ops.replayssm_310p_compute_wy.prepare = op
             self.assertIs(dispatch(q, q, v, g, beta, 64), op.return_value)
             op.assert_called_once_with(
                 q.contiguous.return_value,

@@ -12,16 +12,13 @@ OPS = Path(__file__).resolve().parents[3] / "vllm_ascend/_310p/ops/gdn_prefill.p
 
 class Prefill310GDNTest(unittest.TestCase):
     def setUp(self):
-        self.env = SimpleNamespace(
-            VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY="/build/conv.so",
-            VLLM_ASCEND_310P_PREFILL_GDN_CKPT_INDEX_COPY=True,
-        )
+        bundle = run_path(str(OPS.parents[1] / "operator_libraries.py"))
         with patch.dict(
             "sys.modules",
             {
                 "torch_npu": SimpleNamespace(get_npu_format=lambda _: 2),
                 "vllm.logger": SimpleNamespace(logger=Mock()),
-                "vllm_ascend": SimpleNamespace(envs=self.env),
+                "vllm_ascend._310p.operator_libraries": SimpleNamespace(**bundle),
                 "vllm_ascend._310p.ops.prefill_gmm": SimpleNamespace(supports_device=lambda _: True),
             },
         ):
@@ -51,9 +48,9 @@ class Prefill310GDNTest(unittest.TestCase):
 
     def test_conv_falls_back_for_unhandled_metadata_and_state(self):
         x, weight, state, offsets, slots, warm = self.conv_args()
-        self.assertIsNone(self.ops["prefill_conv"](x, weight, state, offsets, slots.long(), warm))
-        self.assertIsNone(self.ops["prefill_conv"](x, weight, state[::2], offsets, slots, warm))
-        self.env.VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY = None
+        with patch.object(torch.ops, "prefill_310p_conv", SimpleNamespace(conv_tile32=Mock())):
+            self.assertIsNone(self.ops["prefill_conv"](x, weight, state, offsets, slots.long(), warm))
+            self.assertIsNone(self.ops["prefill_conv"](x, weight, state[::2], offsets, slots, warm))
         self.assertIsNone(self.ops["prefill_conv"](x, weight, state, offsets, slots, warm))
 
     def test_checkpoint_write_preserves_other_backing_pages(self):

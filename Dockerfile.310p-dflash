@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# The base supplies vLLM 0.30, its editable vLLM-Ascend checkout and stock 310P ACLNN ops.
+ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.30.0-310p
+FROM ${BASE_IMAGE}
+
+ARG CANN_HOME=/usr/local/Ascend/cann-9.2.1
+ARG OP_BUILD_JOBS=1
+
+WORKDIR /vllm-workspace/vllm-ascend
+COPY vllm_ascend/ vllm_ascend/
+COPY experimental/dflash_310p_ascendc/ experimental/dflash_310p_ascendc/
+COPY experimental/rgdr_v310_ablation/ experimental/rgdr_v310_ablation/
+COPY experimental/chunk_gdr_310p_ascendc/ experimental/chunk_gdr_310p_ascendc/
+COPY experimental/gmm_310p_ascendc/ experimental/gmm_310p_ascendc/
+COPY scripts/build_310p_dflash_ops.sh scripts/build_310p_dflash_ops.sh
+COPY scripts/replayssm/validate_sd_serve.py scripts/replayssm/validate_sd_serve.py
+
+RUN bash scripts/build_310p_dflash_ops.sh "${CANN_HOME}" "${OP_BUILD_JOBS}"

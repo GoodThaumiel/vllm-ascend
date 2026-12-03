@@ -20,7 +20,6 @@ from __future__ import annotations
 import math
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
-from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -53,6 +52,8 @@ from vllm_ascend._310p.dflash_kv_layout import dflash_blocks_per_request, dflash
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_dflash_private_page_bytes, get_310p_shared_cache_slots
 from vllm_ascend._310p.npu_input_batch import NPUInputBatch310 as NPUInputBatch
+from vllm_ascend._310p.operator_libraries import load_operator_library
+from vllm_ascend._310p.ops.prefill_gmm import supports_device
 from vllm_ascend._310p.ops.replayssm_sd import (
     COMPACT_TILE_V,
     CORES,
@@ -113,32 +114,24 @@ class NPUModelRunner310(NPUModelRunner):
         )
         self._dflash_trace_step = 0
         self._dflash_reported_replays: set[int] = set()
-        grouped_library = ascend_envs.VLLM_ASCEND_310P_GROUPED_RGDR_LIBRARY
-        if grouped_library:
-            if (
-                self._replayssm_sd_ring_slots is not None
-                or self.cache_config.use_replayssm
-                or ascend_envs.VLLM_ASCEND_REPLAYSSM_310_TRACE_CONFIG
-            ):
-                raise ValueError("310P grouped RGDR uses the native cache lifecycle. Disable ReplaySSM and trace.")
-            if (
-                self.speculative_config is None
-                or self.speculative_config.method not in ("mtp", "dflash")
-                or not 1 <= self.num_spec_tokens <= 7
-                or self.parallel_config.tensor_parallel_size != 2
-                or (
-                    self.cache_config.mamba_cache_mode != "none"
-                    and not dflash_prefix_align_enabled(self.speculative_config, self.cache_config)
-                )
-            ):
-                raise ValueError(
-                    "310P grouped RGDR requires TP2 and MTP or DFlash with K=1–7. "
-                    "Use --mamba-cache-mode none, or align with DFlash prefix caching."
-                )
-            library = Path(grouped_library).expanduser()
-            if not library.is_absolute() or not library.is_file():
-                raise ValueError("VLLM_ASCEND_310P_GROUPED_RGDR_LIBRARY must be an absolute path to the built .so")
-            torch.ops.load_library(str(library))
+        spec = self.speculative_config
+        grouped_library = None
+        if (
+            spec is not None
+            and spec.method in ("mtp", "dflash")
+            and 1 <= self.num_spec_tokens <= 7
+            and self.parallel_config.tensor_parallel_size == 2
+            and self._replayssm_sd_ring_slots is None
+            and not self.cache_config.use_replayssm
+            and not ascend_envs.VLLM_ASCEND_REPLAYSSM_310_TRACE_CONFIG
+            and (
+                self.cache_config.mamba_cache_mode == "none"
+                or dflash_prefix_align_enabled(spec, self.cache_config)
+            )
+            and supports_device(self.device)
+        ):
+            grouped_library = load_operator_library("librgdr_v310_cube_fp16_torch.so", "rgdr_v310_cube_fp16", "run_")
+        if grouped_library is not None:
             cores, probe = grouped_rgdr_launch_config()
             method = self.speculative_config.method
             if method == "dflash" and probe is None:

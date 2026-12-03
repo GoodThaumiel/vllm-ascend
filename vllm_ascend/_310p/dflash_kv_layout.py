@@ -10,15 +10,13 @@ import torch
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
-from vllm_ascend import envs
 from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
 
 
 def dflash_shared_kv_enabled(config) -> bool:
     spec = config.speculative_config
     return (
-        envs.VLLM_ASCEND_310P_DFLASH_SHARED_KV
-        and spec is not None
+        spec is not None
         and spec.method == "dflash"
         and 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS
         and not config.use_v2_model_runner

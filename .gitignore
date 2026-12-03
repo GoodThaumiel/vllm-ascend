@@ -238,3 +238,6 @@ csrc/third_party/
 
 # local build cache
 .vllm_ascend/
+
+# 310P3 DFlash image operator bundle
+/vllm_ascend/_310p/_operator_libs/

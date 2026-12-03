@@ -12,7 +12,7 @@ import torch_npu
 
 from vllm_ascend._310p.ops.prefill_gmm import (
     dispatch_prequantized,
-    load_library,
+    prefill_gmm_ops,
     supports_device,
     supports_rows,
     supports_weights,
@@ -142,7 +142,8 @@ def main():
     torch.npu.set_compile_mode(jit_compile=False)
     if not supports_device(device):
         raise RuntimeError(f"Expected Ascend310P3, got {torch.npu.get_device_name(device)}")
-    ops = load_library(str(args.library))
+    torch.ops.load_library(str(args.library.resolve(strict=True)))
+    ops = prefill_gmm_ops()
     n, k = (512, 2048) if args.stage == "gmm1" else (2048, 256)
     report = {
         "status": "RUNNING",

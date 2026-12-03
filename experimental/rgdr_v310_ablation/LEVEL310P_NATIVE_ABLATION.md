@@ -1,5 +1,7 @@
 # Ascend310P3 native GDR: first on-board ablation
 
+> 当前 310P3 镜像的构建与默认启动方式见 [收束镜像](../dflash_310p_ascendc/IMAGE.md)。 下文的服务环境变量属于早期消融记录，可在提交 `1f172c0` 上复现。
+
 ## Environment and build
 
 - Branch: `replayssm-310`; use the exact commit shown by `git rev-parse HEAD`.

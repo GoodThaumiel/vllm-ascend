@@ -1,31 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Load the opt-in AscendC WY preparation used by 310P chunk GDN."""
+"""Load the AscendC WY preparation used by 310P chunk GDN."""
 
 from pathlib import Path
 
 import torch
 from vllm.logger import logger
 
-from vllm_ascend import envs
+from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 
 
 def load_compute_wy_library() -> Path | None:
-    setting = envs.VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY
-    if not setting:
-        return None
-    library = Path(setting).expanduser()
-    if not library.is_absolute() or not library.is_file():
-        raise ValueError("VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY must be an absolute path to the built .so")
-    library = library.resolve()
-    torch.ops.load_library(str(library))
-    if not hasattr(torch.ops.replayssm_310p_compute_wy, "prepare"):
-        raise RuntimeError(f"310P compute WY library did not register replayssm_310p_compute_wy.prepare: {library}")
-    return library
+    return load_operator_library("libreplayssm_310p_compute_wy.so", "replayssm_310p_compute_wy", "prepare")
 
 
 def compute_wy_for_prefill(q, k, v, g, beta, chunk_size):
     """Return BHTD kernel inputs for supported shapes, otherwise defer to Torch."""
-    if not envs.VLLM_ASCEND_310P_COMPUTE_WY_LIBRARY:
+    if not operators_registered("replayssm_310p_compute_wy", "prepare"):
         return None
     if (
         q.device.type != "npu"

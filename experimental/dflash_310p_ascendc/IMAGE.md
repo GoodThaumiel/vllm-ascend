@@ -1,0 +1,41 @@
+# 310P3 DFlash 收束镜像
+
+面向 vLLM 0.30、CANN 9.2.1、Ascend310P3、Qwen3.6-35B-A3B W8A8 TP2。
+镜像在原有 310P 基础镜像上更新 Python 路径并打包 AscendC 扩展。
+
+```bash
+docker build -f Dockerfile.310p-dflash -t replayssm-310p-dflash:0.30 .
+```
+
+使用其他含 CANN 9.2.1、vLLM 0.30 和原生 310P ACLNN 扩展的基础镜像时，
+加 `--build-arg BASE_IMAGE=<image>`。要求基础镜像的 editable
+vLLM-Ascend 安装指向 `/vllm-workspace/vllm-ascend`。已有同版本容器里
+更新源码后，也可直接执行 `bash scripts/build_310p_dflash_ops.sh` 完成一次构建。
+算子和依赖安装到 `vllm_ascend/_310p/_operator_libs`，运行时依赖从相邻
+`lib/` 解析。
+
+### 默认路径
+
+- DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。
+- GDN prefill 默认使用 paired WY、legacy H/O、Q/K RMSNorm pad16、tile32 Conv1d 和 checkpoint IndexCopy，
+  保留各路径的 dtype、布局和缓存写入检查。
+- 适配的 W8A8 prefill 使用 selected softmax、GMM1 prequant/epi8、GMM2 epi16。权重 scale 保持 FP32。
+- 兼容的 DFlash TP2 使用共享 KV backing 和 v24 自动定容。显式指定
+  `--kv-cache-memory-bytes` 时仍按物理字节规划。
+- 启用 prefix cache 时继续使用 GDN align 和 target/draft 的 768/384 管理页对齐。
+
+启动沿用验证过的 `vllm serve` 命令，删除旧的 `VLLM_ASCEND_310P_*` 优化开关、算子库路径及外置 `VLLM_DFLASH_KV_FIX`。MRv1 已是默认 runner，
+无需 `VLLM_USE_V2_MODEL_RUNNER=0`。保留模型、TP2、DFlash K、
+`--enable-prefix-caching --mamba-cache-mode align --enable-chunked-prefill`、
+`--no-async-scheduling`，以及已测的图尺寸和显存配置。服务使用 grouped RGDR
+与原生 GDN checkpoint 生命周期。独立 ReplaySSM SD Cube 候选沿用单算子入口，
+其共享前缀生命周期另行验收。
+
+### 验收
+
+启动日志应出现各 rank 的 grouped RGDR、paired WY、卷积和 GMM 库加载，
+以及 `310P DFlash shared KV budget` 的实际 `mode=v24`（自动预算时）。
+Profiler 中核对 prefill GMM1/GMM2、WY 和 decode grouped RGDR。
+用 3.6k/400 数据先发一次公共前缀 warmup，再按
+[LEVEL2 §11](LEVEL2.md#11-dflash--prefix-cache--mamba-align) 测 C52/C96，
+记录实际命中率、running、TTFT、TPOT、输出 tokens/s。

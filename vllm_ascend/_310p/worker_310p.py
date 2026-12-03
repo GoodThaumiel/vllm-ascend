@@ -25,12 +25,12 @@ from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.torch_utils import set_random_seed  # noqa: E402
 from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
 
-from vllm_ascend import envs
 from vllm_ascend._310p.dflash_kv_layout import dflash_shared_kv_layout
 from vllm_ascend._310p.kv_cache_sharing import get_310p_dflash_private_page_bytes, get_310p_shared_cache_slots
 from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
 from vllm_ascend._310p.ops.compute_wy import load_compute_wy_library
 from vllm_ascend._310p.ops.gdn_prefill import load_prefill_conv_library
+from vllm_ascend._310p.ops.prefill_gmm import load_prefill_gmm_library, supports_device
 from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
 from vllm_ascend.utils import is_rc_device
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
@@ -46,6 +46,8 @@ class NPUWorker310(NPUWorker):
                 planner_bytes = max(len(group.layer_names) * group.kv_cache_spec.page_size_bytes for group in groups)
                 # v24 charged one logical page per slot against its half-budget.
                 # The runner still allocates both backing families in either mode.
+                if mode == "auto":
+                    mode = "v24"
                 divisor = planner_bytes if mode == "v24" else layout.bytes_per_pool_block
                 num_blocks = available_memory // divisor
                 backing_bytes = num_blocks * layout.bytes_per_pool_block
@@ -62,8 +64,8 @@ class NPUWorker310(NPUWorker):
                     backing_bytes,
                 )
                 return num_blocks * planner_bytes
-            if mode == "v24":
-                raise ValueError("310P DFlash v24 KV budget requires the shared KV layout")
+            if mode == "auto":
+                mode = "physical"
             private_pages = get_310p_dflash_private_page_bytes(self.vllm_config, groups)
             if private_pages is not None:
                 logical_group_bytes = [len(group.layer_names) * group.kv_cache_spec.page_size_bytes for group in groups]
@@ -86,7 +88,7 @@ class NPUWorker310(NPUWorker):
             share_slots = get_310p_shared_cache_slots(groups, layout_resolver()) if groups else {}
         else:
             share_slots = {}
-        if mode != "physical":
+        if mode not in ("auto", "physical"):
             raise ValueError(f"310P DFlash KV budget mode {mode!r} requires a supported MRv1 DFlash cache layout")
         if share_slots:
             # Both 310P runners alias compatible Mamba groups at each slot,
@@ -110,10 +112,14 @@ class NPUWorker310(NPUWorker):
     def init_device(self):
         self.device = self._init_device()
         torch_npu.npu.set_compile_mode(jit_compile=False)
-        if (compute_wy_library := load_compute_wy_library()) is not None:
-            logger.info("310P AscendC compute WY enabled rank=%d library=%s", self.rank, compute_wy_library)
-        if (prefill_conv_library := load_prefill_conv_library()) is not None:
-            logger.info("310P tiled prefill Conv1d enabled rank=%d library=%s", self.rank, prefill_conv_library)
+        if supports_device(self.device):
+            for name, load in (
+                ("AscendC compute WY", load_compute_wy_library),
+                ("tiled prefill Conv1d", load_prefill_conv_library),
+                ("prefill GMM1/GMM2", load_prefill_gmm_library),
+            ):
+                if (library := load()) is not None:
+                    logger.info("310P %s enabled rank=%d library=%s", name, self.rank, library)
 
         init_workspace_manager(self.device, num_ubatches=1)
         self.model_runner = self._create_model_runner()
@@ -210,8 +216,8 @@ class NPUWorker310(NPUWorker):
                     )
                 mode = "explicit"
                 input_budget = explicit_bytes
-            elif envs.VLLM_ASCEND_310P_DFLASH_V24_KV_BUDGET:
-                mode = "v24"
+            else:
+                mode = "auto"
             logger.info(
                 "310P DFlash KV memory after profiling: mode=%s requested_bytes=%d remaining_bytes=%d free_bytes=%d",
                 mode,

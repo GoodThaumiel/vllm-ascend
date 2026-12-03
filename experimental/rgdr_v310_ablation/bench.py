@@ -376,7 +376,12 @@ def main() -> None:
     try:
         import torch_npu
 
-        report["source_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        try:
+            report["source_commit"] = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            report["source_commit"] = None
         for package in ("torch", "torch-npu", "vllm", "vllm-ascend"):
             try:
                 report[package] = importlib.metadata.version(package)

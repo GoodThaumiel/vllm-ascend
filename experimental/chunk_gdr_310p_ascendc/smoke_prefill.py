@@ -20,7 +20,7 @@ def check_conv(device):
     if not enable_custom_op():
         raise RuntimeError("The installed native 310P Conv1d operator is required")
     if load_prefill_conv_library() is None:
-        raise RuntimeError("Set VLLM_ASCEND_310P_PREFILL_CONV_LIBRARY")
+        raise RuntimeError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
     channels, history = 4096, 10
     for lengths in ((1, 2, 3, 33), (111, 497, 1040, 2353), (1999, 2002), (2048, 2048)):
         batch = len(lengths)

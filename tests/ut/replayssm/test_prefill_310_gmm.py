@@ -13,13 +13,13 @@ ROOT = Path(__file__).resolve().parents[3]
 class Prefill310GmmTest(unittest.TestCase):
     def setUp(self):
         self.context = SimpleNamespace(attn_metadata={"layer": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
-        self.envs = SimpleNamespace(VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY=None)
+        bundle = run_path(str(ROOT / "vllm_ascend/_310p/operator_libraries.py"))
         self.npu = SimpleNamespace(npu_dynamic_quant=Mock(), npu_moe_init_routing_v2=Mock())
         with patch.dict(
             "sys.modules",
             {
                 "torch_npu": self.npu,
-                "vllm_ascend": SimpleNamespace(envs=self.envs),
+                "vllm_ascend._310p.operator_libraries": SimpleNamespace(**bundle),
                 "vllm.forward_context": SimpleNamespace(
                     get_forward_context=lambda: self.context, is_forward_context_available=lambda: True
                 ),
@@ -62,7 +62,7 @@ class Prefill310GmmTest(unittest.TestCase):
                 ):
                     self.assertEqual(self.ops["target_prefill"](), expected)
 
-    def test_rows_and_library_path(self):
+    def test_rows_and_operator_registration(self):
         for rows, expected in (
             (1016, False),
             (1024, True),
@@ -73,5 +73,9 @@ class Prefill310GmmTest(unittest.TestCase):
         ):
             with self.subTest(rows=rows):
                 self.assertEqual(self.ops["supports_rows"](rows), expected)
-        with self.assertRaisesRegex(RuntimeError, "VLLM_ASCEND_310P_PREFILL_GMM_LIBRARY"):
-            self.ops["prefill_gmm_ops"]()
+        ops = SimpleNamespace(gmm1=Mock())
+        with patch.object(torch.ops, "replayssm_310p_prefill_gmm", ops):
+            self.assertFalse(self.ops["prefill_gmm_available"]())
+            ops.gmm2 = Mock()
+            self.assertTrue(self.ops["prefill_gmm_available"]())
+            self.assertIs(self.ops["prefill_gmm_ops"](), ops)

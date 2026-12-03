@@ -1,5 +1,7 @@
 # Ascend310P3 W8A8 prefill GMM 上机清单
 
+> 当前 310P3 镜像的构建与默认启动方式见 [收束镜像](../dflash_310p_ascendc/IMAGE.md)。 下文的服务环境变量属于早期消融记录，可在提交 `1f172c0` 上复现。
+
 场景为 vLLM / vLLM-Ascend 0.30.0、CANN 9.2.1、torch_npu 2.10.0.post7、Ascend310P3 ×2、Qwen3.6-35B-A3B W8A8 TP2、DFlash K7、2k 输入 / 400 输出。两种 GMM 分别开关，权重 scale 均为 FP32。
 
 | 环境变量 | 缺省值 | 路径 |
