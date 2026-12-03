@@ -1125,3 +1125,49 @@ torch_npu 2.10.0.post7 上按 A/B/B/A 执行，每档预热 4 次、计时 16 �
 | 3 | skewed | 72.657 | 59.999 | 17.42% |
 | 10 | balanced | 78.566 | 62.341 | 20.65% |
 | 10 | skewed | 77.364 | 61.453 | 20.57% |
+
+## 26. Target SplitFuse 的 query 分段
+
+保留 compressed v2 和 64-token KV 物理页。一个长 query 被描述成
+若干个最多 64-token 的逻辑段。每段重复引用原请求的 block table
+行，设备端 context 长度减去该段之后的 query 行数。ATB 的右对齐
+causal mask 因此仍对应原 token 的绝对位置。Q/K/V 和输出都沿用原
+存储、原顺序。构建完成的描述只在当前 eager forward 内复用。
+
+`additional_config.prefill_splitfuse_query_split` 默认关闭。候选只在
+310P3、compressed FP16、8Q/1KV、head dim256、64-token 物理页的
+target causal prefill 或混合批次生效。真实 query 数需在 4096–8192，
+对需要切的请求要求 cached prefix 按 64 对齐。8-token verify 行
+原样保留。draft、纯 verify、纯 decode、capture 或不满足约束的批次
+使用已有分派。该改动无需新算子库。
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.bench_target_attention \
+  --mask compressed --page 64 --dispatch \
+  --cases prefix4096 prefix6144 prefix8192 ragged8192 mixed8192 mixed52_8192 \
+  --warmup 4 --repeats 16 --output "$RESULTS/target-splitfuse-dispatch.json"
+```
+
+先在单 rank 模拟 4096/6144/8192 输入，对照独立 FP32 CPU attention
+抽查各请求，同时将新旧完整输出逐位比对。`cold` 每次重建分段描述，
+`warm` 模拟同一次 forward 内后续的 attention 层。生产 A/B 候选将
+`{"prefill_splitfuse_query_split":true}` 合并进原 `additional_config`，
+正式计时 JSON 在 `--metadata` 记录两边的 `prefill_splitfuse_query_split=0/1`。
+
+首轮在 Ascend310P3、CANN 9.2.1、torch_npu 2.10.0.post7 上遍历
+64/128/256/512/1024 的 query 段长。三种 8192 形状均逐位相等，
+64 段的算子 Event p50 最低。原生入口模测中，以下为该方案的设备
+Event p50，单位 ms，另含 6144 与 4 prefill + 48 verify 的用例。
+
+| 用例 | 原生 | 同 forward 复用分段 | 每次重建分段 |
+| --- | ---: | ---: | ---: |
+| 6144 | 19.778 | 17.304 | 17.944 |
+| 8192 均匀 | 30.182 | 25.427 | 26.038 |
+| 8192 不均匀 | 33.735 | 25.637 | 26.287 |
+| 8192 混合 4+4 | 30.612 | 25.214 | 25.839 |
+| 8192 混合 4+48 | 38.727 | 29.695 | 30.413 |
+
+首次未对齐前缀诊断中，原生 compressed v2 与数学参考相差最高约
+0.004，强制分段也改变了部分原生输出。生产守卫保留该输入的原生
+行为。该证据来自单 rank 算子入口，真实 TP2 forward 的命中率与
+端到端变化仍须按第 8、21 节核对。

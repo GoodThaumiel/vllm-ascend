@@ -9,13 +9,19 @@ from functools import partial
 from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch_npu
+from vllm.forward_context import override_forward_context
 
 from experimental.gmm_310p_ascendc.bench_moe_chain import measure
+from vllm_ascend._310p.attention import attention_v1
 from vllm_ascend._310p.attention.attention_mask import AttentionMaskBuilder310, is_compressed_mask_supported
 from vllm_ascend._310p.attention.attention_v1 import MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION
+from vllm_ascend._310p.attention.metadata_builder import set_query_lens_cpu
+from vllm_ascend._310p.attention.splitfuse_prefill import make_query_schedule
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 QUERY_HEADS = 8
@@ -23,9 +29,19 @@ HEAD_DIM = 256
 CASES = {
     "boundary": ((17, 33, 8), (1553, 1569, 1733)),
     "prefix8192": ((2064, 2064, 2064, 2000), (3600, 3600, 3600, 3536)),
+    "ragged8192": ((2496, 1952, 1312, 992, 768, 672), (4032, 3488, 2848, 2528, 2304, 2208)),
+    "offset4096": ((1552, 1256, 1288), (3163, 3453, 3035)),
+    "prefix4096": ((1552, 1256, 1288), (3088, 2792, 2824)),
+    "offset_aligned_q4096": ((1552, 1264, 1280), (3163, 3461, 3027)),
+    "prefix6144": ((1536, 1472, 1536, 1600), (3072, 3008, 3072, 3136)),
+    "odd8192": ((2049, 2055, 2061, 2027), (3585, 3591, 3597, 3563)),
     "mixed8192": (
         (2064, 2000, 2048, 2048, 8, 8, 8, 8),
         (3600, 3536, 3584, 3584, 3601, 3701, 3801, 3901),
+    ),
+    "mixed52_8192": (
+        (2016, 1952, 1912, 1928) + (8,) * 48,
+        (3552, 3488, 3448, 3464) + tuple(3500 + i for i in range(48)),
     ),
 }
 
@@ -126,16 +142,12 @@ def run(args, report):
             prepare_mask = partial(AttentionMaskBuilder310.get_splitfuse_mask, metadata, device)
             options = {}
         mask = prepare_mask()
-
-        forward = partial(
+        attention = partial(
             op,
             query=query,
             key_cache=keys,
             value_cache=values,
             mask=mask,
-            block_table=table,
-            seq_len=query_lens,
-            context_lens=seq_lens,
             num_kv_heads=1,
             num_heads=QUERY_HEADS,
             scale_value=scale,
@@ -143,12 +155,19 @@ def run(args, report):
             **options,
         )
 
-        forward()
+        native = partial(attention, block_table=table, seq_len=query_lens, context_lens=seq_lens)
+        native()
         actual = output.cpu()
         if not bool(torch.isfinite(actual).all()):
             raise AssertionError("SplitFuse left nonfinite values in its output")
-        max_abs = check_output(actual, query_cpu, starts, contexts, logical_kv, scale)
-        del actual
+        reference_error = None
+        max_abs = None
+        try:
+            max_abs = check_output(actual, query_cpu, starts, contexts, logical_kv, scale)
+        except AssertionError as error:
+            if not args.diagnose_reference:
+                raise
+            reference_error = str(error)
         case = {
             "case": name,
             "query_lens": lengths,
@@ -159,13 +178,105 @@ def run(args, report):
             "mask_format": torch_npu.get_npu_format(mask),
             "mask_bytes": mask.numel() * mask.element_size(),
             "max_sample_abs_error": max_abs,
-            **measure(forward, args.warmup, args.repeats),
+            **measure(native, args.warmup, args.repeats),
         }
         if args.measure_mask_build:
             case["mask_build"] = measure(prepare_mask, args.warmup, args.repeats)
+        if reference_error is not None:
+            case["reference_error"] = reference_error
+        if args.split_query:
+            case["splits"] = []
+            for chunk in args.split_query:
+                split = measure_split(chunk, query_lens, seq_lens, table, attention, output, actual, args)
+                case["splits"].append(split)
+                print(json.dumps({"case": name, **split}), flush=True)
+        if args.dispatch:
+            case["dispatch"] = measure_dispatch(query, keys, values, query_lens, seq_lens, table, output, actual, args)
         report["cases"].append(case)
         print(json.dumps(case), flush=True)
-    report["status"] = "PASSED"
+    report["status"] = "FAILED" if any("reference_error" in case for case in report["cases"]) else "PASSED"
+
+
+def measure_split(chunk, query_lens, seq_lens, table, attention, output, reference, args):
+    def prepare():
+        return make_query_schedule(query_lens.tolist(), seq_lens, table, chunk)
+
+    q, c, pages = prepare()
+    split_attention = partial(attention, block_table=pages, seq_len=q, context_lens=c)
+    output.fill_(float("nan"))
+    split_attention()
+    observed = output.cpu()
+    torch.testing.assert_close(observed, reference, rtol=0.01, atol=0.002)
+    return {
+        "chunk": chunk,
+        "segments": q.numel(),
+        "exact_mismatches": (observed.view(torch.int16) != reference.view(torch.int16)).count_nonzero().item(),
+        "max_abs_vs_unsplit": (observed - reference).abs().max().item(),
+        "metadata_build": measure(prepare, args.warmup, args.repeats),
+        **measure(split_attention, args.warmup, args.repeats),
+    }
+
+
+def measure_dispatch(query, keys, values, query_lens, seq_lens, table, output, reference, args):
+    impl = object.__new__(attention_v1.AscendAttentionBackendImpl310)
+    impl.support_compressed_mask = True
+    impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, QUERY_HEADS, 1
+    impl.sliding_window = impl.sinks = None
+    impl.scale = HEAD_DIM**-0.5
+    impl.key_cache, impl.value_cache = keys, values
+    context_lengths = seq_lens.cpu().tolist()
+    metadata = attention_v1.AscendMetadata(
+        attn_state=attention_v1.AscendAttentionState.ChunkedPrefill,
+        num_actual_tokens=query.shape[0],
+        num_prefills=(query_lens > 8).count_nonzero().item(),
+        seq_lens=seq_lens,
+        seq_lens_list=context_lengths,
+        block_tables=table,
+        causal=True,
+    )
+    set_query_lens_cpu(metadata, query_lens)
+    context = SimpleNamespace(attn_metadata={"target": metadata}, is_draft_model=False)
+    forward = partial(impl.forward_chunked_prefill_310, query, metadata, output)
+    config = AscendConfig(prefill_splitfuse_query_split=False)
+    with override_forward_context(context), patch.object(attention_v1, "get_ascend_config", return_value=config):
+        native = measure(forward, args.warmup, args.repeats)
+        config.prefill_splitfuse_query_split = True
+        output.fill_(float("nan"))
+        forward()
+        schedule = getattr(context, "splitfuse_prefill_schedules", {}).get(id(metadata))
+        expected_fallback = any(
+            length > 64 and (context_length - length) % 64
+            for length, context_length in zip(query_lens.tolist(), context_lengths, strict=True)
+        )
+        torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+        if expected_fallback:
+            if schedule is not None:
+                raise AssertionError("An unaligned prefix entered the split route")
+            return {"fallback": "unaligned_prefix", "native": native, "exact": True}
+        if schedule is None:
+            raise AssertionError("Expected a split schedule for the dispatch probe")
+        if metadata.block_tables is not table or metadata.seq_lens is not seq_lens:
+            raise AssertionError("SplitFuse replaced metadata shared with KV writes")
+        warm = measure(forward, args.warmup, args.repeats)
+
+        def cold_forward():
+            context.splitfuse_prefill_schedules.clear()
+            return forward()
+
+        cold = measure(cold_forward, args.warmup, args.repeats)
+        context.is_draft_model = True
+        context.splitfuse_prefill_schedules.clear()
+        forward()
+        if context.splitfuse_prefill_schedules:
+            raise AssertionError("Draft forward built a target split schedule")
+        torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+        context.is_draft_model = False
+        with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
+            forward()
+        if context.splitfuse_prefill_schedules:
+            raise AssertionError("Capture forward built an eager split schedule")
+        torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+    return {"segments": schedule.query_lens.numel(), "native": native, "warm": warm, "cold": cold, "exact": True}
 
 
 def main():
@@ -173,16 +284,23 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--page", type=int, choices=(64, 128), default=64)
     parser.add_argument("--mask", choices=("explicit", "compressed"), required=True)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=("boundary", "prefix8192", "mixed8192"))
     parser.add_argument("--max-len", type=int, default=4096)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--measure-mask-build", action="store_true", help="Also time the production mask builder")
+    parser.add_argument("--split-query", nargs="+", type=int, choices=(64, 128, 256, 512, 1024))
+    parser.add_argument("--dispatch", action="store_true", help="Exercise the opt-in 64-token runtime route")
+    parser.add_argument("--diagnose-reference", action="store_true", help="Report both accuracy comparisons on failure")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     needs_context = max(max(CASES[name][1]) for name in args.cases)
     if args.max_len < needs_context or args.max_len % args.page or args.warmup < 0 or args.repeats < 1:
         parser.error("require an aligned max length covering every context, nonnegative warmup and positive repeats")
+    if (args.split_query or args.dispatch) and args.mask != "compressed":
+        parser.error("the split-query experiment uses the compressed mask")
+    if args.dispatch and (args.page != 64 or "boundary" in args.cases):
+        parser.error("the dispatch probe requires page 64 and large-prefill cases")
     report = {"mask": args.mask, "warmup": args.warmup, "repeats": args.repeats, "cases": []}
     try:
         run(args, report)
@@ -191,6 +309,8 @@ def main():
         raise
     finally:
         args.output.write_text(json.dumps(report, indent=2) + "\n")
+    if report["status"] == "FAILED":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

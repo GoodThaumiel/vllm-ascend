@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 import torch_npu
+from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backends.registry import (  # type: ignore
     AttentionBackendEnum,
     register_backend,
@@ -32,6 +33,9 @@ from vllm_ascend._310p.attention.metadata_builder import (
     AscendAttentionMetadataBuilder310,
     get_query_lens_cpu,
 )
+from vllm_ascend._310p.attention.splitfuse_prefill import get_prefill_schedule
+from vllm_ascend._310p.ops.prefill_gmm import supports_device, target_prefill
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -299,6 +303,29 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
         if self.support_compressed_mask:
             # splitfuse_v2 requires fixed ND [2048, 2048]; parent build() may set FRACTAL_NZ mask.
             mask = AttentionMaskBuilder310.get_compressed_splitfuse_mask(query.device)
+            context_lens = attn_metadata.seq_lens
+            if (
+                attn_metadata.attn_state in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit)
+                and attn_metadata.num_prefills > 0
+                and 4096 <= num_actual_tokens <= 8192
+                and attn_metadata.causal
+                and self.head_size == 256
+                and self.num_heads == 8
+                and self.num_kv_heads == 1
+                and self.sliding_window is None
+                and self.sinks is None
+                and query.dtype == torch.float16
+                and self.key_cache.dtype == torch.float16
+                and self.value_cache.dtype == torch.float16
+                and self.key_cache.shape[1:] == (16, 64, 16)
+                and self.key_cache.shape == self.value_cache.shape
+                and supports_device(query.device)
+                and target_prefill()
+                and get_ascend_config().prefill_splitfuse_query_split
+            ):
+                schedule = get_prefill_schedule(get_forward_context(), attn_metadata, qlens, context_lens, block_table)
+                if schedule is not None:
+                    qlens, context_lens, block_table = schedule
             torch_npu._npu_paged_attention_splitfuse_v2(
                 query=query,
                 key_cache=self.key_cache,
@@ -306,7 +333,7 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
                 mask=mask,
                 block_table=block_table,
                 seq_len=qlens,
-                context_lens=attn_metadata.seq_lens,
+                context_lens=context_lens,
                 num_kv_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
                 scale_value=self.scale,
