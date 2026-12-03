@@ -22,7 +22,7 @@ constexpr bool kPrefetch = true;
 constexpr bool kPrefetch = false;
 #endif
 
-template <bool Indexed>
+template <bool Indexed, bool SplitOutput = false>
 class ConvPrefill {
 public:
     __aicore__ void Init(GM_ADDR x, GM_ADDR w, GM_ADDR state, GM_ADDR offsets, GM_ADDR slots,
@@ -84,6 +84,16 @@ public:
             auto xHalf = xHalf_.Get<half>();
             auto localW = weights_.Get<float>();
             const uint16_t gap = (channels_ - kChannels) / kHalfBlock;
+            uint32_t outPitch = channels_;
+            uint32_t outBase = c0;
+            if constexpr (SplitOutput) {
+                constexpr uint32_t kQkWidth = 1024;
+                // Each channel tile belongs wholly to Q, K, or V.
+                const uint32_t section = c0 < 2 * kQkWidth ? c0 / kQkWidth * kQkWidth : 2 * kQkWidth;
+                outPitch = section < 2 * kQkWidth ? kQkWidth : 2 * kQkWidth;
+                outBase = section * tokens_ + c0 - section;
+            }
+            const uint16_t outGap = (outPitch - kChannels) / kHalfBlock;
             const uint16_t inputGap = (inputStride_ - kChannels) / kHalfBlock;
             DataCopy(xHalf, w_[c0], DataCopyParams{4, kChannels / kHalfBlock, gap, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -145,8 +155,8 @@ public:
                 Cast(output, xFloat, RoundMode::CAST_NONE, rows * kChannels);
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(y_[row * channels_ + c0], output,
-                         DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, 0, gap});
+                DataCopy(y_[row * outPitch + outBase], output,
+                         DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, 0, outGap});
                 if (row + rows == seqEnd) {
                     DataCopy(state_[cacheBase], input[rows * kChannels],
                              DataCopyParams{kHistory, kChannels / kHalfBlock, 0, gap});
@@ -194,4 +204,22 @@ extern "C" __global__ __aicore__ void prefill_310p_conv_indexed(
     op.Init(x, w, state, offsets, slots, hasState, y, channels, inputStride, batch, stateLen, tokens,
             numSlots, sourceRows, inputTokens);
     op.Process();
+}
+
+extern "C" __global__ __aicore__ void prefill_310p_conv_split_qkv(
+    GM_ADDR x, GM_ADDR w, GM_ADDR state, GM_ADDR offsets, GM_ADDR slots, GM_ADDR hasState,
+    GM_ADDR sourceRows, GM_ADDR y, uint32_t inputStride, uint32_t batch, uint32_t stateLen,
+    uint32_t tokens, uint32_t inputTokens, uint32_t numSlots, uint32_t indexed)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (indexed != 0) {
+        ConvPrefill<true, true> op;
+        op.Init(x, w, state, offsets, slots, hasState, y, 4096, inputStride, batch, stateLen,
+                tokens, numSlots, sourceRows, inputTokens);
+        op.Process();
+    } else {
+        ConvPrefill<false, true> op;
+        op.Init(x, w, state, offsets, slots, hasState, y, 4096, inputStride, batch, stateLen, tokens, numSlots);
+        op.Process();
+    }
 }

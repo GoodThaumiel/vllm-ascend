@@ -23,7 +23,7 @@ def load_prefill_conv_library() -> Path | None:
     return load_operator_library("libprefill_310p_conv.so", "prefill_310p_conv", "conv_tile32")
 
 
-def prefill_conv(x, weight, state, offsets, slots, has_state, *, source_rows=None):
+def prefill_conv(x, weight, state, offsets, slots, has_state, *, source_rows=None, split_qkv=False):
     """Dispatch the tiled width-four SiLU convolution for packed prefill rows."""
     if (
         not operators_registered("prefill_310p_conv", "conv_tile32")
@@ -54,47 +54,36 @@ def prefill_conv(x, weight, state, offsets, slots, has_state, *, source_rows=Non
     ):
         return None
     ops = torch.ops.prefill_310p_conv
+    aligned_pitch = (
+        x.stride(1) == 1
+        and x.shape[1] <= x.stride(0) <= CONV_MAX_CHANNELS
+        and x.stride(0) % FP16_ALIGNMENT_ELEMENTS == 0
+    )
+    tokens = x.shape[0]
     if source_rows is not None:
         if (
-            not hasattr(ops, "conv_indexed")
-            or not 4096 <= source_rows.numel() <= x.shape[0]
+            not aligned_pitch
+            or not 4096 <= source_rows.numel() <= tokens
             or source_rows.ndim != 1
             or source_rows.device != x.device
             or source_rows.dtype != torch.int64
             or not source_rows.is_contiguous()
-            or x.stride(1) != 1
-            or not x.shape[1] <= x.stride(0) <= CONV_MAX_CHANNELS
-            or x.stride(0) % FP16_ALIGNMENT_ELEMENTS
+            or not hasattr(ops, "conv_indexed")
         ):
             return None
+        tokens = source_rows.numel()
+    args = weight.contiguous(), state, offsets.contiguous(), slots.contiguous(), has_state.to(torch.int32).contiguous()
+    if split_qkv and aligned_pitch and x.shape[1] == 4096 and 4096 <= tokens <= 8192 and hasattr(ops, "conv_split_qkv"):
+        logger.info_once("310P prefill Conv1d direct Q/K/V output active", scope="process")
+        packed = ops.conv_split_qkv(x, *args, source_rows)
+        return tuple(t.view(1, tokens, -1, 128) for t in packed.split((tokens * 1024, tokens * 1024, tokens * 2048)))
+    if source_rows is not None:
         logger.info_once("310P indexed prefill Conv1d active", scope="process")
-        return ops.conv_indexed(
-            x,
-            weight.contiguous(),
-            state,
-            offsets.contiguous(),
-            slots.contiguous(),
-            has_state.to(torch.int32).contiguous(),
-            source_rows,
-        )
-
+        return ops.conv_indexed(x, *args, source_rows)
     logger.info_once("310P tiled prefill Conv1d active", scope="process")
-    use_strided = (
-        not x.is_contiguous()
-        and hasattr(ops, "conv_strided")
-        and x.stride(1) == 1
-        and x.shape[1] <= x.stride(0) <= CONV_MAX_CHANNELS
-        and x.stride(0) % FP16_ALIGNMENT_ELEMENTS == 0
-    )
-    conv = ops.conv_strided if use_strided else ops.conv_tile32
-    return conv(
-        x if use_strided else x.contiguous(),
-        weight.contiguous(),
-        state,
-        offsets.contiguous(),
-        slots.contiguous(),
-        has_state.to(torch.int32).contiguous(),
-    )
+    if aligned_pitch and not x.is_contiguous() and hasattr(ops, "conv_strided"):
+        return ops.conv_strided(x, *args)
+    return ops.conv_tile32(x.contiguous(), *args)
 
 
 def store_prefill_checkpoint(state, slots, checkpoint, *, allow_index_copy):

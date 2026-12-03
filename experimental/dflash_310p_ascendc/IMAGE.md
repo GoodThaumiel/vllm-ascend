@@ -105,6 +105,14 @@ index-copy 的 prefill 条件且至少 4096 条 prefill 行的
 `conv_indexed` 与 `gated_norm_folded` 两侧均为 true。
 [预取消融](MNBT8192_HOTSPOTS.md#48-gdn-门控归一化的输入预取)。
 
+验证 Conv1d 直接写回连续 Q/K/V，使用
+`PREFILL_OP_PROFILE=mnbt8192-direct-qkv`，对照使用
+`mnbt8192-gdn-prefetch`。候选的 `conv_split_qkv`
+应为 true，且两侧均加载同一份门控预取路径。
+设备 trace 对照 `prefill_310p_conv_split_qkv` 与卷积后
+的三次 Slice 和一次 Concat。服务参数沿用前一组。
+[直接写回消融](MNBT8192_HOTSPOTS.md#49-conv1d-直接写回连续-qkv)。
+
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用

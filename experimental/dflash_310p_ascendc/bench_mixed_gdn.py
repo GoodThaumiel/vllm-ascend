@@ -26,10 +26,11 @@ from vllm_ascend.ops.gdn_attn_builder import GDNSpecCausalConv1dMetadata, GDNSpe
 
 INDEX_UPDATE_MODES = ("index_put", "index_copy")
 CONV_INPUT_MODES = ("gather_conv", "indexed_conv")
+CONV_OUTPUT_MODES = ("packed_qkv", "direct_qkv")
 CASES_MIXED = ("mixed8192", "mixed52_8192")
 VALUE_HEADS = 16
 HEAD_DIM = 128
-WINDOW = 8
+DEFAULT_DRAFT_K = 7
 
 
 def digest(tensor):
@@ -40,25 +41,25 @@ def digest(tensor):
     return output.hexdigest()
 
 
-def make_metadata(prefill_lengths, spec_requests, device):
+def make_metadata(prefill_lengths, spec_requests, window, device):
     def int32(values):
         return torch.tensor(values, dtype=torch.int32, device=device)
 
     layout = []
     for length in prefill_lengths:
         layout.append((True, length))
-        layout.extend((False, WINDOW) for _ in range(spec_requests // len(prefill_lengths)))
+        layout.extend((False, window) for _ in range(spec_requests // len(prefill_lengths)))
     start = 0
     prefill_rows, spec_rows = [], []
     for is_prefill, length in layout:
         rows = prefill_rows if is_prefill else spec_rows
         rows.extend(range(start, start + length))
         start += length
-    spec_tokens = spec_requests * WINDOW
+    spec_tokens = spec_requests * window
     assert len(spec_rows) == spec_tokens
-    spec_slots = int32(range(1, 1 + spec_tokens)).view(spec_requests, WINDOW)
-    spec_offsets = int32(range(0, spec_tokens + 1, WINDOW))
-    accepted = int32([1 + request % WINDOW for request in range(spec_requests)])
+    spec_slots = int32(range(1, 1 + spec_tokens)).view(spec_requests, window)
+    spec_offsets = int32(range(0, spec_tokens + 1, window))
+    accepted = int32([1 + request % window for request in range(spec_requests)])
     # The worker uses two views of a single stable partition. The
     # speculative index view has a nonzero storage offset.
     token_order = torch.tensor([*prefill_rows, *spec_rows], dtype=torch.int64, device=device)
@@ -76,7 +77,9 @@ def make_metadata(prefill_lengths, spec_requests, device):
         non_spec_query_start_loc=int32([0, *accumulate(prefill_lengths)]),
         spec_state_indices_tensor=spec_slots,
         non_spec_state_indices_tensor=int32(range(1 + spec_tokens, 1 + spec_tokens + len(prefill_lengths))),
-        spec_sequence_masks=torch.tensor([not is_prefill for is_prefill, _ in layout], device=device),
+        spec_sequence_masks=torch.tensor([not is_prefill for is_prefill, _ in layout], device=device)
+        if spec_requests
+        else None,
         spec_token_indx=spec_index,
         non_spec_token_indx=non_spec_index,
         num_accepted_tokens=accepted,
@@ -90,9 +93,12 @@ def make_metadata(prefill_lengths, spec_requests, device):
 
 def run_case(name, device, args):
     lengths, _ = CASES[name]
-    prefill_lengths = lengths[:4]
+    prefill_lengths = list(lengths[:4])
     num_spec = len(lengths) - len(prefill_lengths)
-    meta = make_metadata(prefill_lengths, num_spec, device)
+    window = args.draft_k + 1
+    # Keep the measured total at 8192 rows when varying the verify width.
+    prefill_lengths[-1] += (DEFAULT_DRAFT_K - args.draft_k) * num_spec
+    meta = make_metadata(prefill_lengths, num_spec, window, device)
     slots = meta.num_spec_decode_tokens + meta.num_prefills + 2
     rows = meta.num_actual_tokens
     torch.manual_seed(553)
@@ -138,17 +144,26 @@ def run_case(name, device, args):
     def call():
         gdn_310.AscendGatedDeltaNetAttention310._forward_core(layer, x, b, a, out)
 
-    modes = CONV_INPUT_MODES if args.compare_indexed_conv else INDEX_UPDATE_MODES
+    modes = INDEX_UPDATE_MODES
+    if args.compare_indexed_conv:
+        modes = CONV_INPUT_MODES
+    elif args.compare_split_qkv:
+        modes = CONV_OUTPUT_MODES
     ops = torch.ops.prefill_310p_conv
     dense_conv = SimpleNamespace(conv_tile32=ops.conv_tile32)
     if hasattr(ops, "conv_strided"):
         dense_conv.conv_strided = ops.conv_strided
 
+    indexed_conv = SimpleNamespace(**vars(dense_conv))
+    if hasattr(ops, "conv_indexed"):
+        indexed_conv.conv_indexed = ops.conv_indexed
+
     def use_mode(mode):
         config.prefill_gdn_index_ops = mode != "index_put"
-        if mode == "indexed_conv":
+        if mode == "direct_qkv":
             return nullcontext()
-        return patch.object(torch.ops, "prefill_310p_conv", dense_conv)
+        conv_ops = indexed_conv if mode in ("indexed_conv", "packed_qkv") else dense_conv
+        return patch.object(torch.ops, "prefill_310p_conv", conv_ops)
 
     records = {}
     timing = {mode: [] for mode in modes}
@@ -190,7 +205,7 @@ def run_case(name, device, args):
         "name": name,
         "prefill_lengths": prefill_lengths,
         "spec_requests": num_spec,
-        "draft_k": WINDOW - 1,
+        "draft_k": args.draft_k,
         "tokens": rows,
         "cache_mode": "align",
         "fingerprints": records,
@@ -203,11 +218,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--cases", nargs="+", choices=CASES_MIXED, default=CASES_MIXED)
+    parser.add_argument("--cases", nargs="+", choices=(*CASES_MIXED, "prefix8192", "prefix6144"), default=CASES_MIXED)
     parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=12)
     parser.add_argument("--trace", type=Path)
-    parser.add_argument("--compare-indexed-conv", action="store_true")
+    parser.add_argument("--draft-k", type=int, choices=range(1, DEFAULT_DRAFT_K + 1), default=DEFAULT_DRAFT_K)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--compare-indexed-conv", action="store_true")
+    modes.add_argument("--compare-split-qkv", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
@@ -217,8 +235,12 @@ def main():
     torch.npu.set_device(device)
     torch.npu.set_compile_mode(jit_compile=False)
     runtime = inspect_runtime(args.package, args.device, check_conv=True, check_optional_prefill=True)
-    if args.compare_indexed_conv and not hasattr(torch.ops.prefill_310p_conv, "conv_indexed"):
+    if (args.compare_indexed_conv or args.compare_split_qkv) and not hasattr(
+        torch.ops.prefill_310p_conv, "conv_indexed"
+    ):
         raise RuntimeError("The mixed benchmark requires the indexed Conv1d entry")
+    if args.compare_split_qkv and not hasattr(torch.ops.prefill_310p_conv, "conv_split_qkv"):
+        raise RuntimeError("The benchmark requires the direct Q/K/V Conv1d entry")
     if load_operator_library("librgdr_v310_cube_fp16_torch.so", "rgdr_v310_cube_fp16", "run_") is None:
         raise RuntimeError("The mixed benchmark requires the staged grouped RGDR library")
     with args.output.open("w", buffering=1) as output:

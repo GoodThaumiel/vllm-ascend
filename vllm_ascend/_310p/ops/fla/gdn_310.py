@@ -369,9 +369,15 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             )
 
         # 1.2: Process the remaining part
+        prefill_qkv = None
         if attn_metadata.num_prefills > 0:
             can_tile = prefill_updates and self.activation in ("silu", "swish") and self.conv1d.bias is None
             tiled_out = None
+            split_qkv = (
+                self.key_dim // self.tp_size == 1024
+                and self.value_dim // self.tp_size == 2048
+                and self.head_k_dim == self.head_v_dim == 128
+            )
             if spec_sequence_masks is not None:
                 # The stable MRv1 partition keeps each request's query rows
                 # contiguous within the original projection.
@@ -384,6 +390,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                         non_spec_state_indices_tensor,
                         has_initial_state,
                         source_rows=non_spec_token_indx,
+                        split_qkv=split_qkv,
                     )
                 if tiled_out is None:
                     mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
@@ -395,8 +402,11 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     non_spec_query_start_loc,
                     non_spec_state_indices_tensor,
                     has_initial_state,
+                    split_qkv=split_qkv,
                 )
-            if tiled_out is not None:
+            if isinstance(tiled_out, tuple):
+                prefill_qkv = tiled_out
+            elif tiled_out is not None:
                 mixed_qkv_non_spec = tiled_out
             else:
                 mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(
@@ -430,7 +440,9 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
-        query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
+        query_non_spec, key_non_spec, value_non_spec = (
+            self.rearrange_mixed_qkv(mixed_qkv_non_spec) if prefill_qkv is None else prefill_qkv
+        )
 
         g, beta = fused_gdn_gating_pytorch(self.A_log, a, b, self.dt_bias)
         if attn_metadata.num_prefills > 0 or spec_sequence_masks is not None:

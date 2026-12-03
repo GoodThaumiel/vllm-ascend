@@ -7,20 +7,26 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <algorithm>
+#include <optional>
 
 #ifdef REPLAYSSM_CONV_INDEXED_INPUT
 #include "aclrtlaunch_prefill_310p_conv_indexed.h"
 #endif
 #include "aclrtlaunch_prefill_310p_conv_tile32.h"
+#ifdef REPLAYSSM_CONV_SPLIT_OUTPUT
+#include "aclrtlaunch_prefill_310p_conv_split_qkv.h"
+#endif
 
 namespace {
 at::Tensor run_impl(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
-                    const at::Tensor& slots, const at::Tensor& hasState, const at::Tensor* sourceRows)
+                    const at::Tensor& slots, const at::Tensor& hasState, const at::Tensor* sourceRows,
+                    bool splitQkv = false)
 {
     TORCH_CHECK(x.dim() == 2 && x.size(1) % 256 == 0 && x.size(1) <= 8192 && x.size(0) <= 16384,
                 "310P prefill Conv expects [tokens, channels] with channels divisible by 256");
     TORCH_CHECK(x.size(0) > 0 && x.size(1) > 0, "310P prefill Conv requires nonempty input");
     const auto channels = x.size(1);
+    TORCH_CHECK(!splitQkv || channels == 4096, "310P QKV Conv expects 1024/1024/2048 channels");
     const auto inputStride = x.is_contiguous() ? channels : x.stride(0);
     TORCH_CHECK(x.stride(1) == 1 && inputStride >= channels && inputStride <= 8192 && inputStride % 16 == 0,
                 "310P prefill Conv requires unit channel stride and aligned input rows");
@@ -56,6 +62,16 @@ at::Tensor run_impl(const at::Tensor& x, const at::Tensor& weight, at::Tensor st
     const auto cores = std::min<uint32_t>(platform->GetCoreNumAiv(), batch * (channels / 256));
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     auto y = at::empty({tokens, channels}, x.options());
+#ifdef REPLAYSSM_CONV_SPLIT_OUTPUT
+    if (splitQkv) {
+        void* rowData = sourceRows != nullptr ? sourceRows->data_ptr() : x.data_ptr();
+        const auto status = aclrtlaunch_prefill_310p_conv_split_qkv(cores, stream, x.data_ptr(), weight.data_ptr(),
+            state.data_ptr(), offsets.data_ptr(), slots.data_ptr(), hasState.data_ptr(), rowData, y.data_ptr(),
+            inputStride, batch, state.size(1), tokens, x.size(0), state.size(0), sourceRows != nullptr);
+        TORCH_CHECK(status == ACL_SUCCESS, "310P prefill QKV Conv launch failed: ", status);
+        return y.view({-1});
+    }
+#endif
 #ifdef REPLAYSSM_CONV_INDEXED_INPUT
     const auto status = sourceRows != nullptr ?
         aclrtlaunch_prefill_310p_conv_indexed(cores, stream, x.data_ptr(), weight.data_ptr(), state.data_ptr(),
@@ -84,9 +100,21 @@ at::Tensor run_indexed(const at::Tensor& x, const at::Tensor& weight, at::Tensor
     return run_impl(x, weight, state, offsets, slots, hasState, &sourceRows);
 }
 #endif
+#ifdef REPLAYSSM_CONV_SPLIT_OUTPUT
+at::Tensor run_split_qkv(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
+                        const at::Tensor& slots, const at::Tensor& hasState,
+                        const std::optional<at::Tensor>& sourceRows)
+{
+    return run_impl(x, weight, state, offsets, slots, hasState, sourceRows ? &*sourceRows : nullptr, true);
+}
+#endif
 }
 
 TORCH_LIBRARY(prefill_310p_conv, m) {
+#ifdef REPLAYSSM_CONV_SPLIT_OUTPUT
+    m.def("conv_split_qkv(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots,"
+          " Tensor has_state, Tensor? source_rows=None) -> Tensor");
+#endif
 #ifdef REPLAYSSM_CONV_INDEXED_INPUT
     m.def("conv_indexed(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots,"
           " Tensor has_state, Tensor source_rows) -> Tensor");
@@ -97,6 +125,9 @@ TORCH_LIBRARY(prefill_310p_conv, m) {
 #endif
 }
 TORCH_LIBRARY_IMPL(prefill_310p_conv, PrivateUse1, m) {
+#ifdef REPLAYSSM_CONV_SPLIT_OUTPUT
+    m.impl("conv_split_qkv", &run_split_qkv);
+#endif
 #ifdef REPLAYSSM_CONV_INDEXED_INPUT
     m.impl("conv_indexed", &run_indexed);
 #endif
