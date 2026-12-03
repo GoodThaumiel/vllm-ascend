@@ -22,6 +22,11 @@ constexpr uint32_t BLOCK_BYTES = 32;
 constexpr uint32_t HALF_PER_BLOCK = BLOCK_BYTES / sizeof(half);
 constexpr uint32_t FLOAT_PER_BLOCK = BLOCK_BYTES / sizeof(float);
 constexpr uint32_t FLOAT_VEC_LEN = 64;
+#ifdef REPLAYSSM_WY_REUSE_BETA_BROADCAST
+constexpr bool REUSE_BETA_BROADCAST = true;
+#else
+constexpr bool REUSE_BETA_BROADCAST = false;
+#endif
 #ifdef REPLAYSSM_WY_BATCH_SOLVE_COLUMNS
 constexpr uint32_t SOLVE_COLUMN_BATCH = 8;
 #else
@@ -405,13 +410,18 @@ class KernelComputeWy {
   // scale into one 32B block, then Mul replays that block across the row
   // (src1BlkStride=0) and advances one block per row (src1RepStride=1).
   // brcbScratch must hold rowsCount * FLOAT_PER_BLOCK floats.
+  template <bool useBeta = false>
   __aicore__ inline void BroadcastMulRowsFloat(LocalTensor<float> dst, const LocalTensor<float> rows,
                                                const LocalTensor<float> scalePerRow, LocalTensor<float> brcbScratch,
                                                uint32_t rowsCount, uint32_t cols, uint32_t dstLda,
                                                uint32_t srcLda) const {
-    const uint32_t blockCount = (rowsCount + FLOAT_PER_BLOCK - 1) / FLOAT_PER_BLOCK;
-    Brcb(brcbScratch, scalePerRow, blockCount, {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
-    PipeBarrier<PIPE_V>();
+    if constexpr (useBeta && REUSE_BETA_BROADCAST) {
+      brcbScratch = storeBuf_.Get<float>();
+    } else {
+      const uint32_t blockCount = (rowsCount + FLOAT_PER_BLOCK - 1) / FLOAT_PER_BLOCK;
+      Brcb(brcbScratch, scalePerRow, blockCount, {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
+      PipeBarrier<PIPE_V>();
+    }
 
     const BinaryRepeatParams rp{1, 1, 0, static_cast<uint8_t>(dstLda / FLOAT_PER_BLOCK),
                                 static_cast<uint8_t>(srcLda / FLOAT_PER_BLOCK), 1};
@@ -724,6 +734,13 @@ class KernelComputeWy {
     // slice at a time so the fp32 staging (scratch) stays 64x64. ----
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
     LoadBetaChunk(betaLocal, betaScratch, FIXED_CHUNK_SIZE * maxAlign_, b, tokenStart, vHeadIdx);
+    if constexpr (REUSE_BETA_BROADCAST) {
+      // The previous task drains its stores before returning. This task
+      // reuses storeBuf_ for beta until the paired W/U stores after the solve.
+      Brcb(storeBuf_.Get<float>(), betaLocal, FIXED_CHUNK_SIZE / FLOAT_PER_BLOCK,
+           {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
+      PipeBarrier<PIPE_V>();
+    }
 #ifdef REPLAYSSM_WY_LOAD_K_ONCE
     // The beta gather can still be reading halfLocal when Gram is shared.
     SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
@@ -744,8 +761,8 @@ class KernelComputeWy {
             static_cast<uint8_t>(alignK_ * sizeof(half) / BLOCK_BYTES)});
       PipeBarrier<PIPE_V>();
       // attnLocal doubles as the Brcb workspace (needs 64*8 floats) while free.
-      BroadcastMulRowsFloat(rhs[k0], scratch, betaLocal, attnLocal, FIXED_CHUNK_SIZE, kCur, alignK_,
-                            FIXED_CHUNK_SIZE);
+      BroadcastMulRowsFloat<true>(rhs[k0], scratch, betaLocal, attnLocal, FIXED_CHUNK_SIZE, kCur, alignK_,
+                                  FIXED_CHUNK_SIZE);
     }
     // reduceScratch holds gRaw; attnLocal is the g-load scratch
     // (Hv<=64 ⇒ FIXED_CHUNK*Hv <= ATTEN_ELEMS). attnLocal was just V-written
@@ -773,9 +790,9 @@ class KernelComputeWy {
     PipeBarrier<PIPE_ALL>();
     return;
 #endif
-    BroadcastMulRowsFloat(attnLocal, gram, betaLocal, scratch,
-                          FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE,
-                          FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
+    BroadcastMulRowsFloat<true>(attnLocal, gram, betaLocal, scratch,
+                                FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE,
+                                FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
     SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
     Muls(attnLocal, attnLocal, -1.0f, ATTEN_ELEMS);
     PipeBarrier<PIPE_V>();
@@ -790,7 +807,7 @@ class KernelComputeWy {
     SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
     Cast(u, halfLocal, RoundMode::CAST_NONE, chunkVElems_);
     PipeBarrier<PIPE_V>();
-    BroadcastMulRowsFloat(u, u, betaLocal, scratch, FIXED_CHUNK_SIZE, vHeadDim_, alignV_, alignV_);
+    BroadcastMulRowsFloat<true>(u, u, betaLocal, scratch, FIXED_CHUNK_SIZE, vHeadDim_, alignV_, alignV_);
 #ifdef REPLAYSSM_WY_STOP_RHS
     PipeBarrier<PIPE_ALL>();
     return;
