@@ -17,18 +17,23 @@ def loaded_paths():
     return paths
 
 
+def digest_files(*paths):
+    hashes = []
+    for path in paths:
+        with path.open("rb") as stream:
+            hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
+    return hashlib.sha256(("\n".join(hashes) + "\n").encode()).hexdigest()
+
+
 def bundle_digest(loaded, directory, binding, kernel, mapped):
     expected = directory / binding
     if loaded is None or loaded.resolve() != expected:
         raise RuntimeError(f"Expected the binding at {expected}, resolved {loaded}")
     files = (expected, directory / "lib" / kernel)
-    hashes = []
     for path in files:
         if path.resolve() not in mapped:
             raise RuntimeError(f"The process did not map {path}")
-        with path.open("rb") as stream:
-            hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
-    return hashlib.sha256(("\n".join(hashes) + "\n").encode()).hexdigest()
+    return digest_files(*files)
 
 
 def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill=False):
@@ -108,6 +113,10 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
     mapped = loaded_paths()
     if opapi.resolve() not in mapped:
         raise RuntimeError(f"The process did not map {opapi}")
+    native_bindings = [path for path in mapped if path.parent == package and path.name.startswith("vllm_ascend_C.")]
+    if len(native_bindings) != 1:
+        raise RuntimeError(f"Expected one native vllm_ascend_C binding from {package}, mapped {native_bindings}")
+    native_bundle = digest_files(native_bindings[0], opapi)
     gmm = bundle_digest(
         gmm_binding,
         bundle,
@@ -129,6 +138,7 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
         "torch_npu": torch_npu.__version__,
         "ho_registrations": ho,
         "opapi": str(opapi),
+        "native_operator_bundle_sha256": native_bundle,
         "gmm_bundle_sha256": gmm,
         "gmm1_indexed": hasattr(torch.ops.replayssm_310p_prefill_gmm, "gmm1_indexed"),
         "wy_bundle_sha256": wy,

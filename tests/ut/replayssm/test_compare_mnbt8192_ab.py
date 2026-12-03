@@ -78,6 +78,15 @@ class CompareMnbt8192ABTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.run_pair(**{field: value})
 
+    def test_keeps_native_ho_bundle_fixed_across_service_pair(self):
+        field = "native_operator_bundle_sha256"
+        result = self.run_pair(baseline_routes={field: "same-native"}, **{field: "same-native"})
+        self.assertTrue(result["passed"])
+        self.assertEqual(result[field], "same-native")
+        for value in ("other-native", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "mismatched native operator bundle"):
+                self.run_pair(baseline_routes={field: "same-native"}, **{field: value})
+
     def test_reports_text_difference_alongside_latency(self):
         result = self.run_pair(generated_texts=["first", "changed"])
         self.assertTrue(result["latency_target_met"])

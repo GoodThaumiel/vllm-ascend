@@ -146,6 +146,8 @@ index-copy 的 prefill 条件且至少 4096 条 prefill 行的
 两侧基础镜像均需要注册 legacy GDN H/O，并安装对应的
 `libcust_opapi.so`。如果只注册了 `*Vllm` H/O，请选用已包含
 legacy H/O 的同版服务镜像作为 `BASE_IMAGE` 后再跑前置检查。
+两份前置检查的 `native_operator_bundle_sha256` 应相同。
+把该值写入两份客户端 benchmark 的 metadata。
 正式客户端 A/B 关闭 profiler，device task A/B 再单独抓两 rank。
 [客户端口径](MNBT8192_HOTSPOTS.md#8-mnbt-8192-服务-ab-验收) ·
 [设备口径](MNBT8192_HOTSPOTS.md#21-原始-3200-ms-工程口径)

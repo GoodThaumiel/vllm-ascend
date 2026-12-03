@@ -26,6 +26,7 @@ MATCH_FIELDS = (
     "total_output_tokens",
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
+NATIVE_BUNDLE_FIELD = "native_operator_bundle_sha256"
 PRESENCE_BUNDLE_FIELDS = ("conv_bundle_sha256", "hidden_norm_bundle_sha256", "gated_norm_bundle_sha256")
 OPTIONAL_PREFILL_BUNDLES = {
     "prefill_attn_q_norm": "qnorm_bundle_sha256",
@@ -84,16 +85,20 @@ def compare(pairs, metric, *, paired_only=False):
     bundles = None
     routes = None
     reference_texts = None
+    native_bundle = None
     for left, right in pairs:
         baseline, baseline_ms = load_result(left, metric, match_fields)
         candidate, candidate_ms = load_result(right, metric, match_fields)
         if workload is None:
             workload = {field: baseline[field] for field in match_fields}
             reference_texts = baseline["generated_texts"]
+            native_bundle = baseline.get(NATIVE_BUNDLE_FIELD)
         for data, path in ((baseline, left), (candidate, right)):
             fields = [field for field in match_fields if data[field] != workload[field]]
             if fields:
                 raise ValueError(f"{path}: different workload fields: {', '.join(fields)}")
+            if data.get(NATIVE_BUNDLE_FIELD) != native_bundle:
+                raise ValueError(f"{path}: mismatched native operator bundle across the service A/B")
         pair_bundles = [{field: data[field] for field in BUNDLE_FIELDS} for data in (baseline, candidate)]
         for field in PRESENCE_BUNDLE_FIELDS:
             if field not in baseline and field not in candidate:
@@ -163,6 +168,7 @@ def compare(pairs, metric, *, paired_only=False):
         "passed": latency_met and exact,
         "workload": {key: value for key, value in workload.items() if key not in ("input_lens", "output_lens")},
         "bundles": dict(zip(("baseline", "candidate"), bundles, strict=True)),
+        **({NATIVE_BUNDLE_FIELD: native_bundle} if native_bundle is not None else {}),
         **{field: {"baseline": routes[0][field], "candidate": routes[1][field]} for field in ROUTE_FIELDS},
         "pairs": rows,
     }

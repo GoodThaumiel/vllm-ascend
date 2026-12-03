@@ -366,6 +366,11 @@ vllm bench serve --backend vllm --host 127.0.0.1 --port 18083 \
 Conv1d 参与对照时，两个客户端命令都设置 `INCLUDE_CONV=1`，并将
 记录的 bundle SHA256 同两份前置检查 JSON 核对。
 
+两侧把各自前置检查的 `native_operator_bundle_sha256` 加入
+`--metadata`。它记录实际加载的原生 C++ binding 和 legacy
+H/O 使用的 `libcust_opapi.so`。A/B 比较要求这份共享
+bundle 在所有轮次一致。
+
 Q RMSNorm 或路由元数据参与对照时，两侧均在前置检查加上
 `--check-optional-prefill`。从返回的 JSON 将
 `qnorm_bundle_sha256` 和 `moe_route_bundle_sha256` 加到客户端
