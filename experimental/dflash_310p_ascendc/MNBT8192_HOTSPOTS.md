@@ -849,6 +849,13 @@ profile 中已有的 `forward` 范围，选定相同组成的 prefill/mixed
 forward。输出 scheduler 有效 query 长度，按批内顺序填入下面
 的清单。纯 decode 不进入这组计算口径。
 
+抓 trace 的单独一轮可设置 `VLLM_CUSTOM_SCOPES_FOR_PROFILING=1`，
+使用 MRv1 的 `forward` profiler scope。按前向顺序和 rank，
+用 `VLLM_ASCEND_310P_DFLASH_STAGE_TRACE` 的
+`target_input_begin` 中的 `query_lens`、`remaining_prompt_lens`
+及 `draft_lens` 核对实际调度。只记录覆盖采样窗口的
+step 数。正式客户端 A/B 关闭 profiler 和阶段日志。
+
 对每个 forward，在设备时间线中选取目标算子的完整边界。下面的
 `start_us`、`end_us` 用各 rank 的 op_summary CSV 同一时间坐标，
 保留完整精度。两个 rank 可以引用同一个 CSV 中的不同 `device_id`。
@@ -2576,3 +2583,52 @@ A/B/B/A 每轮 5 次预热、25 次 NPU Event。
 `prefill_gdn_index_ops`。在已有 GDN core 探针命令加
 `--compare-indexed-conv` 可复现。真实服务需要在两 rank
 确认实际混合批次、每条路径命中率和端到端表现。
+
+## 48. GDN 门控归一化的输入预取
+
+以 `a087f80` 工作树 mode 5 为对照。候选将 FP16 x 和 Z
+的输入区各分为两块，提前搬下一 tile。原来的 tile 末尾
+`PIPE_ALL` 保证下一次读取和前一块输出区的生命周期。
+不改归约、Sqrt/Div、SiLU 或 FP16 舍入顺序。
+带预取的 UB 多占 32 KiB。
+
+同一台 110 卡 0、Ascend310P3、CANN 9.2.1、torch
+2.10.0+cpu、torch_npu 2.10.0.post7，使用第 46 节
+的合成 TP2 单 rank 探针和同样的异常幅值样本。
+A/B/B/A 各 7 案，单个构建内部各大规格 6 次预热，
+NPU Event 交错采样 30 次。28 案的两种融合模式都
+与各自的原生结果逐位一致。表中为 mode 5 各版本两次
+p50 的中位数，单位 ms。
+
+| token 行数 | 无预取 | 预取 | 降幅 |
+| ---: | ---: | ---: | ---: |
+| 4096 | 0.958 | 0.865 | 9.77% |
+| 6144 | 1.403 | 1.283 | 8.59% |
+| 8191 | 1.829 | 1.638 | 10.43% |
+| 8192，seed 77 | 1.832 | 1.638 | 10.56% |
+| 8192，seed 101 | 1.834 | 1.635 | 10.83% |
+
+四层配对沿用第 46 节的输入、算子组合和单 rank
+环境。两份 runtime 只有门控设备库不同。
+A/B/B/A 每轮预热 4 次，同步 wall 采样 10 次。
+首轮 launcher 覆盖了 CANN 的 Python 路径，ACL 在
+导入 `tbe` 时退出，尚未发算子。保留原始堆栈后
+修复路径拼接再重跑。四轮全部通过，六组最终输出、
+专家路由、checkpoint、conv/SSM 缓存和 attention KV
+指纹与对照逐位一致。
+
+| 分段 | 路由 | 无预取 (ms) | 预取 (ms) | 降幅 |
+| --- | --- | ---: | ---: | ---: |
+| 8192 对齐前缀 | 均匀 | 207.333 | 206.025 | 0.63% |
+| 8192 对齐前缀 | 偏斜 | 206.692 | 205.158 | 0.74% |
+| 8192 不均匀 | 均匀 | 207.188 | 205.845 | 0.65% |
+| 8192 不均匀 | 偏斜 | 206.685 | 205.048 | 0.79% |
+| 6144 对齐前缀 | 均匀 | 154.369 | 153.799 | 0.37% |
+| 6144 对齐前缀 | 偏斜 | 152.514 | 151.803 | 0.47% |
+
+8192 对齐前缀、均匀路由的两份独立 trace 指纹逐位
+一致，均为 485 次任务。门控 kernel 三次累计
+5.258→4.677 ms。全部设备任务和 204.119→203.792 ms。
+`mnbt8192-gdn-prefetch` 在 `mnbt8192-indexed-conv`
+上只打开该预取编译项。命名绑定与新 kernel 的镜像
+前置检查单独进行。

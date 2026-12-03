@@ -8,6 +8,11 @@ constexpr uint32_t kWidth = 128;
 constexpr uint32_t kRows = 64;
 constexpr uint32_t kElements = kRows * kWidth;
 constexpr uint32_t kVec = 64;
+#ifdef REPLAYSSM_GATED_NORM_PREFETCH
+constexpr bool kPrefetch = true;
+#else
+constexpr bool kPrefetch = false;
+#endif
 constexpr uint32_t kBlockFloats = 8;
 constexpr uint32_t kRowBlocks = kWidth / kBlockFloats;
 
@@ -27,8 +32,8 @@ public:
 
         TPipe pipe;
         TBuf<TPosition::VECCALC> data, gate, xFloat, scratch, weight, stats, broadcast, gateFloat;
-        pipe.InitBuffer(data, kElements * sizeof(half));
-        pipe.InitBuffer(gate, kElements * sizeof(half));
+        pipe.InitBuffer(data, (kPrefetch ? 2 : 1) * kElements * sizeof(half));
+        pipe.InitBuffer(gate, (kPrefetch ? 2 : 1) * kElements * sizeof(half));
         pipe.InitBuffer(xFloat, kElements * sizeof(float));
         pipe.InitBuffer(scratch, kElements * sizeof(float));
         pipe.InitBuffer(weight, kWidth * sizeof(float));
@@ -39,8 +44,8 @@ public:
             pipe.InitBuffer(gateFloat, kElements * sizeof(float));
         }
 
-        auto xHalf = data.Get<half>();
-        auto zHalf = gate.Get<half>();
+        auto xBuffers = data.Get<half>();
+        auto gateBuffers = gate.Get<half>();
         auto xf = xFloat.Get<float>();
         auto tmp = scratch.Get<float>();
         auto gamma = weight.Get<float>();
@@ -48,10 +53,10 @@ public:
         auto scales = broadcast.Get<float>();
         const bool preNormalized = mode == 4;
         if (!preNormalized) {
-            DataCopy(xHalf, wGm, kWidth);
+            DataCopy(xBuffers, wGm, kWidth);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Cast(gamma, xHalf, RoundMode::CAST_NONE, kWidth);
+            Cast(gamma, xBuffers, RoundMode::CAST_NONE, kWidth);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         }
@@ -59,22 +64,30 @@ public:
         const uint32_t tiles = (totalRows + kRows - 1) / kRows;
         const uint32_t cores = GetBlockNum();
         const uint32_t core = GetBlockIdx();
-        for (uint32_t tile = tiles * core / cores; tile < tiles * (core + 1) / cores; ++tile) {
+        const uint32_t begin = tiles * core / cores;
+        const uint32_t end = tiles * (core + 1) / cores;
+        for (uint32_t tile = begin; tile < end; ++tile) {
             const uint32_t row = tile * kRows;
-            const uint32_t rows = totalRows - row < kRows ? totalRows - row : kRows;
+            const uint32_t rows = TileRows(totalRows, row);
             const uint32_t count = rows * kWidth;
-            DataCopy(xHalf, xGm[row * kWidth], count);
-            if (gateStride == heads * kWidth) {
-                DataCopy(zHalf, zGm[row * kWidth], count);
-            } else {
-                constexpr uint32_t kHalfBlock = 16;
-                const uint16_t tokenBlocks = heads * kWidth / kHalfBlock;
-                const uint16_t gap = gateStride / kHalfBlock - tokenBlocks;
-                DataCopy(zHalf, zGm[(row / heads) * gateStride],
-                         DataCopyParams{static_cast<uint16_t>(rows / heads), tokenBlocks, gap, 0});
+            const uint32_t ubOffset = kPrefetch ? ((tile - begin) % 2) * kElements : 0;
+            auto xHalf = xBuffers[ubOffset];
+            auto zHalf = gateBuffers[ubOffset];
+            if (!kPrefetch || tile == begin) {
+                CopyInput(xHalf, zHalf, xGm, zGm, row, rows, heads, gateStride);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             }
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            if constexpr (kPrefetch) {
+                if (tile + 1 < end) {
+                    const uint32_t nextRow = row + kRows;
+                    const uint32_t nextOffset = kElements - ubOffset;
+                    // The previous tile's PIPE_ALL has released the target
+                    // buffer. This tile's PIPE_ALL publishes the next DMA.
+                    CopyInput(xBuffers[nextOffset], gateBuffers[nextOffset], xGm, zGm, nextRow,
+                              TileRows(totalRows, nextRow), heads, gateStride);
+                }
+            }
 
             if (!preNormalized) {
                 Normalize(xf, tmp, xHalf, gamma, ss, scales, rows, eps, mode);
@@ -114,6 +127,27 @@ public:
     }
 
 private:
+    __aicore__ static inline uint32_t TileRows(uint32_t totalRows, uint32_t row)
+    {
+        return totalRows - row < kRows ? totalRows - row : kRows;
+    }
+
+    __aicore__ static inline void CopyInput(LocalTensor<half> x, LocalTensor<half> z,
+                                             GlobalTensor<half>& xGm, GlobalTensor<half>& zGm,
+                                             uint32_t row, uint32_t rows, uint32_t heads, uint32_t gateStride)
+    {
+        DataCopy(x, xGm[row * kWidth], rows * kWidth);
+        if (gateStride == heads * kWidth) {
+            DataCopy(z, zGm[row * kWidth], rows * kWidth);
+        } else {
+            constexpr uint32_t kHalfBlock = 16;
+            const uint16_t tokenBlocks = heads * kWidth / kHalfBlock;
+            const uint16_t gap = gateStride / kHalfBlock - tokenBlocks;
+            DataCopy(z, zGm[(row / heads) * gateStride],
+                     DataCopyParams{static_cast<uint16_t>(rows / heads), tokenBlocks, gap, 0});
+        }
+    }
+
     __aicore__ inline void Normalize(LocalTensor<float> xf, LocalTensor<float> tmp, LocalTensor<half> xHalf,
                                     LocalTensor<float> gamma, LocalTensor<float> ss, LocalTensor<float> scales,
                                     uint32_t rows, float eps, uint32_t mode)

@@ -98,6 +98,13 @@ index-copy 的 prefill 条件且至少 4096 条 prefill 行的
 `prefill_310p_conv_indexed` 和 IndexSelect 次数。
 [混合 GDN 板测](MNBT8192_HOTSPOTS.md#47-混合-gdn-的-conv1d-直接读取请求跨度)。
 
+验证门控输入预取时，使用
+`PREFILL_OP_PROFILE=mnbt8192-gdn-prefetch`，
+对照为 `mnbt8192-indexed-conv`。服务开关相同。
+前置检查的 `gated_norm_bundle_sha256` 应不同，
+`conv_indexed` 与 `gated_norm_folded` 两侧均为 true。
+[预取消融](MNBT8192_HOTSPOTS.md#48-gdn-门控归一化的输入预取)。
+
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用

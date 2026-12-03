@@ -4,6 +4,11 @@ set -eo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 prefill_profile=${3:-baseline}
+build_gated_norm_prefetch=false
+if [[ "$prefill_profile" == mnbt8192-gdn-prefetch ]]; then
+    prefill_profile=mnbt8192-indexed-conv
+    build_gated_norm_prefetch=true
+fi
 wy_flags=(-DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_BUILD_PREFILL_CONV=ON)
 gmm_flags=()
 build_qnorm=false
@@ -65,6 +70,9 @@ if [[ "$prefill_profile" == mnbt8192-gdn-gate || "$prefill_profile" == mnbt8192-
 fi
 if [[ "$prefill_profile" == mnbt8192-indexed-conv ]]; then
     wy_flags+=(-DREPLAYSSM_CONV_INDEXED_INPUT=ON)
+fi
+if "$build_gated_norm_prefetch"; then
+    wy_flags+=(-DREPLAYSSM_GATED_NORM_PREFETCH=ON)
 fi
 
 cann=$(realpath "${1:-/usr/local/Ascend/cann-9.2.1}")
