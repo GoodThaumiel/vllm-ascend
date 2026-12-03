@@ -143,9 +143,11 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             and getattr(layer, "prefix", "").endswith(".in_proj_qkvz")
             and not torch.compiler.is_compiling()
         ):
-            from vllm_ascend._310p.ops.prefill_qkvz import maybe_pack_qkvz_input
+            from vllm_ascend._310p.ops.prefill_qkvz import prepare_qkvz_input
 
-            x = maybe_pack_qkvz_input(x, weight)
+            prepared = prepare_qkvz_input(x, weight)
+            out = torch.ops.vllm.unquantized_gemm(prepared, weight, bias)
+            return out[: x.shape[0]] if prepared.shape != x.shape else out
         return torch.ops.vllm.unquantized_gemm(x, weight, bias)
 
 

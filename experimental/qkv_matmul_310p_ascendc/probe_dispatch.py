@@ -33,9 +33,19 @@ def check_dispatch(method, layer, x, baseline, candidate, device, warmup, repeat
             baseline_stats = run_perf(apply, warmup, repeats, clock="wall")
             baseline_peak = peak_mib(apply, device)
         with patch.object(prefill_qkvz, "get_ascend_config", return_value=candidate):
-            with patch.object(torch_npu, "npu_format_cast", wraps=torch_npu.npu_format_cast) as pack:
+            with (
+                patch.object(torch_npu, "npu_format_cast", wraps=torch_npu.npu_format_cast) as pack,
+                patch.object(torch, "cat", wraps=torch.cat) as cat,
+            ):
                 out = apply()
-                pack.assert_called_once_with(x, NZ)
+                if candidate.prefill_qkvz_pad_row:
+                    cat.assert_called_once()
+                    assert cat.call_args.args[0][0] is x
+                    assert cat.call_args.args[0][1].shape == (1, K)
+                    pack.assert_not_called()
+                else:
+                    pack.assert_called_once_with(x, NZ)
+                    cat.assert_not_called()
             if torch_npu.get_npu_format(out) != ND:
                 raise AssertionError("The inherited linear method must return ND output")
             torch.testing.assert_close(out.cpu(), baseline_output, rtol=0, atol=0)
@@ -60,6 +70,7 @@ def check_fallbacks(method, layer, x, candidate):
     with (
         patch.object(prefill_qkvz, "get_ascend_config", return_value=candidate),
         patch.object(torch_npu, "npu_format_cast", wraps=torch_npu.npu_format_cast) as pack,
+        patch.object(torch, "cat", wraps=torch.cat) as cat,
     ):
         for name, context in contexts.items():
             with (
@@ -69,7 +80,16 @@ def check_fallbacks(method, layer, x, candidate):
                 assert method.apply(layer, x).shape == (x.shape[0], N)
                 torch.npu.synchronize()
             pack.assert_not_called()
-    return list(contexts)
+            cat.assert_not_called()
+        if candidate.prefill_qkvz_pad_row:
+            with override_forward_context(
+                SimpleNamespace(attn_metadata={"gdn": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
+            ):
+                assert method.apply(layer, x[:7168]).shape == (7168, N)
+                torch.npu.synchronize()
+            pack.assert_not_called()
+            cat.assert_not_called()
+    return [*contexts, "unmeasured_row_count"] if candidate.prefill_qkvz_pad_row else list(contexts)
 
 
 @torch.inference_mode()
@@ -77,6 +97,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--pad-row", action="store_true", help="Probe narrow physical ND padding policy")
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -93,9 +114,13 @@ def main():
     del weight
     method = AscendUnquantizedLinearMethod()
     baseline = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-    candidate = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), prefill_qkvz_nz=True)
-    report = {"status": "PASSED", "device": torch.npu.get_device_name(device), "cases": []}
-    for rows in (6144, 7680, 8192):
+    candidate = AscendConfig(
+        sparse_kv_offload_config=SparseKVOffloadConfig(),
+        prefill_qkvz_nz=not args.pad_row,
+        prefill_qkvz_pad_row=args.pad_row,
+    )
+    report = {"status": "PASSED", "device": torch.npu.get_device_name(device), "cases": [], "pad_row": args.pad_row}
+    for rows in prefill_qkvz.PAD_ROW_SIZES if args.pad_row else (6144, 7680, 8192):
         x = torch.randn(rows, K, generator=generator, dtype=torch.float16).to(device)
         case = check_dispatch(method, layer, x, baseline, candidate, device, args.warmup, args.repeats)
         print(json.dumps(case), flush=True)

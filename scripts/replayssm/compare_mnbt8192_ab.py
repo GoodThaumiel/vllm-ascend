@@ -27,7 +27,7 @@ MATCH_FIELDS = (
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
 CONV_BUNDLE_FIELD = "conv_bundle_sha256"
-ROUTE_FIELDS = ("prefill_qkvz_nz", "prefill_gdn_flat_cat")
+ROUTE_FIELDS = ("prefill_qkvz_nz", "prefill_gdn_flat_cat", "prefill_qkvz_pad_row")
 METRICS = {
     "window": ("duration", 1000.0),
     "request": ("median_e2el_ms", 1.0),

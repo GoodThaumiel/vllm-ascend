@@ -867,3 +867,59 @@ python3 scripts/replayssm/compare_mnbt8192_ab.py --metric compute \
 分析检查配对的 rank 口径、实际调度形状和请求输出。任务跨边界或窗口
 相互重叠时报错。该结果的 scope 是 `target_forward_device_task_sum`，
 客户端墙钟和整次请求的结果分别按 `window` 和 `request` 报告。
+
+## 22. QKVZ 行对齐与补一行的消融
+
+Ascend310P3 / CANN 9.2.1 / torch_npu 2.10.0.post7，使用同一
+FP16 [M,2048] 激活与 NZ [6144,2048] 权重。在 6144–8192 的
+13 个 M 上比较原生 ND 与在线 NZ；全部输出逐位一致。8191 行
+原生 ND 为 5.594 ms，在线 NZ 为 6.093 ms。8177 和 8184 行的
+在线 NZ 也慢约 16% 和 11%。保留非 16 倍数行的 ND 分派。
+
+对齐 M 另外补一行零到原生 ND 输入，投影后裁掉最后一行。六组
+均与原生输出逐位一致。每路 5 次预热、25 次同步墙钟，取正序和
+逆序两轮 p50 的中位数。峰值指一次调用的额外 allocator 分配。
+
+| M | ND | 在线 NZ | 补一行 ND | 峰值 ND / NZ / 补一行 |
+| ---: | ---: | ---: | ---: | ---: |
+| 6144 | 5.891 ms | 5.424 ms | 4.528 ms | 72 / 168 / 120 MiB |
+| 7168 | 6.823 ms | 4.883 ms | 12.562 ms | 84 / 196 / 140 MiB |
+| 7680 | 6.713 ms | 5.641 ms | 6.116 ms | 90 / 210 / 150 MiB |
+| 8000 | 6.932 ms | 5.781 ms | 7.262 ms | 94 / 219 / 157 MiB |
+| 8176 | 7.594 ms | 5.933 ms | 6.157 ms | 96 / 224 / 160 MiB |
+| 8192 | 7.976 ms | 6.477 ms | 6.006 ms | 96 / 224 / 160 MiB |
+
+```bash
+python3 -m experimental.qkv_matmul_310p_ascendc.bench_native_tails \
+  --output "$RESULTS/qkvz-tails.json"
+python3 -m experimental.qkv_matmul_310p_ascendc.bench_native_tails \
+  --rows 6144 7168 7680 8000 8176 8192 --pad-row --output "$RESULTS/qkvz-pad-row.json"
+python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
+  --pad-row --output "$RESULTS/qkvz-pad-row-dispatch.json"
+```
+
+`additional_config.prefill_qkvz_pad_row` 是默认关闭的候选开关，
+只对 6144 和 8192 行的既有 FP16 QKVZ 入口生效，投影输出保留原
+逻辑 token 数。它与 `prefill_qkvz_nz` 同时启用时，该两种形状
+优先走补一行，其余形状按原 NZ 开关的范围判定。
+服务 A/B 追加 `--metadata prefill_qkvz_pad_row=0` 或
+`prefill_qkvz_pad_row=1`。需要将两种 QKVZ 选择放进同一代理时，
+第 20 节的候选进程可分别测 `flat_nz`、`flat_pad`。
+
+实际 linear 入口复测也通过，6144 行 6.082→4.578 ms，
+8192 行 7.891→5.954 ms。均输出原有形状、FP16 ND，逐元素一致。
+无 forward context、纯 decode、draft、模拟 capture 和 7168 行
+均未调用补行。分别复跑在线 NZ 的既有三种形状，通过原有检查。
+
+用同一候选三库、同一进程，按
+`--modes flat_nz flat_pad flat_pad flat_nz --warmup 5 --repeats 20`
+复测第 20 节四个 8192 行用例。补一行的完整链路 p50 比在线
+NZ 低 0.36–0.69 ms，峰值差约 0.01 MiB，且五类指纹与原基线
+一致。
+
+| 切分 / 专家分布 | 在线 NZ | 补一行 ND |
+| --- | ---: | ---: |
+| 3 段 / 均匀 | 61.759 ms | 61.398 ms |
+| 3 段 / 偏斜 | 60.354 ms | 59.814 ms |
+| 10 段 / 均匀 | 62.958 ms | 62.271 ms |
+| 10 段 / 偏斜 | 61.713 ms | 61.098 ms |

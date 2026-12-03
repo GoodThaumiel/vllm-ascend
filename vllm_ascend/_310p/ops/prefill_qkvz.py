@@ -8,9 +8,10 @@ from vllm_ascend._310p.ops.prefill_gmm import FRACTAL_NZ, supports_device, targe
 from vllm_ascend.ascend_config import get_ascend_config
 
 FORMAT_ND = 2
+PAD_ROW_SIZES = (6144, 8192)
 
 
-def maybe_pack_qkvz_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def prepare_qkvz_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if (
         x.ndim != 2
         or x.shape[1] != 2048
@@ -26,9 +27,16 @@ def maybe_pack_qkvz_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
         or not weight.is_contiguous()
         or not supports_device(x.device)
         or not target_prefill()
-        or not get_ascend_config().prefill_qkvz_nz
+    ):
+        return x
+    config = get_ascend_config()
+    pad_row = config.prefill_qkvz_pad_row and x.shape[0] in PAD_ROW_SIZES
+    if (
+        not (pad_row or config.prefill_qkvz_nz)
         or torch_npu.get_npu_format(x) != FORMAT_ND
         or torch_npu.get_npu_format(weight) != FRACTAL_NZ
     ):
         return x
+    if pad_row:
+        return torch.cat((x, x.new_zeros((1, x.shape[1]))), dim=0)
     return torch_npu.npu_format_cast(x, FRACTAL_NZ)

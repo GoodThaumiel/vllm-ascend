@@ -30,7 +30,7 @@ HIDDEN = 2048
 HEAD_DIM = 128
 KEY_HEADS = 8
 VALUE_HEADS = 16
-PROJECTIONS = ("baseline", "flat", "flat_nz")
+MODES = ("baseline", "flat", "flat_nz", "flat_pad")
 
 
 def weight(n, k, device):
@@ -139,7 +139,7 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats):
     # Measure the whole chain on one stream, with state reset before each sample.
     cases = []
     for mode in modes:
-        flags = SimpleNamespace(prefill_qkvz_nz=mode == "flat_nz")
+        flags = SimpleNamespace(prefill_qkvz_nz=mode == "flat_nz", prefill_qkvz_pad_row=mode == "flat_pad")
         with patch.object(prefill_qkvz, "get_ascend_config", return_value=flags):
             reset()
             out, checkpoint, routed = call()
@@ -194,7 +194,7 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--cases", nargs="+", choices=sorted(CASES), default=("irregular8192", "mixed8192"))
     parser.add_argument("--routing", nargs="+", choices=("balanced", "skewed"), default=("balanced", "skewed"))
-    parser.add_argument("--modes", nargs="+", choices=PROJECTIONS, default=("baseline", "flat", "flat_nz"))
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=("baseline", "flat", "flat_nz"))
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=25)
     args = parser.parse_args()
