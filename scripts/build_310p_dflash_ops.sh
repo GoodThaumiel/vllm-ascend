@@ -9,7 +9,7 @@ case "$prefill_profile" in
     baseline)
         gmm2=baseline
         ;;
-    mnbt8192)
+    mnbt8192|mnbt8192-wy-cube)
         gmm2=quant16-fused-epi-scale
         wy_flags+=(
             -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON
@@ -18,9 +18,12 @@ case "$prefill_profile" in
             -DREPLAYSSM_WY_REUSE_BETA_BROADCAST=ON
             -DREPLAYSSM_CONV_TILE_ROWS=64
         )
+        if [[ "$prefill_profile" == mnbt8192-wy-cube ]]; then
+            wy_flags+=(-DREPLAYSSM_WY_BLOCKED_SOLVE=ON)
+        fi
         ;;
     *)
-        printf 'Unknown 310P prefill profile: %s (expected baseline or mnbt8192)\n' "$prefill_profile" >&2
+        printf 'Unknown 310P prefill profile: %s (expected baseline, mnbt8192, or mnbt8192-wy-cube)\n' "$prefill_profile" >&2
         exit 2
         ;;
 esac

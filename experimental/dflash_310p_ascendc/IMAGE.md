@@ -34,6 +34,10 @@ baseline 的容器可用
 同版源码和实际映射到两 rank 的算子库哈希。
 服务参数与配对口径见 [MNBT 8192 验收](MNBT8192_HOTSPOTS.md#25-组合构建与-tp2-代理)。
 
+单独验证 WY 的 Cube 分块前代时，用 `PREFILL_OP_PROFILE=mnbt8192-wy-cube`
+构建第三份镜像，并以 `mnbt8192` 为对照。沿用同一份服务配置。
+算子测试和精度结果见 [WY 分块前代对照](MNBT8192_HOTSPOTS.md#30-wy-分块前代的-cube-块外更新)。
+
 ### 默认路径
 
 - DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。

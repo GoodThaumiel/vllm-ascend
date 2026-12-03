@@ -11,6 +11,9 @@
 
 #include "compute_wy_cube.h"
 #include "compute_wy_lambda_table.h"
+#ifdef REPLAYSSM_WY_BLOCKED_SOLVE
+#include "compute_wy_block_cube.h"
+#endif
 
 namespace ChunkGatedDeltaRuleComputeWy {
 
@@ -110,6 +113,9 @@ class KernelComputeWy {
     cubeGemm_.Init(&tiling->mmAttn, &tiling->mmSquare, &tiling->mmApplyU, &tiling->mmApplyW, pipe_,
                    mmLocalWsBuf_.Get<uint8_t>(), localWsBytes, workspace, tiling->launch.workspaceOffset,
                    perCoreWorkspaceBytes_, usedCoreNum_, kHeadDim_, vHeadDim_);
+#ifdef REPLAYSSM_WY_BLOCKED_SOLVE
+    blockCube_.Init(pipe_);
+#endif
 
     uint32_t maxAlign = (alignK_ > alignV_ ? alignK_ : alignV_);
     if (maxAlign < FIXED_CHUNK_SIZE) {
@@ -686,11 +692,11 @@ class KernelComputeWy {
 #ifdef REPLAYSSM_WY_PAIRED
   __aicore__ inline void SolvePair(
       const LocalTensor<float> matrix, LocalTensor<float> w, LocalTensor<float> u,
-      LocalTensor<float> coefficients, LocalTensor<float> broadcast, uint32_t solveRows) {
+      LocalTensor<float> coefficients, LocalTensor<float> broadcast, uint32_t solveRows, uint32_t firstCol = 0) {
     const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(alignK_ / FLOAT_PER_BLOCK), 0, 1};
     const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(alignV_ / FLOAT_PER_BLOCK), 0, 1};
     constexpr uint32_t coeffCount = SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE;
-    for (uint32_t col = 0; col + 1 < solveRows; ++col) {
+    for (uint32_t col = firstCol; col + 1 < solveRows; ++col) {
       const uint32_t colInBatch = col % SOLVE_COLUMN_BATCH;
       if (colInBatch == 0) {
         Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>(),
@@ -714,6 +720,58 @@ class KernelComputeWy {
       PipeBarrier<PIPE_V>();
     }
   }
+#ifdef REPLAYSSM_WY_BLOCKED_SOLVE
+  static constexpr uint32_t SOLVE_SPLIT = FIXED_CHUNK_SIZE / 2;
+  static_assert(SOLVE_SPLIT % SOLVE_COLUMN_BATCH == 0);
+  static_assert(WyBlockCube::TILE == FIXED_CHUNK_SIZE);
+
+  __aicore__ inline void UpdateBlockTail(LocalTensor<float> rhs, uint32_t dim, uint32_t lda,
+                                         LocalTensor<half> packedRhs, LocalTensor<float> scratch) {
+    constexpr uint32_t halfTile = SOLVE_SPLIT * FIXED_CHUNK_SIZE;
+    constexpr uint32_t c0 = WyBlockCube::C0;
+    constexpr uint32_t halfStrip = SOLVE_SPLIT * c0;
+    const BinaryRepeatParams outputStride{
+        1, 1, 1, static_cast<uint8_t>(lda / FLOAT_PER_BLOCK),
+        static_cast<uint8_t>(lda / FLOAT_PER_BLOCK), c0 / FLOAT_PER_BLOCK};
+    for (uint32_t offset = 0; offset < dim; offset += FIXED_CHUNK_SIZE) {
+      BuildHalfSplit(packedRhs, packedRhs[halfTile], rhs[offset], scratch,
+                     SOLVE_SPLIT, FIXED_CHUNK_SIZE, lda, FIXED_CHUNK_SIZE);
+      auto result = blockCube_.Multiply(packedRhs);
+      for (uint32_t n = 0; n < WyBlockCube::BLOCKS; ++n) {
+        auto strip = result[n * WyBlockCube::STRIP];
+        Add(strip, strip, strip[halfStrip], halfStrip);
+      }
+      PipeBarrier<PIPE_V>();
+      for (uint32_t n = 0; n < WyBlockCube::BLOCKS; ++n) {
+        auto dst = rhs[SOLVE_SPLIT * lda + offset + n * c0];
+        Add(dst, dst, result[n * WyBlockCube::STRIP], static_cast<uint64_t>(c0),
+            static_cast<uint8_t>(SOLVE_SPLIT), outputStride);
+      }
+      PipeBarrier<PIPE_V>();
+      blockCube_.Free(result);
+    }
+  }
+
+  __aicore__ inline void SolvePairBlocked(const LocalTensor<float> matrix, LocalTensor<float> w,
+                                          LocalTensor<float> u, LocalTensor<half> packedRhs,
+                                          LocalTensor<float> coefficients, LocalTensor<float> scratch) {
+    SolvePair(matrix, w, u, coefficients, scratch, SOLVE_SPLIT);
+    auto packedA = storeBuf_.Get<half>();
+    const auto lowerLeft = matrix[SOLVE_SPLIT * FIXED_CHUNK_SIZE];
+    // [A_hi A_hi; A_lo 0] @ [R_hi; R_lo] gives two 32-row contributions.
+    // Sum them in FP32 before adding the off-diagonal update to the RHS.
+    Duplicate(packedA, static_cast<half>(0), ATTEN_ELEMS);
+    PipeBarrier<PIPE_V>();
+    BuildHalfSplit(packedA, packedA[SOLVE_SPLIT * FIXED_CHUNK_SIZE], lowerLeft, scratch,
+                   SOLVE_SPLIT, SOLVE_SPLIT, FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
+    CastFloatRowsToHalfStrided(packedA[SOLVE_SPLIT], lowerLeft, SOLVE_SPLIT, SOLVE_SPLIT,
+                               FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
+    blockCube_.LoadLeft(packedA);
+    UpdateBlockTail(w, kHeadDim_, alignK_, packedRhs, scratch);
+    UpdateBlockTail(u, vHeadDim_, alignV_, packedRhs, scratch);
+    SolvePair(matrix, w, u, coefficients, scratch, FIXED_CHUNK_SIZE, SOLVE_SPLIT);
+  }
+#endif
 #endif
 
   template <bool reuseGram>
@@ -834,10 +892,18 @@ class KernelComputeWy {
     }
 #endif
 #ifdef REPLAYSSM_WY_BATCH_SOLVE_COLUMNS
-    SolvePair(attnLocal, rhs, u, halfLocal.template ReinterpretCast<float>(), scratch, solveRows);
+    auto coeff = halfLocal.template ReinterpretCast<float>();
 #else
-    SolvePair(attnLocal, rhs, u, expGLocal, scratch, solveRows);
+    auto coeff = expGLocal;
 #endif
+#ifdef REPLAYSSM_WY_BLOCKED_SOLVE
+    if (solveRows == FIXED_CHUNK_SIZE) {
+      SolvePairBlocked(attnLocal, rhs, u, halfLocal, coeff, scratch);
+    } else
+#endif
+    {
+      SolvePair(attnLocal, rhs, u, coeff, scratch, solveRows);
+    }
 #ifdef REPLAYSSM_WY_STOP_SOLVE
     PipeBarrier<PIPE_ALL>();
     return;
@@ -919,6 +985,9 @@ class KernelComputeWy {
 
   TPipe* pipe_{nullptr};
   bool valid_{false};
+#ifdef REPLAYSSM_WY_BLOCKED_SOLVE
+  WyBlockCube blockCube_;
+#endif
 #ifdef REPLAYSSM_WY_PAIRED
   TBuf<TPosition::VECCALC> pairedRhsBuf_;
 #endif
