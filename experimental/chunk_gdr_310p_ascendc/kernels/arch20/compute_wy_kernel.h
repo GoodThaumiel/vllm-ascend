@@ -363,10 +363,12 @@ class KernelComputeWy {
     StoreBhtdChunk(qKernelGm_, qHalf, b, kHeadIdx, tokenStart, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
 
+#ifndef REPLAYSSM_WY_EARLY_K_STORE
     LoadBthdChunk(kGm_, qHalf, b, tokenStart, kHeadIdx, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
     StoreBhtdChunk(kKernelGm_, qHalf, b, kHeadIdx, tokenStart, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+#endif
   }
   __aicore__ inline void BuildCumulativeG(uint32_t b, uint32_t vHeadIdx, uint32_t tokenStart, LocalTensor<float> gLocal,
                                           LocalTensor<float> expGLocal, LocalTensor<float> gRaw,
@@ -772,6 +774,15 @@ class KernelComputeWy {
     // both the g gather source and the in-flight Kβ product.
     SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
     BuildCumulativeG(b, vHeadIdx, tokenStart, gLocal, expGLocal, reduceScratch, attnLocal, ATTEN_ELEMS);
+
+#ifdef REPLAYSSM_WY_EARLY_K_STORE
+    if (firstValueHead) {
+      // Both K slices are still resident. The first Gram iteration below drains
+      // MTE3 before halfLocal can be overwritten by the V load.
+      SyncEvent<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
+      StoreBhtdChunk(kKernelGm_, halfLocal, b, kHeadIdx, tokenStart, kNumHead_, kHeadDim_, alignK_);
+    }
+#endif
 
     // Cube first forms K @ K^T from the original fp16 K values. Applying beta
     // afterwards in fp32 avoids the old extra rounding of fp16(beta*K) in the

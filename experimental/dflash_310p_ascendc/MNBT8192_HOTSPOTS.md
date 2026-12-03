@@ -1310,3 +1310,64 @@ GMM2 的四次调用在 A→B 回收约 30.4 ms，占该段 task sum 改善约
   "prefill_splitfuse_query_split": true
 }
 ```
+
+## 29. WY 提前写回 K 与共享 Gram 阶段计时
+
+在 paired WY 的第一条 value-head task 中，两片 FP16 K 已完整装入
+`halfLocal`。`REPLAYSSM_WY_EARLY_K_STORE=ON` 从这块 UB 写回
+K，省掉任务尾部的 K 回读。提前的 MTE3 读取开始前等待 MTE2，
+随后首个 Gram tile 的 MTE3→MTE2 同步负责在装入 V 前收尾。
+W/U 的 FP32 求解、K 的输出布局和 UB 分配沿用原路径。
+
+对照使用 `mnbt8192` 的完整 WY 产物。候选以相同的 paired、
+单 GM staging、共享 Gram、批量列系数和 beta 复用重新构建，并
+打开提前写回。使用 Makefile 生成器和 CANN 9.2.1。
+
+```bash
+cmake -S experimental/chunk_gdr_310p_ascendc -B "$BUILD" \
+  -DCMAKE_BUILD_TYPE=Release -DSOC_VERSION=Ascend310P3 \
+  -DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON \
+  -DREPLAYSSM_WY_REUSE_GRAM_PER_KEY_HEAD=ON -DREPLAYSSM_WY_BATCH_SOLVE_COLUMNS=ON \
+  -DREPLAYSSM_WY_REUSE_BETA_BROADCAST=ON -DREPLAYSSM_WY_EARLY_K_STORE=ON
+cmake --build "$BUILD" -j1 --target replayssm_310p_compute_wy
+python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --device 0 \
+  --library "$LIBRARY" --wy-tokens 128 6144 8192 --fingerprint --iterations 25
+```
+
+Ascend310P3 单 rank，CANN 9.2.1、torch_npu 2.10.0.post7，
+B1、HK8/HV16、K/V dim128、chunk64，A/B/B/A 各次预热 5 次、
+采样 25 次。Q/K/W/U/G 指纹逐字节一致。下表为两轮 p50 中位数。
+
+| 行数 | 对照 (ms) | 提前写回 (ms) | 改善 |
+| ---: | ---: | ---: | ---: |
+| 128 | 0.4322 | 0.4184 | 3.19% |
+| 6144 | 10.8297 | 10.7974 | 0.30% |
+| 8192 | 14.3607 | 14.3125 | 0.34% |
+
+8192 行省一次约 16 MiB 的逻辑 GM 读，算子 p50 仅回收
+0.048 ms。主场景继续使用原 `mnbt8192` 产物。
+补测 D64、B2 和 2048 行，以及每四块插入 1/16/33/63 有效行的尾块
+组合，五路输出指纹也全部一致。尾块 6144/8192 行时延为
+10.8703→10.7868 / 14.4189→14.3639 ms，各预热 5 次、采样 16 次。
+
+阶段计时以同一 `mnbt8192` WY 为全量对照。分别构建
+`REPLAYSSM_WY_STAGE_CUTOFF=gram/rhs/solve`，保留共享 Gram、
+列 batching 和 beta 复用，以 `--profile-only` 记录设备 Event。
+阶段截断只用于测时，累计差用于定位余量。
+
+按 full/gram/rhs/solve/solve/rhs/gram/full 顺序跑两轮，每个
+用例预热 5 次、采样 25 次。下表为同档两轮 p50 的中位数，单位 ms。
+`Gram` 列包含产生 Gram 之前的 K、beta 和衰减准备。
+
+| 行数 | 到 Gram | 到 RHS 就绪 | 到 solve 完成 | 完整 | solve 与 RHS 差 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 6144 | 1.135 | 1.708 | 10.420 | 10.856 | 8.713 |
+| 8192 | 1.339 | 2.213 | 13.882 | 14.410 | 11.669 |
+
+8192 行的两个 RHS 前代约占完整时长的 81%。此差值包含阶段切分对
+流水的影响。后续 Cube 对照可以把 64 行分成 32+32，两个对角块保留
+FP32 前代，将一次块外更新单独替换并测时。CPU 先在随机、相关 K、
+近零衰减各 48 个任务比较。块外 FP16 单次乘积的最终 FP16 相对
+L2 最大约 8.0e-4。对系数和 RHS 做半精度高低位拆分，累加三项
+乘积后降低到 5.8e-6–1.2e-5。与原 FP32 前代相比仍有舍入差，
+这些数值只覆盖 CPU 算术，设备的 Cube 精度和时延待测。
