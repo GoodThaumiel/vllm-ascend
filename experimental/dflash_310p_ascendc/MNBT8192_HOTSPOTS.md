@@ -592,3 +592,28 @@ done
 
 每个变体只增加一个 FP16 输入缓冲，48/64 行的显式 UB 占用增至
 178/234 KiB。两种行数各执行上一组的四个精度用例，记录同卡 p50/p90。
+
+## 16. 单 rank 完整 MoE 路径
+
+使用 310P 的 selected-softmax TopK 和现有路由前动态量化。从固定的
+router logits 起，覆盖 TopK、路由、GMM1、SwiGLU、GMM2 和 token
+unpermute。保持 GMM1 原样，对比服务 A/B 的 epi16 GMM2 与
+16 行量化、融合尾部和 scale 复用组合。几何为 256 experts、top8、
+TP2 单 rank 的 D2048/I256、FP32 权重 scale。
+
+```bash
+for job in baseline-1 candidate-1 candidate-2 baseline-2; do
+  case "$job" in
+    baseline-*) build="$ARTIFACTS/build-gmm-baseline" ;;
+    candidate-*) build="$ARTIFACTS/build-gmm-quant16-fused-epi-scale" ;;
+  esac
+  python3 -m experimental.gmm_310p_ascendc.bench_moe_chain \
+    --library "$build/libreplayssm_310p_prefill_gmm_torch.so" \
+    --rows 6144 8192 --warmup 5 --repeats 25 --output "$RESULTS/moe-$job.json"
+done
+```
+
+每个进程先验证选中专家与预设分布逐位一致，再在同一份 SwiGLU
+输出上用 CANN 原生 GMM2 验证合并后的结果。对照两个库的输出 SHA256
+和 p50/p90。单算子 Event 与整条 MoE 流的 Event、同步 wall 分别记录。
+该探针不含模型 gate 投影、shared expert、TP 归约或服务调度。
