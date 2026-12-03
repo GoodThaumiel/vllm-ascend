@@ -133,7 +133,7 @@ def run_case(name, device, args):
     )
     layer.rearrange_mixed_qkv = MethodType(QwenGatedDeltaNetAttention.rearrange_mixed_qkv, layer)
     context = SimpleNamespace(attn_metadata={layer.prefix: meta}, is_draft_model=False, capturing=False)
-    config = SimpleNamespace(prefill_gdn_index_ops=False, prefill_gdn_flat_cat=True)
+    config = SimpleNamespace(prefill_gdn_index_ops=False, prefill_gdn_flat_cat=args.image_profile != "baseline")
 
     def reset():
         conv_state.copy_(conv_seed)
@@ -149,6 +149,8 @@ def run_case(name, device, args):
         modes = CONV_INPUT_MODES
     elif args.compare_split_qkv:
         modes = CONV_OUTPUT_MODES
+    elif args.image_profile is not None:
+        modes = (args.image_profile,)
     ops = torch.ops.prefill_310p_conv
     dense_conv = SimpleNamespace(conv_tile32=ops.conv_tile32)
     if hasattr(ops, "conv_strided"):
@@ -159,8 +161,8 @@ def run_case(name, device, args):
         indexed_conv.conv_indexed = ops.conv_indexed
 
     def use_mode(mode):
-        config.prefill_gdn_index_ops = mode != "index_put"
-        if mode == "direct_qkv":
+        config.prefill_gdn_index_ops = mode not in ("index_put", "baseline")
+        if mode in ("direct_qkv", "candidate"):
             return nullcontext()
         conv_ops = indexed_conv if mode in ("indexed_conv", "packed_qkv") else dense_conv
         return patch.object(torch.ops, "prefill_310p_conv", conv_ops)
@@ -182,7 +184,8 @@ def run_case(name, device, args):
                 for cache, seed in ((conv_state, conv_seed), (ssm_state, ssm_seed)):
                     torch.testing.assert_close(cache[0].cpu(), seed[0].cpu(), rtol=0, atol=0)
                     torch.testing.assert_close(cache[-1].cpu(), seed[-1].cpu(), rtol=0, atol=0)
-        assert records[modes[0]] == records[modes[1]], records
+        if len(modes) == 2:
+            assert records[modes[0]] == records[modes[1]], records
         for mode in (*modes, *reversed(modes)):
             with use_mode(mode):
                 for _ in range(args.warmup):
@@ -226,6 +229,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--compare-indexed-conv", action="store_true")
     modes.add_argument("--compare-split-qkv", action="store_true")
+    modes.add_argument("--image-profile", choices=("baseline", "candidate"), help="Run one cumulative image profile")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
@@ -235,6 +239,10 @@ def main():
     torch.npu.set_device(device)
     torch.npu.set_compile_mode(jit_compile=False)
     runtime = inspect_runtime(args.package, args.device, check_conv=True, check_optional_prefill=True)
+    if args.image_profile is not None:
+        optimized = args.image_profile == "candidate"
+        if any(runtime[key] != optimized for key in ("conv_strided", "conv_indexed", "conv_split_qkv")):
+            raise RuntimeError("The loaded Conv1d bundle does not match the selected image profile")
     if (args.compare_indexed_conv or args.compare_split_qkv) and not hasattr(
         torch.ops.prefill_310p_conv, "conv_indexed"
     ):

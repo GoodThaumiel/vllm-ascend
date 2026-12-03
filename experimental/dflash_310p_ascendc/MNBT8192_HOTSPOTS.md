@@ -2865,3 +2865,27 @@ WY 和 MoE 路由元数据。GMM1 kernel 本体增加
 移除的布局整理及搬运一起看。该结果为单 rank
 四层 target prefill。真实 TP2 端到端及原始 3200 ms
 设备任务和仍按第 8、21 节验收。
+
+### 最终镜像的 K5 和 K7 混排 GDN
+
+同一对镜像和设备。用目标 GDN 的 `_forward_core`
+入口混排四个 prefill 请求，以及 4 或 48 个 verify
+请求，总计 8192 行。两侧均启用 Mamba align、
+前缀缓存语义和同一份 grouped RGDR。候选启用
+prefill IndexCopy、紧凑 padding 和 indexed Conv1d
+直接写回 Q/K/V。用同一组固定输入和初始缓存，
+分别以 `--image-profile baseline` 和
+`--image-profile candidate` 运行 `bench_mixed_gdn`。
+
+| Draft K | Verify 请求 | baseline (ms) | candidate (ms) | 降幅 |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 4 | 38.806 | 27.413 | 29.36% |
+| 5 | 48 | 40.306 | 28.429 | 29.47% |
+| 7 | 4 | 38.228 | 27.164 | 28.94% |
+| 7 | 48 | 41.115 | 29.074 | 29.28% |
+
+每轮预热 4 次、同步 wall 采样 10 次。K5 按 A/B/B/A
+运行，每次在进程内各测两轮，取同侧四轮 p50 中位数。
+K7 各测一个进程，取两轮 p50 中位数。四组前向
+输出及 Conv/SSM backing 逐位一致，保留槽通过检查。
+测量范围是混排 GDN core，包含本层 verify 与 prefill。
