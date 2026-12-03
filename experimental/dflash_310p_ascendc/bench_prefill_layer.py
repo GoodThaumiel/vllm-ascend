@@ -194,7 +194,28 @@ def compare_hybrid(reference, current):
     return comparisons
 
 
-def measure_case(f, lengths, routing, device, args, context, attention=None):
+def profile_forward(call, output_dir):
+    from torch_npu import profiler
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    config = profiler._ExperimentalConfig(
+        profiler_level=profiler.ProfilerLevel.Level1,
+        aic_metrics=profiler.AiCMetrics.PipeUtilization,
+        export_type=profiler.ExportType.Text,
+    )
+    with profiler.profile(
+        activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+        on_trace_ready=profiler.tensorboard_trace_handler(str(output_dir)),
+        experimental_config=config,
+        schedule=lambda step: profiler.ProfilerAction.RECORD_AND_SAVE if step == 0 else profiler.ProfilerAction.NONE,
+    ) as recording:
+        with torch.profiler.record_function("REPLAYSSM_PREFILL_PROXY"):
+            call()
+            torch.npu.synchronize()
+        recording.step()
+
+
+def measure_case(f, lengths, routing, device, args, context, attention=None, profile_dir=None):
     tp2 = args.tp2
     rows = sum(lengths)
     requests = len(lengths)
@@ -371,6 +392,9 @@ def measure_case(f, lengths, routing, device, args, context, attention=None):
             torch.npu.synchronize()
             peak = (torch.npu.max_memory_allocated(device) - current) / (1024 * 1024)
             del outputs
+            if profile_dir is not None:
+                reset()
+                profile_forward(call, profile_dir / mode)
         sample = {
             "mode": mode,
             "p50_ms": statistics.median(samples),
@@ -384,6 +408,8 @@ def measure_case(f, lengths, routing, device, args, context, attention=None):
             sample["attention_segments"] = segments
         if tp2 or attention:
             sample["wall_ms"] = samples
+        if profile_dir is not None:
+            sample["profile_dir"] = str(profile_dir / mode)
         cases.append(sample)
     for case in cases:
         for name, digest in cases[0]["fingerprints"].items():
@@ -419,7 +445,12 @@ def run(args, device, rank):
                 context.attn_metadata["target"] = attention.metadata
             lengths = target_attention.CASES[case][0] if attention else CASES[case]
             for routing in args.routing:
-                result = measure_case(f, lengths, routing, device, args, context, attention)
+                profile_dir = args.profile_dir
+                if profile_dir is not None:
+                    if rank is not None:
+                        profile_dir /= f"rank{rank}"
+                    profile_dir = profile_dir / case / routing
+                result = measure_case(f, lengths, routing, device, args, context, attention, profile_dir)
                 result["name"] = case
                 if attention:
                     result["context_lengths"] = attention.contexts
@@ -482,6 +513,7 @@ def main():
     parser.add_argument("--hybrid-cases", nargs="+", choices=HYBRID_CASES)
     parser.add_argument("--split-attention", action="store_true")
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
+    parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
