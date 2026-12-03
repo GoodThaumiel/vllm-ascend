@@ -15,6 +15,12 @@ constexpr uint32_t kHistory = 3;
 constexpr uint32_t kHalfBlock = 16;
 constexpr uint32_t kFloatBlock = 8;
 constexpr uint64_t kVecWidth = 64;
+constexpr uint32_t kInputTileElements = (kRows + kHistory) * kChannels;
+#ifdef REPLAYSSM_CONV_PREFETCH
+constexpr bool kPrefetch = true;
+#else
+constexpr bool kPrefetch = false;
+#endif
 
 class ConvPrefill {
 public:
@@ -34,7 +40,7 @@ public:
         stateLen_ = stateLen;
         tokens_ = tokens;
         numSlots_ = numSlots;
-        pipe_.InitBuffer(xHalf_, (kRows + kHistory) * kChannels * sizeof(half));
+        pipe_.InitBuffer(xHalf_, (kPrefetch ? 2 : 1) * kInputTileElements * sizeof(half));
         pipe_.InitBuffer(weights_, (kHistory + 1) * kChannels * sizeof(float));
         pipe_.InitBuffer(xFloat_, (kRows + kHistory) * kChannels * sizeof(float));
         pipe_.InitBuffer(acc_, kRows * kChannels * sizeof(float));
@@ -68,26 +74,38 @@ public:
 
             const auto seqStart = static_cast<uint32_t>(start);
             const auto seqEnd = static_cast<uint32_t>(end);
+            uint32_t inputOffset = 0;
             for (uint32_t row = seqStart; row < seqEnd; row += kRows) {
                 const uint32_t rows = seqEnd - row < kRows ? seqEnd - row : kRows;
+                auto input = xHalf[inputOffset];
                 // Only the first tile draws its halo from the previous checkpoint.
                 if (row == seqStart) {
                     if (warm) {
-                        DataCopy(xHalf, state_[cacheBase], DataCopyParams{kHistory, kChannels / kHalfBlock, gap, 0});
+                        DataCopy(input, state_[cacheBase], DataCopyParams{kHistory, kChannels / kHalfBlock, gap, 0});
                     } else {
-                        Duplicate(xHalf, static_cast<half>(0), kHistory * kChannels);
+                        Duplicate(input, static_cast<half>(0), kHistory * kChannels);
                     }
-                    DataCopy(xHalf[kHistory * kChannels], x_[row * channels_ + c0],
+                    DataCopy(input[kHistory * kChannels], x_[row * channels_ + c0],
                              DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, gap, 0});
-                } else {
-                    DataCopy(xHalf, x_[(row - kHistory) * channels_ + c0],
-                             DataCopyParams{static_cast<uint16_t>(rows + kHistory), kChannels / kHalfBlock, gap, 0});
+                } else if constexpr (!kPrefetch) {
+                    LoadWithHalo(input, row, rows, c0, gap);
                 }
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                if (!kPrefetch || row == seqStart) {
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                }
+                if constexpr (kPrefetch) {
+                    inputOffset = kInputTileElements - inputOffset;
+                    const uint32_t remaining = seqEnd - row - rows;
+                    if (remaining > 0) {
+                        // Current V work uses the other half of xHalf_. The
+                        // tile-end PIPE_ALL makes this prefetch visible next time.
+                        LoadWithHalo(xHalf[inputOffset], row + rows, remaining < kRows ? remaining : kRows, c0, gap);
+                    }
+                }
                 auto xFloat = xFloat_.Get<float>();
                 auto acc = acc_.Get<float>();
-                Cast(xFloat, xHalf, RoundMode::CAST_NONE, (rows + kHistory) * kChannels);
+                Cast(xFloat, input, RoundMode::CAST_NONE, (rows + kHistory) * kChannels);
                 Duplicate(acc, 0.0f, rows * kChannels);
                 PipeBarrier<PIPE_V>();
                 // Advance activation and destination by one full channel tile per repeat.
@@ -109,7 +127,7 @@ public:
                 DataCopy(y_[row * channels_ + c0], output,
                          DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, 0, gap});
                 if (row + rows == seqEnd) {
-                    DataCopy(state_[cacheBase], xHalf[rows * kChannels],
+                    DataCopy(state_[cacheBase], input[rows * kChannels],
                              DataCopyParams{kHistory, kChannels / kHalfBlock, 0, gap});
                 }
                 PipeBarrier<PIPE_ALL>();
@@ -118,6 +136,13 @@ public:
     }
 
 private:
+    __aicore__ inline void LoadWithHalo(LocalTensor<half> input, uint32_t row, uint32_t rows,
+                                       uint32_t channel, uint16_t gap)
+    {
+        DataCopy(input, x_[(row - kHistory) * channels_ + channel],
+                 DataCopyParams{static_cast<uint16_t>(rows + kHistory), kChannels / kHalfBlock, gap, 0});
+    }
+
     TPipe pipe_;
     TBuf<TPosition::VECCALC> xHalf_, weights_, xFloat_, acc_, output_;
     GlobalTensor<half> x_, w_, state_, y_;
