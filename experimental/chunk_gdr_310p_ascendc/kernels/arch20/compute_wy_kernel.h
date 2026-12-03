@@ -37,6 +37,13 @@ constexpr uint32_t SOLVE_COLUMN_BATCH = 1;
 #endif
 static_assert(FIXED_CHUNK_SIZE % SOLVE_COLUMN_BATCH == 0);
 static_assert(SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE * FLOAT_PER_BLOCK <= ATTEN_ELEMS);
+#ifdef REPLAYSSM_WY_SOLVE_SUFFIX
+// Coefficients are stored in column groups. Within each group, every column
+// keeps the rows at and below the first column of that group.
+constexpr uint32_t SOLVE_GATHER_ELEMS = FIXED_CHUNK_SIZE * (FIXED_CHUNK_SIZE + SOLVE_COLUMN_BATCH) / 2;
+#else
+constexpr uint32_t SOLVE_GATHER_ELEMS = SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE;
+#endif
 // Must match host tiling. 310P UB is 192KB; K/V=128 fits because the solve runs
 // in two passes (W then U) with a single RHS resident, K staged through tmpBuf_,
 // and V loaded only in pass 2 (~178KB peak instead of ~242KB).
@@ -163,7 +170,7 @@ class KernelComputeWy {
     pipe_->InitBuffer(lamOffBuf_, ATTEN_ELEMS * sizeof(uint32_t));
     pipe_->InitBuffer(gOffBuf_, FIXED_CHUNK_SIZE * sizeof(uint32_t));
     pipe_->InitBuffer(betaOffBuf_, FIXED_CHUNK_SIZE * sizeof(uint32_t));
-    pipe_->InitBuffer(lane0OffBuf_, SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE * sizeof(uint32_t));
+    pipe_->InitBuffer(lane0OffBuf_, SOLVE_GATHER_ELEMS * sizeof(uint32_t));
     pipe_->InitBuffer(betaHalfBuf_, FIXED_CHUNK_SIZE * sizeof(half));
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
     if (chunkRows != nullptr) {
@@ -207,11 +214,24 @@ class KernelComputeWy {
     for (uint32_t i = 0; i < FIXED_CHUNK_SIZE; ++i) {
       gOff.SetValue(i, i * vNumHead_ * static_cast<uint32_t>(sizeof(float)));
       betaOff.SetValue(i, i * vNumHead_ * static_cast<uint32_t>(sizeof(half)));
+#ifndef REPLAYSSM_WY_SOLVE_SUFFIX
       for (uint32_t colInBatch = 0; colInBatch < SOLVE_COLUMN_BATCH; ++colInBatch) {
         lane0.SetValue(colInBatch * FIXED_CHUNK_SIZE + i,
                        (i * FIXED_CHUNK_SIZE + colInBatch) * static_cast<uint32_t>(sizeof(float)));
       }
+#endif
     }
+#ifdef REPLAYSSM_WY_SOLVE_SUFFIX
+    uint32_t index = 0;
+    for (uint32_t group = 0; group < FIXED_CHUNK_SIZE; group += SOLVE_COLUMN_BATCH) {
+      for (uint32_t col = 0; col < SOLVE_COLUMN_BATCH; ++col) {
+        for (uint32_t row = group; row < FIXED_CHUNK_SIZE; ++row) {
+          lane0.SetValue(index++, (row * FIXED_CHUNK_SIZE + col) * static_cast<uint32_t>(sizeof(float)));
+        }
+      }
+    }
+    SyncEvent<HardEvent::S_V>(HardEvent::S_V);
+#endif
   }
 
   __aicore__ inline void Process() {
@@ -695,18 +715,32 @@ class KernelComputeWy {
       LocalTensor<float> coefficients, LocalTensor<float> broadcast, uint32_t solveRows, uint32_t firstCol = 0) {
     const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(alignK_ / FLOAT_PER_BLOCK), 0, 1};
     const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(alignV_ / FLOAT_PER_BLOCK), 0, 1};
-    constexpr uint32_t coeffCount = SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE;
     for (uint32_t col = firstCol; col + 1 < solveRows; ++col) {
       const uint32_t colInBatch = col % SOLVE_COLUMN_BATCH;
+#ifdef REPLAYSSM_WY_SOLVE_SUFFIX
+      const uint32_t group = col - colInBatch;
+      const uint32_t gatheredRows = FIXED_CHUNK_SIZE - group;
+      const uint32_t firstRowInGroup = group;
+#else
+      constexpr uint32_t gatheredRows = FIXED_CHUNK_SIZE;
+      constexpr uint32_t firstRowInGroup = 0;
+#endif
       if (colInBatch == 0) {
-        Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>(),
+        const uint32_t coeffCount = SOLVE_COLUMN_BATCH * gatheredRows;
+#ifdef REPLAYSSM_WY_SOLVE_SUFFIX
+        // Sum the sizes of the preceding column groups.
+        const uint32_t gatherOffset = col * (FIXED_CHUNK_SIZE + gatheredRows + SOLVE_COLUMN_BATCH) / 2;
+#else
+        constexpr uint32_t gatherOffset = 0;
+#endif
+        Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>()[gatherOffset],
                col * static_cast<uint32_t>(sizeof(float)), coeffCount);
         PipeBarrier<PIPE_V>();
         Brcb(broadcast, coefficients, coeffCount / FLOAT_PER_BLOCK,
              {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
         PipeBarrier<PIPE_V>();
       }
-      auto scales = broadcast[(colInBatch * FIXED_CHUNK_SIZE + col + 1) * FLOAT_PER_BLOCK];
+      auto scales = broadcast[(colInBatch * gatheredRows + col + 1 - firstRowInGroup) * FLOAT_PER_BLOCK];
       const uint8_t rows = static_cast<uint8_t>(solveRows - col - 1);
       for (uint32_t offset = 0; offset < kHeadDim_; offset += FLOAT_VEC_LEN) {
         MulAddDst(w[(col + 1) * alignK_ + offset], w[col * alignK_ + offset],

@@ -38,6 +38,11 @@ baseline 的容器可用
 构建第三份镜像，并以 `mnbt8192` 为对照。沿用同一份服务配置。
 算子测试和精度结果见 [WY 分块前代对照](MNBT8192_HOTSPOTS.md#30-wy-分块前代的-cube-块外更新)。
 
+验证保持 FP32 前代顺序的 WY 系数裁剪时，使用
+`PREFILL_OP_PROFILE=mnbt8192-wy-suffix`，以 `mnbt8192` 为对照。
+模型、服务参数和请求数据保持一致。构建与算子数据见
+[WY 系数裁剪](MNBT8192_HOTSPOTS.md#32-wy-前代裁剪系数的-gather-和-broadcast)。
+
 ### 默认路径
 
 - DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。
