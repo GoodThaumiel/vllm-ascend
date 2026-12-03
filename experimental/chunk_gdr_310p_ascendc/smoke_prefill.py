@@ -3,6 +3,9 @@
 
 import argparse
 import json
+import math
+import statistics
+from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
@@ -14,15 +17,17 @@ from vllm_ascend._310p.ops.gdn_prefill import (
 )
 
 
-def check_conv(device):
+def check_conv(device, layouts, library, iterations):
     from vllm_ascend.utils import enable_custom_op
 
     if not enable_custom_op():
         raise RuntimeError("The installed native 310P Conv1d operator is required")
-    if load_prefill_conv_library() is None:
+    if library is not None:
+        torch.ops.load_library(str(library.resolve(strict=True)))
+    elif load_prefill_conv_library() is None:
         raise RuntimeError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
     channels, history = 4096, 10
-    for lengths in ((1, 2, 3, 33), (111, 497, 1040, 2353), (1999, 2002), (2048, 2048)):
+    for lengths in layouts:
         batch = len(lengths)
         print(f"Conv1d lengths={lengths}: prepare inputs", flush=True)
         x = (torch.randn(sum(lengths), channels) * 0.20).half().to(device)
@@ -54,7 +59,34 @@ def check_conv(device):
         for begin in range(0, x.shape[0], 128):
             end = begin + 128
             torch.testing.assert_close(actual[begin:end].cpu(), expected[begin:end].cpu(), atol=0, rtol=0)
-        print(json.dumps({"stage": "conv", "lengths": lengths, "status": "PASSED"}), flush=True)
+        report = {"stage": "conv", "lengths": lengths, "status": "PASSED"}
+        if iterations:
+            conv = torch.ops.prefill_310p_conv.conv_tile32
+            weight = weight.contiguous()
+            warm = warm.int()
+            state = candidate[1:]
+            seed_state = base[1:]
+            warmup = 5
+            for _ in range(warmup):
+                state.copy_(seed_state)
+                conv(x, weight, state, offsets, slots, warm)
+            torch.npu.synchronize()
+            start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+            samples = []
+            for _ in range(iterations):
+                state.copy_(seed_state)
+                start.record()
+                conv(x, weight, state, offsets, slots, warm)
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end))
+            report.update(
+                conv_device_p50_ms=statistics.median(samples),
+                conv_device_p90_ms=sorted(samples)[math.ceil(iterations * 0.9) - 1],
+                warmup=warmup,
+                iterations=iterations,
+            )
+        print(json.dumps(report), flush=True)
 
 
 def check_checkpoint(device):
@@ -81,14 +113,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--stage", choices=("conv", "checkpoint"), required=True)
+    parser.add_argument("--library", type=Path, help="Use an isolated prefill Conv1d library")
+    parser.add_argument("--conv-lengths", action="append", type=int, nargs="+", help="Packed sequence lengths")
+    parser.add_argument("--iterations", type=int, default=0, help="Timed Conv1d samples per shape")
     args = parser.parse_args()
+    if args.stage != "conv" and (args.library or args.conv_lengths or args.iterations):
+        parser.error("Convolution library, shapes and time samples require --stage conv")
+    if args.iterations < 0 or any(
+        len(lengths) > 128 or sum(lengths) > 16384 or any(length <= 0 for length in lengths)
+        for lengths in args.conv_lengths or ()
+    ):
+        parser.error("Expected up to 128 positive sequence lengths with at most 16384 tokens")
     torch.manual_seed(310)
     torch.set_num_threads(1)
     device = torch.device(f"npu:{args.device}")
     torch.npu.set_device(device)
     torch.npu.set_compile_mode(jit_compile=False)
     if args.stage == "conv":
-        check_conv(device)
+        layouts = args.conv_lengths or ((1, 2, 3, 33), (111, 497, 1040, 2353), (1999, 2002), (2048, 2048))
+        check_conv(device, layouts, args.library, args.iterations)
     else:
         check_checkpoint(device)
 

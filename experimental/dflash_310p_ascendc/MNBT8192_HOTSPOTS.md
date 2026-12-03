@@ -519,3 +519,30 @@ beta。新构建在读入 beta 后展开一次，并保存在尚未使用的 `st
 128/6144/8192 行比对五个输出指纹，再报告 6144/8192 行的 NPU
 Event p50/p90。若设备计时有稳定收益，再沿第 12 节测试 8192 行
 合成单层 GDN。
+
+## 15. Prefill Conv1d 的行 tile
+
+8192 行的 tile32 设备剖析中，Vector ratio 约 0.885–0.887。48/64
+行消融只增大单次向量任务，降低 tile 循环和 PIPE_ALL 的次数，保留
+FP32 MulAddDst、SiLU 及 FP16 状态。显式 UB 分配分别为 104.5、
+152.5、200.5 KiB。64 行的 SiLU 由 CANN 按原 repeat 上限分段。
+运行时入口名称沿用 `conv_tile32`，用构建参数区分三组结果。
+
+```bash
+conv=experimental/chunk_gdr_310p_ascendc
+for rows in 32 48 64; do
+  build="$RESULTS/build-conv-$rows"
+  cmake -S "$conv" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DREPLAYSSM_BUILD_PREFILL_CONV=ON -DREPLAYSSM_CONV_TILE_ROWS="$rows"
+  cmake --build "$build" -j1 --target prefill_310p_conv
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke_prefill --stage conv \
+    --library "$build/libprefill_310p_conv.so" --iterations 25 \
+    --conv-lengths 1 2 3 31 32 33 47 48 49 63 64 65 \
+    --conv-lengths 2048 2048 2048 --conv-lengths 2048 2048 2048 2048 \
+    --conv-lengths 3601 3599 992 | tee "$RESULTS/conv-rows-$rows.jsonl"
+done
+```
+
+先比对原生的输出与整份状态，再比较同卡 NPU Event 的 p50/p90。
+每次调用前的状态重置在计时之外。尾块、短序列和冷暖状态混合均
+参与比对。单算子时延只用于筛选端到端候选。
