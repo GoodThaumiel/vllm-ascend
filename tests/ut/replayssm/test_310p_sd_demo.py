@@ -205,12 +205,12 @@ class TestReplaySSM310PServe(unittest.TestCase):
                 self._check_verify_dispatch((k + 1, 1, 2), k, "mtp", (k + 1, 1, 1))
 
     def test_dflash_dispatch_for_full_and_short_windows(self):
-        # K=4/5 keep physical width 6 and use the supported vector verify.
-        for k, width, variant in ((1, 4, 2), (2, 4, 2), (3, 4, 2), (4, 6, 1), (5, 6, 1), (6, 8, 2), (7, 8, 2)):
+        dispatches = ((1, 4, 2, 2), (2, 4, 2, 2), (3, 4, 2, 2), (4, 6, 1, 2), (5, 6, 2, 4), (6, 8, 2, 2), (7, 8, 2, 2))
+        for k, width, verify, compact in dispatches:
             self.assertEqual(_cache.replayssm_sd_ring_len(16, k), 32)
             for lengths in ((k + 1, k + 1), (k + 1, 1, 2)):
                 with self.subTest(k=k, lengths=lengths):
-                    self._check_verify_dispatch(lengths, k, "dflash", (width, variant, 2))
+                    self._check_verify_dispatch(lengths, k, "dflash", (width, verify, compact))
 
     def test_mtp7_ring_keeps_32_entries_and_96_request_slots(self):
         config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=96))

@@ -41,8 +41,11 @@ def replayssm_sd_310p_dispatch(speculative_config) -> tuple[int, int, int]:
     """Return the physical verify width, verify variant and compact variant."""
     width = speculative_config.num_speculative_tokens + 1
     if speculative_config.method == "dflash":
+        if width == 6:
+            # The K=5 pilot uses the measured Cube verify and compact pair.
+            return width, 2, 4
         physical_width = max(4, width + width % 2)
-        # The grouped Cube binding currently supports physical widths 4 and 8.
+        # Keep the other DFlash modes on their existing serve variants.
         return physical_width, 2 if physical_width in (4, 8) else STATUS_VARIANT, 2
     return width, STATUS_VARIANT, COMPACT_VARIANT
 

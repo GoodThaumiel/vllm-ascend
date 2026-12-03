@@ -1,5 +1,7 @@
 # 310P DFlash MRv1 · L3 ReplaySSM SD 服务验收
 
+K=5 的 Cube verify + Cube compact v4 服务验收见 [K5 服务清单](LEVEL3_K5_SERVE.md)。
+
 在 Ascend310P3 两张空闲卡上使用 CANN 9.2.1、torch_npu
 2.10.0.post7、vLLM/vLLM-Ascend 0.30.0 和匹配的 35B-A3B W8A8
 target/drafter。沿用 TP2/DP1/PP1、MRv1、FP16 state、greedy、
@@ -195,8 +197,9 @@ HK=8、HV=16 的 ring64 约 369 MiB/rank，随固定容量变化。
 ## 5. 其余宽度
 
 K=7 正确性通过后，逐档跑 K=1–6 的 C1 双图和短窗 smoke。K=1/2/3
-的物理宽度为 4，K=4/5 为 6，K=6/7 为 8。宽度 4/8 使用 Cube，
-宽度 6 使用 V12 vector。所有档位使用 compact 2，cursor 一律用
+的物理宽度为 4，K=4/5 为 6，K=6/7 为 8。K=4 使用 V12 vector
+verify，其余档位使用 Cube verify；K=5 使用 Cube compact v4，其余
+档位使用 compact 2。Cursor 一律用
 真实逻辑宽度 `K+1`。K=1/3/5 加跑多轮接受/拒绝和 C10 补入。
 按 [310P ReplaySSM SD Serve](../replayssm_sd_310p_ascendc/LEVEL310P_SERVE.md)
 回归 MTP3/7 的 dispatch 和 C1。
