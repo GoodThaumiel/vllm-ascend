@@ -262,3 +262,83 @@ workspace 和 scale 共用上一列组已释放的 64 KiB 输出缓冲，最多�
 若极小值输入失配，先定位原有 FP16 重排和新 Cast 对次正规值的处理。
 `full` 零容差检查通过后再比较 p50/p90。需要进一步归因时，沿用第 6 节
 的 `cube` 截断比较尾部累计差；合并路径没有独立的 `layout` 截断。
+
+## 8. MNBT 8192 服务 A/B 验收
+
+单算子精度通过后，用同一源码 commit 的 `baseline/full` GMM2、paired WY
+作为对照。固定原始 8192 profile 对应的模型、DFlash K、TP2、prefix 状态、
+并发、输入、输出长度和暖机流程。分别启动服务，只更换完整构建的 GMM、WY
+库。各取一轮 trace 确认两 TP rank 的内核命中、packed prefill 行数、
+speculative 行数和 forward 次数。正式计时时关闭 profiler 和诊断。
+
+下面的函数保留当前镜像的二进制扩展，并覆盖为当前 HEAD 的源码，接收
+第 2–7 节已经构建好的两个算子目录。服务日志应显示对应 runtime 的库。
+
+```bash
+PKG=$(python3 -c 'from importlib.util import find_spec; print(next(iter(find_spec("vllm_ascend").submodule_search_locations)))')
+stage_runtime() {
+  local runtime="$RESULTS/runtime-$1" gmm_build=$2 wy_build=$3
+  mkdir "$runtime"
+  cp -aL "$PKG" "$runtime/vllm_ascend"
+  git archive HEAD vllm_ascend | tar -xf - -C "$runtime"
+  local bundle="$runtime/vllm_ascend/_310p/_operator_libs"
+  mkdir -p "$bundle/lib"
+  local build binding kernel stem
+  for stem in libreplayssm_310p_prefill_gmm libreplayssm_310p_compute_wy; do
+    if [[ "$stem" == libreplayssm_310p_prefill_gmm ]]; then
+      build=$gmm_build
+      binding="${stem}_torch.so"
+    else
+      build=$wy_build
+      binding="$stem.so"
+    fi
+    kernel="$build/lib/${stem}_kernel.so"
+    [[ -f "$kernel" ]] || kernel="$build/${stem}_kernel.so"
+    install -m 755 "$kernel" "$bundle/lib/${stem}_kernel.so"
+    install -m 755 "$build/$binding" "$bundle/$binding"
+  done
+}
+stage_runtime baseline "$RESULTS/build-gmm-baseline" "$RESULTS/build-wy-round2-baseline"
+stage_runtime candidate "${GMM_FULL_BUILD:?select a passed GMM build}" "${WY_FULL_BUILD:?select a passed WY build}"
+```
+
+`SERVE_CONFIG` 为同一启动脚本，设置 `--max-num-batched-tokens 8192`。
+`PROMPTS`、`PROMPT_COUNT`、`CONCURRENCY`、`OUTPUT_TOKENS` 使用原负载的值。
+每轮启动后检查健康，执行原有暖机。交换 A/B 顺序，按原负载的冷或热状态
+重置前缀。归档 detailed JSON 和服务日志。
+
+```bash
+# 服务 shell。SIDE 为 baseline 或 candidate。
+PYTHONPATH="$RESULTS/runtime-$SIDE${PYTHONPATH:+:$PYTHONPATH}" bash "$SERVE_CONFIG"
+```
+
+```bash
+# 客户端 shell。SIDE 与服务一致，ROUND 为轮次。
+bundle="$RESULTS/runtime-$SIDE/vllm_ascend/_310p/_operator_libs"
+bundle_digest() { sha256sum "$@" | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1; }
+curl -fsS http://127.0.0.1:18083/health
+vllm bench serve --backend vllm --host 127.0.0.1 --port 18083 \
+  --model dflash310 --tokenizer "$TARGET" --endpoint /v1/completions \
+  --dataset-name custom --dataset-path "$PROMPTS" --skip-chat-template \
+  --custom-output-len "$OUTPUT_TOKENS" --ignore-eos --temperature 0 --seed 42 \
+  --num-prompts "$PROMPT_COUNT" --max-concurrency "$CONCURRENCY" \
+  --save-result --save-detailed --result-dir "$RESULTS" --result-filename "$SIDE-$ROUND.json" \
+  --metadata mnbt=8192 "source_commit=$(git rev-parse HEAD)" \
+    "server_config_sha256=$(sha256sum "$SERVE_CONFIG" | cut -d ' ' -f 1)" \
+    "dataset_sha256=$(sha256sum "$PROMPTS" | cut -d ' ' -f 1)" \
+    "gmm_bundle_sha256=$(bundle_digest "$bundle/libreplayssm_310p_prefill_gmm_torch.so" "$bundle/lib/libreplayssm_310p_prefill_gmm_kernel.so")" \
+    "wy_bundle_sha256=$(bundle_digest "$bundle/libreplayssm_310p_compute_wy.so" "$bundle/lib/libreplayssm_310p_compute_wy_kernel.so")"
+```
+
+用和 3200 ms 基线一致的口径。批量客户端窗口用 `--metric window`，
+逐请求 p50 用 `--metric request`。如果原值来自 server forward 或
+profiler 算子累计，两种客户端口径都要单列。脚本校验逐请求 token 数、
+实际完成数、输出文本和库哈希，报告各对时延以及中位改善。服务端内核命中
+和实际调度由此前的两 rank trace 核对。
+
+```bash
+python3 scripts/replayssm/compare_mnbt8192_ab.py --metric window \
+  --pair "$RESULTS/baseline-1.json" "$RESULTS/candidate-1.json" \
+  --pair "$RESULTS/baseline-2.json" "$RESULTS/candidate-2.json" \
+  --output "$RESULTS/e2e-ab.json"
+```
