@@ -137,6 +137,10 @@ def custom_linear(x: torch.Tensor, weight: torch.Tensor, cores: int, fp32_accum:
     return out
 
 
+def native_linear_from_nd(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return F.linear(torch_npu.npu_format_cast(x, NZ), weight)
+
+
 def run_rows(args: argparse.Namespace, device: torch.device) -> list[dict]:
     implementations = ("native", "custom") if args.impl == "both" else (args.impl,)
     fp32_accum = args.accum_dtype == "fp32"
@@ -151,8 +155,9 @@ def run_rows(args: argparse.Namespace, device: torch.device) -> list[dict]:
         x = x_cpu.to(device)
         x_nz = torch_npu.npu_format_cast(x, NZ) if need_nz else x
         native_x = x_nz if args.native_input_format == "nz" else x
+        native_linear = native_linear_from_nd if args.native_input_format == "nz-from-nd" else F.linear
         calls = {
-            "native": partial(F.linear, native_x, weight_nz),
+            "native": partial(native_linear, native_x, weight_nz),
             "custom": partial(custom_linear, x_nz, weight_nz, args.cores, fp32_accum, pack=False),
             "custom-from-nd": partial(custom_linear, x, weight_nz, args.cores, fp32_accum, pack=True),
         }
@@ -200,7 +205,12 @@ def main() -> None:
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--stage", choices=("check", "perf"), default="check")
     parser.add_argument("--impl", choices=("both", "native", "custom", "custom-from-nd"), default="both")
-    parser.add_argument("--native-input-format", choices=("nd", "nz"), default="nd")
+    parser.add_argument(
+        "--native-input-format",
+        choices=("nd", "nz", "nz-from-nd"),
+        default="nd",
+        help="Use ND, prepacked NZ, or include explicit ND-to-NZ conversion in the native call",
+    )
     parser.add_argument(
         "--jit-compile",
         choices=("off", "on", "inherit"),

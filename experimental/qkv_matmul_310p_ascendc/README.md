@@ -67,3 +67,6 @@ done
 `--stage perf --rows 6144 8192 --wall-timing --warmup 5 --repeats 25`
 测 `native`、`custom` 和 `custom-from-nd`。原生从 ND 输入的
 时延与 `custom-from-nd` 对应同一入口。
+用 `--impl native --native-input-format nz-from-nd` 另外测
+显式转换激活后调用原生的完整路径，与直接 ND 调用和预先手工转好 NZ
+分别对照。输出仍需核对格式、参考精度和指纹。
