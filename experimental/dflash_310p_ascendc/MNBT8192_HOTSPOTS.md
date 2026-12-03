@@ -2384,3 +2384,15 @@ python3 -m experimental.chunk_gdr_310p_ascendc.smoke_prefill \
 全部任务数 500→497，任务和 209.360→207.963 ms（−0.67%）。
 两次 trace 的输出和状态指纹一致。收益来自少做输入复制，
 带行距的 Conv 内核在该 trace 中单次执行时间更长。
+
+从 `f25850c` 构建两份 110 本地镜像
+`replayssm-310p-dflash:codex-hidden-norm-f25850c` 和
+`replayssm-310p-dflash:codex-strided-conv-f25850c`。
+镜像 ID 分别以 `adfa9adc2eed` 和 `eabd3af8b772` 开头。
+实际导入和进程映射检查中，只有 `conv_bundle_sha256`
+和 `conv_strided` 不同。65 边界布局和 8192 行场景的
+Conv 输出与缓存两侧各 2/2 通过，候选的 hidden RMSNorm
+在 65/8191/8192 行输出、inverse RMS 和舍入残差也逐位
+匹配。测试使用 310P3 卡 0、CANN 9.2.1、torch
+2.10.0+cpu、torch_npu 2.10.0.post7。镜像 smoke
+覆盖库加载与单算子，真实 TP2 服务按第 8 节验收。
