@@ -2,6 +2,7 @@
 """Compare 310P compute WY and the complete chunk GDN against Torch WY."""
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -72,7 +73,11 @@ def inputs(batch, tokens, heads, dim, device, seed):
 
 
 def check_wy(
-    device: torch.device, token_counts: list[int] | None = None, iterations: int = 0, profile_only: bool = False
+    device: torch.device,
+    token_counts: list[int] | None = None,
+    iterations: int = 0,
+    profile_only: bool = False,
+    fingerprint: bool = False,
 ) -> None:
     shapes = (
         [(1, tokens, 8, 128) for tokens in token_counts]
@@ -98,6 +103,11 @@ def check_wy(
                 torch.testing.assert_close(actual[i], expected[i], rtol=0, atol=0)
             torch.testing.assert_close(actual[4], expected[4], rtol=1e-5, atol=1e-5)
             report.update({name: compare(actual[i], expected[i], name, 0.01) for i, name in ((2, "w"), (3, "u"))})
+            if fingerprint:
+                report["output_sha256"] = {
+                    name: hashlib.sha256(memoryview(value.contiguous().numpy()).cast("B")).hexdigest()
+                    for name, value in zip(WY_NAMES, actual, strict=True)
+                }
         if iterations:
             for _ in range(5):
                 chunk.compute_wy_for_prefill(*tensors, 64)
@@ -276,11 +286,14 @@ def main():
     parser.add_argument("--wy-tokens", type=int, nargs="+", help="Override the WY smoke lengths")
     parser.add_argument("--iterations", type=int, default=0, help="Timed WY samples per shape")
     parser.add_argument("--profile-only", action="store_true", help="Time a WY stage cutoff without reading outputs")
+    parser.add_argument("--fingerprint", action="store_true", help="Hash the raw bytes of each WY output")
     args = parser.parse_args()
     if args.iterations < 0 or any(t <= 0 or t % 64 for t in args.wy_tokens or ()):
         parser.error("WY lengths must be positive multiples of 64 and iterations must be non-negative")
     if args.profile_only and (args.stage != "wy" or args.iterations == 0 or args.library is None):
         parser.error("--profile-only requires --stage wy, a positive iteration count and an isolated --library")
+    if args.fingerprint and (args.profile_only or args.stage == "chunk"):
+        parser.error("--fingerprint requires the WY output comparison")
     device = torch.device(f"npu:{args.device}")
     phase("startup", f"initialize {device}")
     torch.npu.set_device(device)
@@ -295,7 +308,7 @@ def main():
     if library is None:
         raise RuntimeError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
     if args.stage != "chunk":
-        check_wy(device, args.wy_tokens, args.iterations, args.profile_only)
+        check_wy(device, args.wy_tokens, args.iterations, args.profile_only, args.fingerprint)
     if args.stage != "wy":
         check_chunk(device)
 

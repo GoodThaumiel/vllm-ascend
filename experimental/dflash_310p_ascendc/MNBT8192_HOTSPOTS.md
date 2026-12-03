@@ -5,10 +5,10 @@
 用户 profile 中，GMM2、Compute WY、PagedAttention、MatmulWeightNz 累计为
 495.63、439.21、302.88、288.59 ms，占所列算子时间的 46.92%。
 
-算子分项合计 3252.93 ms。请用原 trace 确认端到端单位、步数、TP rank 和测量
-边界。如果同一窗口的端到端是 3700 ms，则需要回收 370 ms；只靠前两项意味着
-平均缩短约 39.6%。独立算子消融用于筛选候选，最终以同输入、无 profiler 的端到端
-时间验收。累计算子 duration 不能解释跨 rank 或跨 stream 的重叠。
+算子分项合计 3252.93 ms。验收基线按 3200 ms，目标不超过 2880 ms，需回收
+320 ms。如果全部来自 GMM2 和 WY，两者按当前耗时加权需缩短 34.2%。
+优先做纯算子消融，最终以同输入、无 profiler 的端到端时间验收。累计算子
+duration 不能解释跨 rank 或跨 stream 的重叠。
 
 ## 1. 第一轮矩阵
 
@@ -103,9 +103,65 @@ done
 - 固定两边的权重、DFlash K、Replay 分派、前缀状态及暖机，先对齐实际 packed
   prefill 行数和输出 token 数。对通过的候选分别在同一次服务 profile 核对算子命中，
   去掉 profiler 后再对比端到端 p50/p90 及输出吞吐。保持基线镜像可独立启动。
-- WY 还可按相同 key head 的两条 value-head 任务复用 K 的 Gram。先分别测 Gram
-  staging、Gram Cube 与 paired FP32 求解占比，再决定任务融合是否值得引入新的 UB
-  布局。PagedAttention 与 MatmulWeightNz 先按实际 M/N/K、padding、GDN/全注意力
-  与 draft/target 分类，测同输入同输出才能决定下一候选。
+- 后续纯算子候选包括 PagedAttention 与 MatmulWeightNz。按实际 shape、padding、
+  GDN/全注意力与 draft/target 分类后做同输入对照。
 - 目标达成以同一端到端窗口改善至少 10%、输出质量和有效并发通过为准。单层设备
   计时和模型 forward 计时分别报告。
+
+## 4. 第二轮 WY 算子消融
+
+| 实验 | 独立变量 | 对照 |
+| --- | --- | --- |
+| `keyhead` | 同一核内两个 value heads 各自使用同一份未乘 β 的 FP32 Gram | 同样的 K 切片与 W/U 求解，复用已有 16 KiB UB |
+| `columns` | 每八列一次 Gather/Brcb，再按原顺序更新两个 RHS | 保留 FP32 MulAddDst 及 63 次列间依赖，额外 1792 字节索引 UB |
+| `combined` | 单 staging、共享 Gram 和批量列系数 | 检查能否叠加 |
+
+在 8192 行、64-token chunk、8 key heads 和 16 value heads 下，按 key
+head 分组把每层的 Gram 从 2048 次降到 1024 次。每次 Gram 仍按原来的
+K=64 切分。分组至少覆盖所有启动核才启用。列系数的 Gather、Brcb 各从
+63 次减到 8 次，求解本身的算术顺序不变。上述次数来自代码，端到端收益以实测为准。
+[Ascend C Brcb 参数](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/900beta1/API/ascendcopapi/atlasascendc_api_07_0089.html)
+
+沿用第 2 节的设备和环境。每个 case 记录五个输出的原始字节哈希。
+先跑下表四组，第一轮的 `wy-gram-ON.jsonl` 仍用于单 staging 的独立对照。
+
+```bash
+for mode in baseline keyhead columns combined; do
+  staging=OFF
+  keyhead=OFF
+  columns=OFF
+  case "$mode" in
+    keyhead) keyhead=ON ;;
+    columns) columns=ON ;;
+    combined) staging=ON; keyhead=ON; columns=ON ;;
+  esac
+  build="$RESULTS/build-wy-round2-$mode"
+  cmake -S experimental/chunk_gdr_310p_ascendc -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_WY_GRAM_SINGLE_STAGING="$staging" \
+    -DREPLAYSSM_WY_REUSE_GRAM_PER_KEY_HEAD="$keyhead" -DREPLAYSSM_WY_BATCH_SOLVE_COLUMNS="$columns"
+  cmake --build "$build" -j1 --target replayssm_310p_compute_wy
+  lib="$build/libreplayssm_310p_compute_wy.so"
+  sha256sum "$lib" >> "$RESULTS/wy-round2-sha256.txt"
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage wy --library "$lib" \
+    --wy-tokens 128 6144 8192 --iterations 25 --fingerprint | tee "$RESULTS/wy-round2-$mode.jsonl"
+done
+
+python3 - "$RESULTS" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+def fingerprints(mode):
+    path = Path(sys.argv[1]) / f"wy-round2-{mode}.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.startswith('{"batch":')]
+    assert [row["tokens"] for row in rows] == [128, 6144, 8192], path
+    return [row["output_sha256"] for row in rows]
+
+expected = fingerprints("baseline")
+for mode in ("keyhead", "columns", "combined"):
+    assert fingerprints(mode) == expected, f"output mismatch: {mode}"
+PY
+```
+
+进入服务对照前，对通过哈希比对的变体使用同一库运行 `--stage chunk`，
+核对带不规则序列长度的实际 chunk GDN 输出和 checkpoint。

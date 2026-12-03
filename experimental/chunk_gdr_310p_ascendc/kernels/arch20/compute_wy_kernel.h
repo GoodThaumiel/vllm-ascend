@@ -22,6 +22,13 @@ constexpr uint32_t BLOCK_BYTES = 32;
 constexpr uint32_t HALF_PER_BLOCK = BLOCK_BYTES / sizeof(half);
 constexpr uint32_t FLOAT_PER_BLOCK = BLOCK_BYTES / sizeof(float);
 constexpr uint32_t FLOAT_VEC_LEN = 64;
+#ifdef REPLAYSSM_WY_BATCH_SOLVE_COLUMNS
+constexpr uint32_t SOLVE_COLUMN_BATCH = 8;
+#else
+constexpr uint32_t SOLVE_COLUMN_BATCH = 1;
+#endif
+static_assert(FIXED_CHUNK_SIZE % SOLVE_COLUMN_BATCH == 0);
+static_assert(SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE * FLOAT_PER_BLOCK <= ATTEN_ELEMS);
 // Must match host tiling. 310P UB is 192KB; K/V=128 fits because the solve runs
 // in two passes (W then U) with a single RHS resident, K staged through tmpBuf_,
 // and V loaded only in pass 2 (~178KB peak instead of ~242KB).
@@ -145,7 +152,7 @@ class KernelComputeWy {
     pipe_->InitBuffer(lamOffBuf_, ATTEN_ELEMS * sizeof(uint32_t));
     pipe_->InitBuffer(gOffBuf_, FIXED_CHUNK_SIZE * sizeof(uint32_t));
     pipe_->InitBuffer(betaOffBuf_, FIXED_CHUNK_SIZE * sizeof(uint32_t));
-    pipe_->InitBuffer(lane0OffBuf_, FIXED_CHUNK_SIZE * sizeof(uint32_t));
+    pipe_->InitBuffer(lane0OffBuf_, SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE * sizeof(uint32_t));
     pipe_->InitBuffer(betaHalfBuf_, FIXED_CHUNK_SIZE * sizeof(half));
     BuildLambdaTable();
     BuildColumnGatherTables();
@@ -176,7 +183,10 @@ class KernelComputeWy {
     for (uint32_t i = 0; i < FIXED_CHUNK_SIZE; ++i) {
       gOff.SetValue(i, i * vNumHead_ * static_cast<uint32_t>(sizeof(float)));
       betaOff.SetValue(i, i * vNumHead_ * static_cast<uint32_t>(sizeof(half)));
-      lane0.SetValue(i, i * FIXED_CHUNK_SIZE * static_cast<uint32_t>(sizeof(float)));
+      for (uint32_t colInBatch = 0; colInBatch < SOLVE_COLUMN_BATCH; ++colInBatch) {
+        lane0.SetValue(colInBatch * FIXED_CHUNK_SIZE + i,
+                       (i * FIXED_CHUNK_SIZE + colInBatch) * static_cast<uint32_t>(sizeof(float)));
+      }
     }
   }
 
@@ -193,6 +203,23 @@ class KernelComputeWy {
     if (blockIdx >= blockNum) {
       return;
     }
+#ifdef REPLAYSSM_WY_REUSE_GRAM_PER_KEY_HEAD
+    const uint64_t keyTasks = static_cast<uint64_t>(batch_) * kNumHead_ * numChunks_;
+    // Keep the original partition if grouping would leave active cores idle.
+    if (headGroups_ > 1 && keyTasks >= blockNum) {
+      for (uint64_t task = blockIdx; task < keyTasks; task += blockNum) {
+        const uint32_t chunkIdx = static_cast<uint32_t>(task % numChunks_);
+        const uint32_t headTask = static_cast<uint32_t>(task / numChunks_);
+        const uint32_t kHeadIdx = headTask % kNumHead_;
+        const uint32_t batchIdx = headTask / kNumHead_;
+        const uint32_t firstValueHead = kHeadIdx * headGroups_;
+        for (uint32_t head = 0; head < headGroups_; ++head) {
+          ProcessOneTask<true>(batchIdx, kHeadIdx, firstValueHead + head, chunkIdx, head == 0);
+        }
+      }
+      return;
+    }
+#endif
     const uint64_t totalTasks = static_cast<uint64_t>(batch_) * vNumHead_ * numChunks_;
     for (uint64_t task = blockIdx; task < totalTasks; task += blockNum) {
       const uint32_t chunkIdx = static_cast<uint32_t>(task % numChunks_);
@@ -200,7 +227,7 @@ class KernelComputeWy {
       const uint32_t vHeadIdx = tmp % vNumHead_;
       const uint32_t batchIdx = tmp / vNumHead_;
       const uint32_t kHeadIdx = vHeadIdx / headGroups_;
-      ProcessOneTask(batchIdx, kHeadIdx, vHeadIdx, chunkIdx);
+      ProcessOneTask<false>(batchIdx, kHeadIdx, vHeadIdx, chunkIdx, vHeadIdx % headGroups_ == 0);
     }
   }
 
@@ -635,14 +662,18 @@ class KernelComputeWy {
       LocalTensor<float> coefficients, LocalTensor<float> broadcast) {
     const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(alignK_ / FLOAT_PER_BLOCK), 0, 1};
     const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(alignV_ / FLOAT_PER_BLOCK), 0, 1};
+    constexpr uint32_t coeffCount = SOLVE_COLUMN_BATCH * FIXED_CHUNK_SIZE;
     for (uint32_t col = 0; col + 1 < FIXED_CHUNK_SIZE; ++col) {
-      Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>(),
-             col * static_cast<uint32_t>(sizeof(float)), FIXED_CHUNK_SIZE);
-      PipeBarrier<PIPE_V>();
-      Brcb(broadcast, coefficients, FIXED_CHUNK_SIZE / FLOAT_PER_BLOCK,
-           {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
-      PipeBarrier<PIPE_V>();
-      auto scales = broadcast[(col + 1) * FLOAT_PER_BLOCK];
+      const uint32_t colInBatch = col % SOLVE_COLUMN_BATCH;
+      if (colInBatch == 0) {
+        Gather(coefficients, matrix, lane0OffBuf_.Get<uint32_t>(),
+               col * static_cast<uint32_t>(sizeof(float)), coeffCount);
+        PipeBarrier<PIPE_V>();
+        Brcb(broadcast, coefficients, coeffCount / FLOAT_PER_BLOCK,
+             {1, static_cast<uint16_t>(FLOAT_PER_BLOCK)});
+        PipeBarrier<PIPE_V>();
+      }
+      auto scales = broadcast[(colInBatch * FIXED_CHUNK_SIZE + col + 1) * FLOAT_PER_BLOCK];
       const uint8_t rows = static_cast<uint8_t>(FIXED_CHUNK_SIZE - col - 1);
       for (uint32_t offset = 0; offset < kHeadDim_; offset += FLOAT_VEC_LEN) {
         MulAddDst(w[(col + 1) * alignK_ + offset], w[col * alignK_ + offset],
@@ -652,12 +683,15 @@ class KernelComputeWy {
         MulAddDst(u[(col + 1) * alignV_ + offset], u[col * alignV_ + offset],
                   scales, static_cast<uint64_t>(FLOAT_VEC_LEN), rows, uParams);
       }
+      // Column col + 1 consumes the result of column col in each RHS.
       PipeBarrier<PIPE_V>();
     }
   }
 #endif
 
-  __aicore__ inline void ProcessOneTask(uint32_t b, uint32_t kHeadIdx, uint32_t vHeadIdx, uint32_t chunkIdx) {
+  template <bool reuseGram>
+  __aicore__ inline void ProcessOneTask(uint32_t b, uint32_t kHeadIdx, uint32_t vHeadIdx, uint32_t chunkIdx,
+                                      bool firstValueHead) {
     const uint32_t tokenStart = chunkIdx * FIXED_CHUNK_SIZE;
     if (tokenStart + FIXED_CHUNK_SIZE > seqlen_ || kHeadIdx >= kNumHead_ || vHeadIdx >= vNumHead_) {
       return;
@@ -671,11 +705,12 @@ class KernelComputeWy {
     LocalTensor<float> reduceScratch = negABuf_.Get<float>();
     LocalTensor<float> attnLocal = attnBuf_.Get<float>();
     LocalTensor<float> scratch = tmpBuf_.Get<float>();
+    LocalTensor<half> betaScratch = reuseGram ? halfLocal : qHalf;
 
     // ---- Stage 1: K → halfLocal (half, full width) + Kβ → rhs, one 64-wide
     // slice at a time so the fp32 staging (scratch) stays 64x64. ----
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
-    LoadBetaChunk(betaLocal, qHalf, FIXED_CHUNK_SIZE * maxAlign_, b, tokenStart, vHeadIdx);
+    LoadBetaChunk(betaLocal, betaScratch, FIXED_CHUNK_SIZE * maxAlign_, b, tokenStart, vHeadIdx);
     for (uint32_t k0 = 0; k0 < kHeadDim_; k0 += FIXED_CHUNK_SIZE) {
       const uint32_t kCur = (kHeadDim_ - k0) < FIXED_CHUNK_SIZE ? (kHeadDim_ - k0) : FIXED_CHUNK_SIZE;
       // MTE2 write below races prior V work on halfLocal/scratch without this.
@@ -702,12 +737,23 @@ class KernelComputeWy {
     // Cube first forms K @ K^T from the original fp16 K values. Applying beta
     // afterwards in fp32 avoids the old extra rounding of fp16(beta*K) in the
     // Gram operand while preserving the same mathematical row scaling.
-    cubeGemm_.GemmGram(attnLocal, halfLocal, scratch, kHeadDim_, alignK_);
+    LocalTensor<float> gram = attnLocal;
+    if constexpr (reuseGram) {
+      // qHalfBuf holds at least 8192 halves. Keep the 4096-float Gram here
+      // until all value heads in this group finish. The row scale writes
+      // directly to attnLocal, which is private to the current value head.
+      gram = qHalf.template ReinterpretCast<float>();
+      if (firstValueHead) {
+        cubeGemm_.GemmGram(gram, halfLocal, scratch, kHeadDim_, alignK_);
+      }
+    } else {
+      cubeGemm_.GemmGram(gram, halfLocal, scratch, kHeadDim_, alignK_);
+    }
 #ifdef REPLAYSSM_WY_STOP_GRAM
     PipeBarrier<PIPE_ALL>();
     return;
 #endif
-    BroadcastMulRowsFloat(attnLocal, attnLocal, betaLocal, scratch,
+    BroadcastMulRowsFloat(attnLocal, gram, betaLocal, scratch,
                           FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE,
                           FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
     SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
@@ -729,7 +775,11 @@ class KernelComputeWy {
     PipeBarrier<PIPE_ALL>();
     return;
 #endif
+#ifdef REPLAYSSM_WY_BATCH_SOLVE_COLUMNS
+    SolvePair(attnLocal, rhs, u, halfLocal.template ReinterpretCast<float>(), scratch);
+#else
     SolvePair(attnLocal, rhs, u, expGLocal, scratch);
+#endif
 #ifdef REPLAYSSM_WY_STOP_SOLVE
     PipeBarrier<PIPE_ALL>();
     return;
@@ -796,8 +846,8 @@ class KernelComputeWy {
 #endif
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
 
-    if ((vHeadIdx % headGroups_) == 0) {
-      StoreQKKernel(b, kHeadIdx, tokenStart, qHalf);
+    if (firstValueHead) {
+      StoreQKKernel(b, kHeadIdx, tokenStart, reuseGram ? halfLocal : qHalf);
     }
     PipeBarrier<PIPE_ALL>();
   }
