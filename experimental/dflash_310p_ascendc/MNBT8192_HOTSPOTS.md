@@ -1760,3 +1760,21 @@ index_select、GMM 或 unpermute。单位 ms。
 GMM1 的 target eager prefill，保留现有张量排列和通信协议。
 服务 trace 核对 `prefill_310p_route_histogram` 与
 `prefill_310p_route_scatter` 是否在同一 stream 内依次出现。
+
+实际 `dispatch_prequantized` 在同环境四层代理上复测。两边用
+第 33 节的第 3 版 Q RMSNorm 和相同 GMM、WY、Conv 库。
+候选若调用原生 `MoeInitRoutingV2`，探针直接失败。
+N/R/R/N 每案 4 次预热、12 次同步 wall 样本，表中为两轮
+p50 的中位数，单位 ms。
+
+| 用例 | 路由 | 原生 | 稳定计数 | 降幅 |
+| --- | --- | ---: | ---: | ---: |
+| 对齐前缀 | 均匀 | 235.690 | 224.746 | 4.64% |
+| 对齐前缀 | 偏斜 | 231.845 | 220.940 | 4.70% |
+| 不均匀 | 均匀 | 236.116 | 225.123 | 4.66% |
+| 不均匀 | 偏斜 | 232.239 | 221.074 | 4.81% |
+
+四案 8192 行的输出、专家索引、GDN 状态及 KV 指纹均逐位
+一致。第一次复测的 Python 外层未创建张量输出目录，修复
+探针并从头重跑上述四轮。此组覆盖单 rank 合成四层，真实
+35B TP2 DFlash 服务和两 rank 设备任务仍需配对验收。
