@@ -991,6 +991,37 @@ spec、prefill 两个 IndexPut 的任务 p50 为 0.422、3.788 ms。
 的索引 TensorMove。所有数据分区和围栏仍通过，profile 任务
 耗时与同步 wall 分别记录。
 
+### 真实 310P GDN core 的混合批次对照
+
+使用 `8194b6a` 的 GDN 分派和候选算子库，110 卡 0，
+Ascend310P3、CANN 9.2.1、torch 2.10.0+cpu、torch_npu
+2.10.0.post7。合成 35B-A3B TP2 单 rank 的 FP16 QKVZ
+视图，调用实际 `_forward_core`。DFlash K7、align 缓存和
+grouped RGDR，8192 总行中有 4 个 prefill 请求和 4 或 48
+个 verify 请求，accepted length 在 1–8 内变化。
+prefill/verify 区间交错，三条 prefill 有已有状态，另一条冷启动。
+两侧只切换 `prefill_gdn_index_ops`。A/B/B/A 每轮预热 4 次，
+同步 wall 取样 12 次，缓存重置在计时外。
+两组逐位匹配输出、全量 conv 与 SSM backing，并检查两个未写入槽。
+
+| Prefill 行数 | Verify 请求 / 行数 | IndexPut (ms) | IndexCopy (ms) | 降幅 |
+| ---: | ---: | ---: | ---: | ---: |
+| 8160 | 4 / 32 | 33.804 | 29.906 | 11.53% |
+| 7808 | 48 / 384 | 35.240 | 31.748 | 9.91% |
+
+单 forward trace 中两次 IndexPut 合计约 4.335 ms，
+改用 IndexCopy 后三次 ScatterUpdate 合计约 1.08 ms，
+其中包括一处双方都有的 checkpoint 写回。两组全部任务和
+分别由 32.454→29.148 ms、34.198→30.952 ms。
+八次 IndexSelect 仍约 2.65 ms。候选服务复测可启用该
+配置并记录碰到 mixed prefill 的频率和两 rank 的设备时间。
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.bench_mixed_gdn \
+  --package "$PACKAGE" --device 0 --warmup 4 --repeats 12 \
+  --trace "$RESULTS/mixed-gdn-trace" --output "$RESULTS/mixed-gdn.jsonl"
+```
+
 ## 24. GDN 输出端 gated RMSNorm 融合消融
 
 基线依次调用原生 RMSNorm、SiLU 和乘法。GDN 的 gate 来自 QKVZ

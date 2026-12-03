@@ -91,12 +91,17 @@ baseline 的容器可用
 ```json
 {
   "prefill_gdn_flat_cat": true,
+  "prefill_gdn_index_ops": true,
   "prefill_qkvz_pad_row": true,
   "prefill_splitfuse_query_split": true,
   "prefill_attn_q_norm": true,
   "prefill_moe_route_metadata": true
 }
 ```
+
+混合 prefill 的 IndexCopy 使用同一镜像内的分派开关。
+采样时记录实际混合批次和各 rank 的 IndexPut/ScatterUpdate。
+[混合 GDN 板测](MNBT8192_HOTSPOTS.md#23-mixed-prefill-gdn-索引读写)。
 
 构建机记录源码 SHA 和两侧的 image ID。容器内 editable 目录的
 `git rev-parse HEAD` 可能仍指向基础镜像。用构建机记录的 SHA
