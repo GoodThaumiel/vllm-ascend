@@ -12,8 +12,8 @@ endif()
 set(GMM_KERNEL_SOURCE
   "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_grouped_matmul_dequant/op_kernel"
   CACHE PATH "CANN 9.2.1 grouped matmul source")
-set(GMM2_ABLATION baseline CACHE STRING "GMM2 isolated experiment: baseline, reuse-row, epi32, or both")
-set_property(CACHE GMM2_ABLATION PROPERTY STRINGS baseline reuse-row epi32 both)
+set(GMM2_ABLATION baseline CACHE STRING "GMM2 isolated experiment")
+set_property(CACHE GMM2_ABLATION PROPERTY STRINGS baseline reuse-row epi32 both quant8 quant8-epi32)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_file(ASCENDC_CMAKE ascendc.cmake
   PATHS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake"

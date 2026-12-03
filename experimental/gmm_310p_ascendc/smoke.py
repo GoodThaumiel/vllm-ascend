@@ -52,9 +52,18 @@ def measure(callback, warmup, iterations):
     return statistics.median(samples)
 
 
-def check_case(stage, ops, weight, scale, tokens, routing, device, iterations):
+def check_case(stage, ops, weight, scale, tokens, routing, device, iterations, quant_edge_cases=False):
     k = weight.shape[-1]
-    x = (torch.randn(tokens, k) * 0.15).half().to(device)
+    x = (torch.randn(tokens, k) * 0.15).half()
+    if quant_edge_cases:
+        # Zero scale, both sides of the 1e-7 scale guard, and INT8 rounding ties.
+        x[0].zero_()
+        x[1].fill_(2**-17)
+        x[2].fill_(2**-16)
+        x[3] = (torch.arange(k) % 254 - 127).half() + 0.5
+        x[3, -1] = 127
+        x[4] = -x[3]
+    x = x.to(device)
     row = torch.arange(tokens).unsqueeze(1)
     expert_offset = torch.arange(8) * 29
     if routing == "skewed":
@@ -116,7 +125,7 @@ def check_case(stage, ops, weight, scale, tokens, routing, device, iterations):
     if errors["relative_l2"] > 0.01:
         raise AssertionError(f"{stage} {tokens} {routing}: {errors}")
 
-    result = {"stage": stage, "tokens": tokens, "routing": routing, **errors}
+    result = {"stage": stage, "tokens": tokens, "routing": routing, "quant_edge_cases": quant_edge_cases, **errors}
     if iterations:
         result["native_wall_p50_ms"] = measure(baseline, 3, iterations)
         result["variant_wall_p50_ms"] = measure(variant, 3, iterations)
@@ -151,10 +160,13 @@ def main():
     parser.add_argument("--device", default=0, type=int)
     parser.add_argument("--tokens", nargs="+", default=[128, 513, 4001, 4096], type=int)
     parser.add_argument("--iterations", default=0, type=int)
+    parser.add_argument("--quant-edge-cases", action="store_true", help="Also check GMM2 scale and rounding boundaries")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if any(not supports_rows(tokens * 8) for tokens in args.tokens):
         parser.error("--tokens must be between 128 and 8192")
+    if args.quant_edge_cases and args.stage != "gmm2":
+        parser.error("--quant-edge-cases requires --stage gmm2")
 
     torch.set_num_threads(1)
     torch.manual_seed(173)
@@ -187,7 +199,9 @@ def main():
         for tokens in args.tokens:
             for routing in ("balanced", "skewed"):
                 print(f"{args.stage} tokens={tokens} routing={routing}", flush=True)
-                case = check_case(args.stage, ops, weight, scale, tokens, routing, device, args.iterations)
+                case = check_case(
+                    args.stage, ops, weight, scale, tokens, routing, device, args.iterations, args.quant_edge_cases
+                )
                 report["cases"].append(case)
                 print(json.dumps(case), flush=True)
     except Exception as exc:

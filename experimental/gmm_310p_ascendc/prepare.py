@@ -6,7 +6,7 @@ import argparse
 import shutil
 from pathlib import Path
 
-GMM2_ABLATIONS = ("baseline", "reuse-row", "epi32", "both")
+GMM2_ABLATIONS = ("baseline", "reuse-row", "epi32", "both", "quant8", "quant8-epi32")
 
 
 def replace_once(text, old, new):
@@ -18,7 +18,8 @@ def replace_once(text, old, new):
 def prepare(source, target, gmm2_ablation="baseline"):
     target.mkdir(parents=True, exist_ok=True)
     reuse_row = gmm2_ablation in ("reuse-row", "both")
-    epi_rows = 32 if gmm2_ablation in ("epi32", "both") else 16
+    quant8 = gmm2_ablation in ("quant8", "quant8-epi32")
+    epi_rows = 32 if gmm2_ablation in ("epi32", "both", "quant8-epi32") else 16
     for part in ("config", "tiling_key", "utils", "kernel", "init", "phase_x", "phase_mm", "phase_d"):
         name = f"quant_grouped_matmul_dequant_{part}.h"
         text = (source / name).read_text()
@@ -31,11 +32,13 @@ def prepare(source, target, gmm2_ablation="baseline"):
     LocalTensor<uint32_t> epiIndices_;
     __aicore__ inline void LoadPrequantX(uint32_t start, uint32_t rows);
     __aicore__ inline void QuantizeGMM2ReusingRow(uint64_t start, uint32_t rows);
+    __aicore__ inline void QuantizeGMM2Block(uint64_t start, uint32_t rows);
     __aicore__ inline void ScaleEpilogue(LocalTensor<half> output, LocalTensor<half> input,
                                          uint32_t rows, uint32_t columns);
 
 """
                 f"    static constexpr bool GMM2_REUSE_ROW = {str(reuse_row).lower()};\n"
+                f"    static constexpr bool GMM2_QUANT8 = {str(quant8).lower()};\n"
                 f"    static constexpr uint32_t GMM2_EPI_ROWS = {epi_rows};\n\n"
                 "    // Phase-level helpers",
             )
@@ -69,6 +72,8 @@ def prepare(source, target, gmm2_ablation="baseline"):
                 "    PhaseXDynamicQuant(mStart, mCount);",
                 """    if (tiling_->prequant) {
         LoadPrequantX(mStart, mCount);
+    } else if constexpr (GMM2_QUANT8) {
+        QuantizeGMM2Block(mStart, mCount);
     } else if constexpr (GMM2_REUSE_ROW) {
         QuantizeGMM2ReusingRow(mStart, mCount);
     } else {

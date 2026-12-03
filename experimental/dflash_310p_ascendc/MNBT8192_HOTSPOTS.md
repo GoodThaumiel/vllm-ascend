@@ -165,3 +165,38 @@ PY
 
 进入服务对照前，对通过哈希比对的变体使用同一库运行 `--stage chunk`，
 核对带不规则序列长度的实际 chunk GDN 输出和 checkpoint。
+
+## 5. 第二轮 GMM2 动态量化消融
+
+`quant8` 将同一 expert 的最多八行 K256 激活一起搬入 UB。对每半行
+用 WholeReduceMax 得到最大值，按行拼成 amax。归约后只做一次 V→S，
+按原公式算出八个 FP32 scale；广播、量化和后续三次 Cast 都在 UB 中批处理。
+GMM2 仍使用原 CANN INT8 取整顺序、FP32 token/weight scale 和 FP16 输出，
+并沿用原有 Cube、NZ→ND 和写回布局。`quant8-epi32` 再叠加第一轮的
+32 行反量化变体。 [Ascend C WholeReduceMax](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0079.html)
+
+满 M128 tile 的 FP16 输入搬运从两遍逐行的 256 次变为 16 次，逻辑读取
+量由 128 KiB 降为 64 KiB。和 `reuse-row` 相比，逻辑读取量相同，区别
+是搬运粒度和同步频率。以 `quant8` 对 `reuse-row` 隔离批量化收益，
+以 `quant8-epi32` 对 `both` 核对两项组合。尾部只读有效行，再补齐 L1
+的 16 行对齐，原生 Cube 参数不变。新增 UB scratch 为 24928 字节。
+
+```bash
+gmm=experimental/gmm_310p_ascendc
+for mode in quant8 quant8-epi32; do
+  build="$RESULTS/build-gmm-$mode"
+  cmake -S "$gmm" -B "$build" -DCMAKE_BUILD_TYPE=Release -DGMM2_ABLATION="$mode"
+  cmake --build "$build" -j1
+  lib="$build/libreplayssm_310p_prefill_gmm_torch.so"
+  sha256sum "$lib" >> "$RESULTS/gmm-sha256.txt"
+  python3 -m experimental.gmm_310p_ascendc.smoke --stage gmm2 --library "$lib" \
+    --tokens 128 513 --quant-edge-cases --output "$RESULTS/gmm2-$mode-edge.json"
+  python3 -m experimental.gmm_310p_ascendc.smoke --stage gmm2 --library "$lib" \
+    --tokens 128 513 6144 8192 --iterations 25 --output "$RESULTS/gmm2-$mode.json"
+done
+```
+
+普通输入与新增的零行、极小行和取整边界都按原生输出零容差比较。
+若边界用例失败，使用第 2 节生成的 baseline 库对同一输入复测，区分偏差
+来自新量化路径还是原生对照。保留两种路由的 NPU Event 结果和 msprof，
+设备收益待同卡实测。

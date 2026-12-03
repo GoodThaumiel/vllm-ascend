@@ -3,6 +3,97 @@
 
 namespace AscendC {
 template <bool P, bool S, bool U, bool Z, bool M, bool X>
+__aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::QuantizeGMM2Block(
+    uint64_t start, uint32_t rows)
+{
+    // The GMM2 entry point fixes K=256, Nb=256 and Mb=128.
+    constexpr uint32_t cols = 256;
+    constexpr uint32_t strip = 8;
+    constexpr uint32_t elems = strip * cols;
+    constexpr uint32_t fp16Mask = 128;
+    constexpr uint32_t fp32Mask = 64;
+    constexpr uint32_t blockBytes = 32;
+    constexpr uint32_t scalesPerBlock = blockBytes / sizeof(float);
+    constexpr uint32_t pairCount = elems / fp16Mask;
+    constexpr uint32_t scratchBytes = elems * (2 * sizeof(half) + 2 * sizeof(float)) +
+                                      pairCount * 2 * sizeof(half) + (strip + strip * scalesPerBlock) * sizeof(float);
+    static_assert(scratchBytes % blockBytes == 0);
+    // Place the temporary strip below the epilogue index table at UB top.
+    auto arena = ubArena_.template Get<uint8_t>();
+    auto work = arena[UB_BYTES - GMM2_EPI_ROWS * Nb_ * sizeof(uint32_t) - scratchBytes];
+    auto raw = work.template ReinterpretCast<half>();
+    auto abs = raw[elems];
+    auto fp = abs[elems].template ReinterpretCast<float>();
+    auto scaled = fp[elems];
+    auto maxima = scaled[elems].template ReinterpretCast<half>();
+    auto reciprocal = maxima[pairCount * 2].template ReinterpretCast<float>();
+    auto scaleBroadcast = reciprocal[strip];
+    constexpr uint8_t rowStride = cols * sizeof(float) / blockBytes;
+    const BinaryRepeatParams scaleParams{1, 1, 0, rowStride, rowStride, 1};
+
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID7);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
+    WaitFlag<HardEvent::MTE1_MTE3>(EVENT_ID0);
+    for (uint32_t first = 0; first < rows; first += strip) {
+        const uint32_t take = rows - first < strip ? rows - first : strip;
+        const uint32_t count = take * cols;
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        DataCopy(raw, xGm_[(start + first) * cols], count);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+        Abs<half>(abs, raw, count);
+        PipeBarrier<PIPE_V>();
+        // M200 emits one [max, index] pair per 128 FP16 values.
+        WholeReduceMax<half>(maxima, abs, fp16Mask, 2 * take, 1, 1, 8, ReduceOrder::ORDER_VALUE_INDEX);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        for (uint32_t row = 0; row < take; ++row) {
+            const float a = static_cast<float>(maxima.GetValue(4 * row));
+            const float b = static_cast<float>(maxima.GetValue(4 * row + 2));
+            float maxValue = a > 0.0f ? a : 0.0f;
+            maxValue = b > maxValue ? b : maxValue;
+            const float pts = maxValue * FLOAT_RECIP_127;
+            pertokenLT_.SetValue(first + row, pts);
+            reciprocal.SetValue(row, pts > DQ_MAX_EPS ? (1.0f / pts) : 0.0f);
+        }
+        for (uint32_t row = take; row < strip; ++row) {
+            reciprocal.SetValue(row, 0.0f);
+        }
+        SetFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::S_V>(EVENT_ID0);
+
+        Brcb(scaleBroadcast, reciprocal, 1, {1, 8});
+        Cast<float, half>(fp, raw, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t col = 0; col < cols; col += fp32Mask) {
+            Mul(scaled[col], fp[col], scaleBroadcast, fp32Mask, static_cast<uint8_t>(take), scaleParams);
+        }
+        PipeBarrier<PIPE_V>();
+        auto quantized32 = fp.template ReinterpretCast<int32_t>();
+        Cast<int32_t, float>(quantized32, scaled, RoundMode::CAST_RINT, count);
+        SetDeqScale(static_cast<half>(1.0f));
+        PipeBarrier<PIPE_V>();
+        Cast<half, int32_t>(abs, quantized32, RoundMode::CAST_ROUND, count);
+        PipeBarrier<PIPE_V>();
+        Cast<int8_t, half>(int8ScratchLT_[first * cols], abs, RoundMode::CAST_TRUNC, count);
+        PipeBarrier<PIPE_V>();
+    }
+
+    const uint32_t padded = (rows + 15) / 16 * 16;
+    auto int8AsHalf = int8ScratchLT_.template ReinterpretCast<half>();
+    for (uint32_t row = rows; row < padded; ++row) {
+        Duplicate<half>(int8AsHalf[row * (cols / 2)], static_cast<half>(0), cols / 2);
+    }
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    ScatterZZToL1(xL1_, int8ScratchLT_, padded, 0, cols, cols * 16, padded);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+}
+
+template <bool P, bool S, bool U, bool Z, bool M, bool X>
 __aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::ScaleEpilogue(
     LocalTensor<half> output, LocalTensor<half> input, uint32_t rows, uint32_t columns)
 {
