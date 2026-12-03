@@ -90,8 +90,11 @@ class Prefill310GmmTest(unittest.TestCase):
                     patch.object(torch.ops, "prefill_310p_route", route_ops),
                     patch.dict(
                         dispatch.__globals__,
-                        {"target_prefill": lambda: True, "supports_device": lambda _: True,
-                         "source_tokens_by_sorted_row": inverse},
+                        {
+                            "target_prefill": lambda: True,
+                            "supports_device": lambda _: True,
+                            "source_tokens_by_sorted_row": inverse,
+                        },
                     ),
                 ):
                     sorted_q, sorted_scales, indices, ends = dispatch(x, ids)

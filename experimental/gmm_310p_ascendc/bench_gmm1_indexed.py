@@ -80,10 +80,10 @@ def main():
                 row_map, groups = route(n, distribution, device)
                 sorted_scale = token_scale.index_select(0, row_map)
 
-                def baseline():
+                def baseline(q=q, row_map=row_map, groups=groups, sorted_scale=sorted_scale):
                     return ops.gmm1(q.index_select(0, row_map), weights, weight_scale, groups, sorted_scale)
 
-                def candidate():
+                def candidate(q=q, row_map=row_map, groups=groups, sorted_scale=sorted_scale):
                     return ops.gmm1_indexed(q, weights, weight_scale, groups, sorted_scale, row_map)
 
                 exact(candidate(), baseline())
