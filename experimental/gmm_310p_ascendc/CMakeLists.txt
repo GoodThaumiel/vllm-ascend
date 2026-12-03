@@ -13,13 +13,17 @@ set(GMM_KERNEL_SOURCE
   "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_grouped_matmul_dequant/op_kernel"
   CACHE PATH "CANN 9.2.1 grouped matmul source")
 set(GMM2_ABLATION baseline CACHE STRING "GMM2 isolated experiment")
-set_property(CACHE GMM2_ABLATION PROPERTY STRINGS baseline reuse-row epi32 both quant8 quant8-epi32)
+set_property(CACHE GMM2_ABLATION PROPERTY STRINGS
+  baseline reuse-row epi32 both quant8 quant8-epi32 fused-epi quant8-fused-epi)
 set(GMM2_CUTOFF full CACHE STRING "GMM2 timing prefix: full, quant, cube, or layout")
 set(gmm2_cutoffs full quant cube layout)
 set_property(CACHE GMM2_CUTOFF PROPERTY STRINGS ${gmm2_cutoffs})
 list(FIND gmm2_cutoffs "${GMM2_CUTOFF}" gmm2_probe_stage)
 if(gmm2_probe_stage LESS 0)
   message(FATAL_ERROR "Unknown GMM2 cutoff: ${GMM2_CUTOFF}")
+endif()
+if(GMM2_CUTOFF STREQUAL "layout" AND GMM2_ABLATION MATCHES "fused-epi$")
+  message(FATAL_ERROR "The fused GMM2 epilogue has no separate NZ-to-ND cutoff")
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_file(ASCENDC_CMAKE ascendc.cmake

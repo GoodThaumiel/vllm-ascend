@@ -114,6 +114,44 @@ __aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::ScaleEpilogu
 }
 
 template <bool P, bool S, bool U, bool Z, bool M, bool X>
+__aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::ScaleEpilogueNZ(
+    LocalTensor<half> output, LocalTensor<half> work, uint32_t rows, uint32_t alignedRows, uint32_t columns)
+{
+    // VDEQ16 produces [column block, padded row, 16] in UB. Keep that
+    // layout through the FP32 scale multiply, then cast directly into ND.
+    // The opposite output buffer spans 64 KiB (128 rows × 256 FP16).
+    // Its previous MTE3 read was drained at the start of ProcessColBatch.
+    constexpr uint32_t groupsPerPanel = 4;
+    constexpr uint32_t f32BlocksPerRow = N_FRACTAL * sizeof(float) / 32;
+    const uint32_t active = rows * N_FRACTAL;
+    const uint32_t groupStride = alignedRows * N_FRACTAL;
+    const uint32_t nGroups = columns / N_FRACTAL;
+    auto fp32 = work.template ReinterpretCast<float>();
+    auto scales = fp32[groupsPerPanel * groupStride];
+    Gather(scales, pertokenLT_, epiIndices_, 0, active);
+
+    const UnaryRepeatParams scatterParams{1, 1, static_cast<uint8_t>(nGroups), f32BlocksPerRow};
+    for (uint32_t first = 0; first < nGroups; first += groupsPerPanel) {
+        const uint32_t remaining = nGroups - first;
+        const uint32_t groups = remaining < groupsPerPanel ? remaining : groupsPerPanel;
+        Cast<float, half>(fp32, dequantScratchLT_[first * groupStride],
+                          RoundMode::CAST_NONE, groups * groupStride);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t group = 0; group < groups; ++group) {
+            auto values = fp32[group * groupStride];
+            Mul(values, values, scales, active);
+        }
+        PipeBarrier<PIPE_V>();
+        for (uint32_t group = 0; group < groups; ++group) {
+            Cast<half, float>(output[(first + group) * N_FRACTAL], fp32[group * groupStride],
+                              RoundMode::CAST_NONE, static_cast<uint64_t>(N_FRACTAL),
+                              static_cast<uint8_t>(rows), scatterParams);
+        }
+        PipeBarrier<PIPE_V>();
+    }
+}
+
+template <bool P, bool S, bool U, bool Z, bool M, bool X>
 __aicore__ inline void QuantGroupedMatmulDequant<P, S, U, Z, M, X>::QuantizeGMM2ReusingRow(
     uint64_t start, uint32_t rows)
 {

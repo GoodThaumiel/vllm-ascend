@@ -6,7 +6,7 @@ import argparse
 import shutil
 from pathlib import Path
 
-GMM2_ABLATIONS = ("baseline", "reuse-row", "epi32", "both", "quant8", "quant8-epi32")
+GMM2_ABLATIONS = ("baseline", "reuse-row", "epi32", "both", "quant8", "quant8-epi32", "fused-epi", "quant8-fused-epi")
 
 
 def replace_once(text, old, new):
@@ -18,7 +18,8 @@ def replace_once(text, old, new):
 def prepare(source, target, gmm2_ablation="baseline"):
     target.mkdir(parents=True, exist_ok=True)
     reuse_row = gmm2_ablation in ("reuse-row", "both")
-    quant8 = gmm2_ablation in ("quant8", "quant8-epi32")
+    quant8 = gmm2_ablation in ("quant8", "quant8-epi32", "quant8-fused-epi")
+    fuse_epi = gmm2_ablation in ("fused-epi", "quant8-fused-epi")
     epi_rows = 32 if gmm2_ablation in ("epi32", "both", "quant8-epi32") else 16
     for part in ("config", "tiling_key", "utils", "kernel", "init", "phase_x", "phase_mm", "phase_d"):
         name = f"quant_grouped_matmul_dequant_{part}.h"
@@ -35,10 +36,13 @@ def prepare(source, target, gmm2_ablation="baseline"):
     __aicore__ inline void QuantizeGMM2Block(uint64_t start, uint32_t rows);
     __aicore__ inline void ScaleEpilogue(LocalTensor<half> output, LocalTensor<half> input,
                                          uint32_t rows, uint32_t columns);
+    __aicore__ inline void ScaleEpilogueNZ(LocalTensor<half> output, LocalTensor<half> work,
+                                          uint32_t rows, uint32_t alignedRows, uint32_t columns);
 
 """
                 f"    static constexpr bool GMM2_REUSE_ROW = {str(reuse_row).lower()};\n"
                 f"    static constexpr bool GMM2_QUANT8 = {str(quant8).lower()};\n"
+                f"    static constexpr bool GMM2_FUSE_EPI = {str(fuse_epi).lower()};\n"
                 f"    static constexpr uint32_t GMM2_EPI_ROWS = {epi_rows};\n\n"
                 "    // Phase-level helpers",
             )
@@ -60,8 +64,11 @@ def prepare(source, target, gmm2_ablation="baseline"):
     const uint32_t strip = tiling_->prequant ? 8 : GMM2_EPI_ROWS;
     epiIndices_ = arena[UB_BYTES - strip * Nb * sizeof(uint32_t)].ReinterpretCast<uint32_t>();
     auto indices = epiIndices_.template ReinterpretCast<int32_t>();
-    for (uint32_t row = 0; row < strip; ++row) {
-        Duplicate<int32_t>(indices[row * Nb], static_cast<int32_t>(row * sizeof(float)), Nb);
+    const bool fuse = GMM2_FUSE_EPI && !tiling_->prequant;
+    const uint32_t indexRows = fuse ? Mb : strip;
+    const uint32_t indexCols = fuse ? N_FRACTAL : Nb;
+    for (uint32_t row = 0; row < indexRows; ++row) {
+        Duplicate<int32_t>(indices[row * indexCols], static_cast<int32_t>(row * sizeof(float)), indexCols);
     }
     PipeBarrier<PIPE_V>();
     (void)phaseXStart;""",
@@ -130,6 +137,23 @@ def prepare(source, target, gmm2_ablation="baseline"):
 #endif
     ScaleEpilogue(finalOut, scatterDst, mCount, nSize);""",
             )
+            if fuse_epi:
+                start = text.index("    // NZ->ND scatter via")
+                end = text.index("    // ---- MTE3: UB -> GM ----", start)
+                fallback = "\n".join(
+                    f"    {line}" if line and not line.startswith("#") else line
+                    for line in text[start:end].rstrip().splitlines()
+                )
+                text = (
+                    text[:start]
+                    + """    if (!tiling_->prequant) {
+        ScaleEpilogueNZ(finalOut, scatterDst, mCount, mAligned, nSize);
+    } else {
+"""
+                    + fallback
+                    + "\n    }\n\n"
+                    + text[end:]
+                )
         (target / name).write_text(text)
     shutil.copyfile(Path(__file__).with_name("prefill_paths.h"), target / "prefill_paths.h")
 

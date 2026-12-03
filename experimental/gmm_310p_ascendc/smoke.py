@@ -191,7 +191,7 @@ def main():
     parser.add_argument("--tokens", nargs="+", default=[128, 513, 4001, 4096], type=int)
     parser.add_argument("--iterations", default=0, type=int)
     parser.add_argument("--gmm2-cutoff", choices=("full", "quant", "cube", "layout"), default="full")
-    parser.add_argument("--quant-edge-cases", action="store_true", help="Also check GMM2 scale and rounding boundaries")
+    parser.add_argument("--quant-edge-cases", action="store_true", help="Check GMM2 scale and rounding boundaries")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if any(not supports_rows(tokens * 8) for tokens in args.tokens):
@@ -233,7 +233,12 @@ def main():
             weight_nd[begin : begin + 16].copy_(torch.randint(-16, 17, (16, n, k), dtype=torch.int8))
         weight = torch_npu.npu_format_cast(weight_nd, 29)
         del weight_nd
-        scale = (torch.rand(256, n, dtype=torch.float32) * 0.015 + 0.002).to(device)
+        scale = torch.rand(256, n, dtype=torch.float32) * 0.015 + 0.002
+        if args.quant_edge_cases:
+            # Exercise small VDEQ outputs in each tile, including FP16 subnormals.
+            scale[:, ::64] = 2**-16
+            scale[:, 1::64] = 2**-20
+        scale = scale.to(device)
         if not supports_weights(weight, scale, k=k, n=n):
             raise AssertionError("NZ weight or FP32 scale is incompatible with the service dispatch guard")
         for tokens in args.tokens:

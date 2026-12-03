@@ -240,3 +240,25 @@ done
 msprof 原始 task 时间和完整版 A/B 判断收益。优先对比 8192 行的
 `baseline/full`、`quant8/full` 和 `quant8-epi32/full`。若只有
 `quant` 缩短而 `full` 接近，继续拆反量化与 GM 写回。
+
+## 7. GMM2 反量化与布局转换合并
+
+此前 4001 token 单算子探针测得 GMM2 的 NZ→ND 累计差值为 0.132–0.207 ms，
+逐行 FP32 scale 段为 2.742–2.751 ms。这组数据早于当前批量反量化版本，
+用作定位依据。新候选 `fused-epi` 直接在 VDEQ16 的 NZ 输出里做 FP32
+逐 token scale，最后用跨步 Cast 写到 ND。保留每次 VDEQ16 的权重 scale、
+FP32 乘法、最终 FP16 舍入和 GM 写回。 [Ascend C Cast](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0073.html)
+
+每 128×256 tile 处理四个列组为一批，NZ→ND 由原来独立的 FP16 重排
+并入 FP32→FP16 Cast。每 tile 的 token scale 只 Gather 一遍。FP32
+workspace 和 scale 共用上一列组已释放的 64 KiB 输出缓冲，最多使用
+40 KiB。满 tile 省去 64 KiB 的 FP16 ND 写入和随后的 64 KiB 读取，
+实际设备收益取决于跨步 Cast 和流水。
+
+`fused-epi` 与 `baseline` 比，`quant8-fused-epi` 与 `quant8`、
+`quant8-epi32` 比。沿用第 2 节环境，以第 5 节相同参数，把循环中的
+变体换成 `fused-epi quant8-fused-epi`。四组对照均重跑
+`--quant-edge-cases`，现在包括极小权重 scale 和可能的 FP16 次正规值。
+若极小值输入失配，先定位原有 FP16 重排和新 Cast 对次正规值的处理。
+`full` 零容差检查通过后再比较 p50/p90。需要进一步归因时，沿用第 6 节
+的 `cube` 截断比较尾部累计差；合并路径没有独立的 `layout` 截断。
