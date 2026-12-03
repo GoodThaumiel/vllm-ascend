@@ -9,6 +9,7 @@ from pathlib import Path
 GMM2_ABLATIONS = (
     "baseline", "reuse-row", "epi32", "both", "quant8", "quant8-epi32",
     "fused-epi", "quant8-fused-epi", "quant16-fused-epi",
+    "quant16-fused-epi-panel7", "quant16-fused-epi-scale", "quant16-fused-epi-panel7-scale",
 )
 
 
@@ -22,8 +23,10 @@ def prepare(source, target, gmm2_ablation="baseline"):
     target.mkdir(parents=True, exist_ok=True)
     reuse_row = gmm2_ablation in ("reuse-row", "both")
     batch_quant = gmm2_ablation.startswith(("quant8", "quant16"))
-    quant_rows = 16 if gmm2_ablation == "quant16-fused-epi" else 8
-    fuse_epi = gmm2_ablation.endswith("fused-epi")
+    quant_rows = 16 if gmm2_ablation.startswith("quant16") else 8
+    fuse_epi = "fused-epi" in gmm2_ablation
+    epi_panel_groups = 7 if "-panel7" in gmm2_ablation else 4
+    reuse_epi_scale = gmm2_ablation.endswith("-scale")
     epi_rows = 32 if gmm2_ablation in ("epi32", "both", "quant8-epi32") else 16
     for part in ("config", "tiling_key", "utils", "kernel", "init", "phase_x", "phase_mm", "phase_d"):
         name = f"quant_grouped_matmul_dequant_{part}.h"
@@ -41,13 +44,15 @@ def prepare(source, target, gmm2_ablation="baseline"):
     __aicore__ inline void ScaleEpilogue(LocalTensor<half> output, LocalTensor<half> input,
                                          uint32_t rows, uint32_t columns);
     __aicore__ inline void ScaleEpilogueNZ(LocalTensor<half> output, LocalTensor<half> work,
-                                          uint32_t rows, uint32_t alignedRows, uint32_t columns);
+                                          uint32_t rows, uint32_t alignedRows, uint32_t columns, bool firstColumnBatch);
 
 """
                 f"    static constexpr bool GMM2_REUSE_ROW = {str(reuse_row).lower()};\n"
                 f"    static constexpr bool GMM2_BATCH_QUANT = {str(batch_quant).lower()};\n"
                 f"    static constexpr uint32_t GMM2_QUANT_ROWS = {quant_rows};\n"
                 f"    static constexpr bool GMM2_FUSE_EPI = {str(fuse_epi).lower()};\n"
+                f"    static constexpr uint32_t GMM2_EPI_PANEL_GROUPS = {epi_panel_groups};\n"
+                f"    static constexpr bool GMM2_REUSE_EPI_SCALE = {str(reuse_epi_scale).lower()};\n"
                 "    static constexpr uint32_t GMM2_BRCB_RESERVED = GMM2_BATCH_QUANT ? 8 * 1024 : 0;\n"
                 f"    static constexpr uint32_t GMM2_EPI_ROWS = {epi_rows};\n\n"
                 "    // Phase-level helpers",
@@ -155,7 +160,7 @@ def prepare(source, target, gmm2_ablation="baseline"):
                 text = (
                     text[:start]
                     + """    if (!tiling_->prequant) {
-        ScaleEpilogueNZ(finalOut, scatterDst, mCount, mAligned, nSize);
+        ScaleEpilogueNZ(finalOut, scatterDst, mCount, mAligned, nSize, isFirstCb);
     } else {
 """
                     + fallback

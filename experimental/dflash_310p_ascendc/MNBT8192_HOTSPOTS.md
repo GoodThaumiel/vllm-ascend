@@ -477,3 +477,23 @@ done
 比较 `chunk_wall_p50_ms`、`chunk_wall_p90_ms` 和两边 CPU reference
 的输出及 checkpoint 误差。这组覆盖真实服务使用的单层 GDN 入口和
 合成 packed 输入。模型、DFlash 调度、MoE 及 TP2 通信由第 8 节验证。
+
+## 13. GMM2 合并尾部的列面板与 scale 复用
+
+以通过零容差的 `quant16-fused-epi` 为基线。M128/N256 在一次列块
+里有 16 个 NZ 列组。`panel7` 将每轮 FP32 转换的列组从 4 增至 7，
+满列块由 4 次批处理减至 3 次。最大 7×128×16 个 FP32 元素加
+8 KiB scale，正好装入已有 64 KiB 工作缓冲。每次 bulk Cast 的
+最大 repeat 为 224。
+
+`scale` 用索引表未读的后 8 KiB 保留展开后的 FP32 逐行系数。
+每个 M tile 的第一个列块更新该区域，其余 7 个列块复用同样的系数。
+Brcb 保留区和量化工作区的边界保持原位。`panel7-scale` 叠加两项。
+四种构建都保持 INT8 取整顺序、权重和 token scale 的数据类型及输出布局。
+
+用第 5 节的边界和普通路由命令，依次替换为
+`quant16-fused-epi`、`quant16-fused-epi-panel7`、
+`quant16-fused-epi-scale`、`quant16-fused-epi-panel7-scale`。
+在相同卡上先确认 128/513 边界及 128/6144/8192 普通案例均与原生
+逐元素一致，再比较设备 p50/p90。若只有 8192 获益，同时单列 6144
+及部分 expert tile 的变化。
