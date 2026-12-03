@@ -414,7 +414,7 @@ class KernelComputeWy {
   __aicore__ inline void BroadcastMulRowsFloat(LocalTensor<float> dst, const LocalTensor<float> rows,
                                                const LocalTensor<float> scalePerRow, LocalTensor<float> brcbScratch,
                                                uint32_t rowsCount, uint32_t cols, uint32_t dstLda,
-                                               uint32_t srcLda) const {
+                                               uint32_t srcLda) {
     if constexpr (useBeta && REUSE_BETA_BROADCAST) {
       brcbScratch = storeBuf_.Get<float>();
     } else {
