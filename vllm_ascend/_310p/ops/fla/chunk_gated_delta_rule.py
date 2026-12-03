@@ -317,6 +317,42 @@ def _pad_varlen_to_chunk(
     return q_padded, k_padded, v_padded, g_padded, beta_padded, seq_ranges, cu_padded
 
 
+def _pad_varlen_to_chunk_flat(q, k, v, g, beta, cu_seqlens, chunk_size):
+    """Pack all padded spans with one concatenation per input tensor."""
+    offsets = cu_seqlens.tolist() or [0]
+    padded_offsets = [0]
+    ranges = []
+    segments = []
+    output_cursor = 0
+    for start, end in zip(offsets, offsets[1:]):
+        length = end - start
+        padding = -length % chunk_size
+        ranges.append((0, output_cursor, output_cursor + length))
+        output_cursor += length
+        padded_offsets.append(padded_offsets[-1] + length + padding)
+        segments.append((start, end, padding))
+    max_padding = max((p for _, _, p in segments), default=0)
+    inputs = (q, k, v, g, beta)
+    packed_cu = cu_seqlens.new_tensor(padded_offsets)
+    if max_padding == 0:
+        # The aligned ranges are already contiguous in token order.
+        unmodified_spans = [x[:, offsets[0] : offsets[-1]] for x in inputs]
+        return *unmodified_spans, ranges, packed_cu
+
+    def pack(x):
+        zeros = x.new_zeros((1, max_padding, *x.shape[2:]))
+        parts = []
+        for start, end, padding in segments:
+            if end > start:
+                parts.append(x[:, start:end])
+            if padding:
+                parts.append(zeros[:, :padding])
+        return torch.cat(parts, dim=1)
+
+    packed_inputs = [pack(x) for x in inputs]
+    return *packed_inputs, ranges, packed_cu
+
+
 def _prepare_chunk_indices_list(cu_seqlens: torch.Tensor, chunk_size: int) -> list[int]:
     chunk_indices: list[int] = []
     compact_seq_idx = 0
@@ -495,6 +531,7 @@ def chunk_gated_delta_rule_310(
     cu_seqlens: torch.Tensor | None = None,
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
+    flat_varlen_padding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """310P chunk GDN path backed by AscendC fwd_h/fwd_o kernels.
 
@@ -526,7 +563,8 @@ def chunk_gated_delta_rule_310(
         chunk_indices_list = None
         num_states = q.shape[0]
     else:
-        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_varlen_to_chunk(
+        pad_varlen = _pad_varlen_to_chunk_flat if flat_varlen_padding else _pad_varlen_to_chunk
+        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = pad_varlen(
             q, k, v, g, beta, cu_seqlens.to(torch.int64).cpu(), CHUNK_SIZE
         )
         assert cu_kernel is not None

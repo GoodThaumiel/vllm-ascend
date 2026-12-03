@@ -424,6 +424,7 @@ class AscendConfig:
             "replayssm_sd": false,
             "replayssm_sd_ring_capacity": null,
             "prefill_qkvz_nz": false,
+            "prefill_gdn_flat_cat": false,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -572,6 +573,7 @@ class AscendConfig:
     replayssm_sd_ring_capacity: int | None = None
     # Opt-in online activation packing for the 310P3 large-prefill QKVZ projection.
     prefill_qkvz_nz: bool = False
+    prefill_gdn_flat_cat: bool = False
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.

@@ -33,6 +33,7 @@ from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkp
 from vllm_ascend._310p.ops.replayssm_sd import replayssm_sd_310p_decode
 from vllm_ascend._310p.ops.replayssm_sd_trace import active_trace
 from vllm_ascend._310p.ops.rgdr_grouped import grouped_rgdr_launch_config
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.utils import enable_sp
@@ -471,6 +472,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     cu_seqlens=non_spec_query_start_loc,
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
+                    flat_varlen_padding=not _EXTRA_CTX.capturing and get_ascend_config().prefill_gdn_flat_cat,
                 )
 
                 # Init cache

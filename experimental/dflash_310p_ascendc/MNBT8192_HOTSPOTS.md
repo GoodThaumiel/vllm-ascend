@@ -699,3 +699,56 @@ prefill 或含 prefill 的 mixed batch，且行数在 6144–8192 之间并能
 中间结果。这是单次调用的 PyTorch allocator 峰值差。服务 A/B
 需额外记录每 rank 的 profiling/dummy run 峰值、KV 定容和实际
 running/waiting，确认显存余量足够且吞吐没有受并发变化影响。
+
+## 19. 变长 GDN prefill 的一次拼接
+
+对照先逐序列补齐到 64，再分别把 Q/K/V/g/beta 拼成整批。候选把
+原有有效区间与共享零尾直接交给每种输入的一次拼接。整批已经对齐时
+使用原 token 区间。两条分派共用输出区间、padded offsets、归一化、
+WY 和 legacy H/O。另测提前 padding 再归一化，以及把逐段输出裁切
+换成一次 Gather。
+
+310P3 / CANN 9.2.1 / torch_npu 2.10.0.post7 的 TP2 单 rank
+合成输入，Q/K 为 8 个 head，V 为 16 个 head，D128。5 次预热，
+15 次取样，正序加逆序各一轮。下表为两轮同步 wall p50 的中位数。
+每路五个输入、完整单层输出及最终 checkpoint 都逐位比对。
+
+| 场景 | 有效/物理 token | 输入准备 baseline → flat cat | 单层 GDN baseline → flat cat |
+| --- | ---: | ---: | ---: |
+| 3 段，部分对齐 | 8192 / 8320 | 4.094 → 2.302 ms | 24.280 → 22.471 ms |
+| 3 段，奇数 token | 8191 / 8320 | 4.848 → 2.704 ms | 24.927 → 23.065 ms |
+| 4 段全对齐 | 8192 / 8192 | 2.235 → 1.225 ms | 22.324 → 21.541 ms |
+| 10 段混合长短 | 8192 / 8576 | 7.820 → 2.431 ms | 28.761 → 23.588 ms |
+
+10 段的输入准备少 5.389 ms，一次单层 GDN 少 5.173 ms。按 30 层
+做同形状的算术外推约 155 ms，收益随分段和 padding 变化。提前
+归一化、输出 Gather 及其组合在不同形状上有正负变化。服务候选目前
+仅包含一次拼接，保留现有归一化和输出裁切。
+
+```bash
+python3 -m experimental.chunk_gdr_310p_ascendc.bench_gdn_packing \
+  --library "$WY_FULL_BUILD/libreplayssm_310p_compute_wy.so" \
+  --warmup 5 --repeats 20 --output "$RESULTS/gdn-packing.json"
+```
+
+服务用 `--additional-config '{"prefill_gdn_flat_cat":true}'`，合并
+到现有配置。开关默认关闭，只在 310P eager prefill 分派，依照第 8
+节保持其他算子库和开关匹配。客户端将该开关记录为
+`--metadata prefill_gdn_flat_cat=0` 或 `prefill_gdn_flat_cat=1`。
+核对两 rank 的 GDN 变长分段、ConcatD 次数、显存峰值及实际调度，
+再与 GMM/WY/Conv 的候选组合验证。
+
+在实际 chunk 入口传入开关复测，5 次预热、20 次取样。各轮
+仍逐位比对五个输入、输出和 checkpoint。额外补测 64 段输入，
+长度 65/191 交错，有效 8192 行，物理 10240 行。
+
+| 场景 | 输入准备 baseline → flat cat | 单层 GDN baseline → flat cat |
+| --- | ---: | ---: |
+| 3 段，部分对齐 | 3.942 → 2.321 ms | 24.124 → 22.571 ms |
+| 3 段，奇数 token | 4.277 → 2.693 ms | 24.528 → 22.972 ms |
+| 4 段全对齐 | 2.206 → 1.219 ms | 22.327 → 21.551 ms |
+| 10 段混合长短 | 7.493 → 2.428 ms | 28.464 → 23.652 ms |
+| 64 段合成压力 | 48.624 → 6.905 ms | 73.637 → 34.337 ms |
+
+64 段数据用于确认大量小序列拼接的上限。端到端验收以实际
+调度产生的分段及两 rank 的服务数据为准。

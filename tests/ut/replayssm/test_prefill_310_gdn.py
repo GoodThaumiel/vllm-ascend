@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import torch
 
 OPS = Path(__file__).resolve().parents[3] / "vllm_ascend/_310p/ops/gdn_prefill.py"
+CHUNK = OPS.with_name("fla") / "chunk_gated_delta_rule.py"
 
 
 class Prefill310GDNTest(unittest.TestCase):
@@ -62,6 +63,29 @@ class Prefill310GDNTest(unittest.TestCase):
             backing = torch.full_like(expected, -1.0)
             self.ops["store_prefill_checkpoint"](backing[1::2], slots, checkpoint, allow_index_copy=enabled)
             torch.testing.assert_close(backing, expected, atol=0, rtol=0)
+
+
+class Prefill310ChunkPaddingTest(unittest.TestCase):
+    def test_flat_padding_preserves_zero_rows_and_unpadded_offsets(self):
+        with patch.dict(
+            "sys.modules",
+            {
+                "vllm_ascend._310p.ops.compute_wy": SimpleNamespace(compute_wy_for_prefill=None),
+                "vllm_ascend._310p.ops.fla.l2norm": SimpleNamespace(l2norm_310p=None),
+            },
+        ):
+            funcs = run_path(str(CHUNK))
+        for offsets in ([0, 3, 3, 67, 73], [0, 64, 128], [0, 0, 0], []):
+            with self.subTest(offsets=offsets):
+                tokens = offsets[-1] if offsets else 0
+                values = torch.arange(tokens * 16, dtype=torch.float16).view(1, tokens, 2, 8)[..., ::2]
+                gates = values[..., 0].float()
+                args = (values, values, values, gates, gates.half(), torch.tensor(offsets, dtype=torch.int64), 64)
+                baseline = funcs["_pad_varlen_to_chunk"](*args)
+                candidate = funcs["_pad_varlen_to_chunk_flat"](*args)
+                self.assertEqual(candidate[5], baseline[5])
+                for actual, expected in zip(candidate[:5] + candidate[6:], baseline[:5] + baseline[6:], strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
