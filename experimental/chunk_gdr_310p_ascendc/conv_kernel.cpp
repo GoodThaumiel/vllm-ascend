@@ -5,7 +5,12 @@ using namespace AscendC;
 
 namespace {
 constexpr uint32_t kChannels = 256;
+#ifdef REPLAYSSM_CONV_TILE_ROWS
 constexpr uint32_t kRows = REPLAYSSM_CONV_TILE_ROWS;
+#else
+// CANN's host launch-wrapper compilation omits device compile definitions.
+constexpr uint32_t kRows = 32;
+#endif
 constexpr uint32_t kHistory = 3;
 constexpr uint32_t kHalfBlock = 16;
 constexpr uint32_t kFloatBlock = 8;

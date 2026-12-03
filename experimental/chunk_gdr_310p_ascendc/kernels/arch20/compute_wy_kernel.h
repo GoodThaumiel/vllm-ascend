@@ -384,6 +384,8 @@ class KernelComputeWy {
     PipeBarrier<PIPE_V>();
     const uint64_t dstOffset = BhtOffset(b, vHeadIdx, tokenStart, vNumHead_);
     DataCopyParams dstCopyParams{1, BytesToBlocks(FIXED_CHUNK_SIZE * sizeof(float)), 0, 0};
+    // The V barrier does not order the prefix-sum output against its MTE3 store.
+    SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     DataCopy(gKernelGm_[dstOffset], gLocal, dstCopyParams);
   }
 
