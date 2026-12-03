@@ -466,6 +466,8 @@ done
 从只读源码挂载运行时，将当前目录切换到可写的结果目录，保留源码目录在
 `PYTHONPATH`。CANN 9.2.1 首次运行 RMSNorm 会在当前目录下写入
 `kernel_meta`，只读工作目录会在初始化阶段中断。
+探针与 310P worker 一样关闭 JIT 编译，并在计时报告中记录实际 H/O
+入口。用 `--require-legacy-ho` 对齐已启用 legacy H/O 的服务 profile。
 
 ```bash
 for mode in baseline candidate; do
@@ -473,7 +475,7 @@ for mode in baseline candidate; do
     baseline) lib="$WY_BASELINE_LIB" ;;
     candidate) lib="$WY_CANDIDATE_LIB" ;;
   esac
-  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage chunk --library "$lib" \
+  python3 -m experimental.chunk_gdr_310p_ascendc.smoke --stage chunk --library "$lib" --require-legacy-ho \
     --chunk-lengths 3601 3599 992 --chunk-iterations 25 | tee "$RESULTS/gdn-chunk-$mode.jsonl"
 done
 ```

@@ -247,7 +247,9 @@ def report_chunk_comparison(name, lengths, actual, expected):
     return passed
 
 
-def check_chunk(device: torch.device, lengths: list[int], iterations: int = 0) -> None:
+def check_chunk(
+    device: torch.device, lengths: list[int], iterations: int = 0, require_legacy_ho: bool = False
+) -> None:
     # Use packed rows and a nonzero incoming checkpoint.
     case = f"chunk GDN lengths={lengths}"
     phase(case, "prepare inputs")
@@ -260,6 +262,13 @@ def check_chunk(device: torch.device, lengths: list[int], iterations: int = 0) -
     state = state_cpu.to(device)
     kwargs = dict(initial_state=state, output_final_state=True, cu_seqlens=cu, use_qk_l2norm_in_kernel=True)
     torch.npu.synchronize()
+    padded_lengths = [(length + 63) // 64 * 64 for length in lengths]
+    fwd_h, fwd_o = chunk._select_chunk_ho_ops(
+        torch.ops._C_ascend, 128, 128, state, [0, *accumulate(padded_lengths)]
+    )
+    ho_ops = (fwd_h.__name__, fwd_o.__name__)
+    if require_legacy_ho and ho_ops != ("chunk_gated_delta_rule_fwd_h", "chunk_fwd_o"):
+        raise RuntimeError(f"Expected the service's legacy H/O pair, resolved {ho_ops}")
 
     actual = run_chunk(f"{case} candidate AscendC WY", chunk.compute_wy_for_prefill, tensors, kwargs)
     cpu_wy = run_chunk(f"{case} candidate CPU Torch WY", compute_wy_on_cpu, tensors, kwargs)
@@ -313,7 +322,8 @@ def check_chunk(device: torch.device, lengths: list[int], iterations: int = 0) -
                     "scope": "single_layer_chunk_gdn",
                     "lengths": lengths,
                     "tokens": sum(lengths),
-                    "padded_tokens": sum((length + 63) // 64 * 64 for length in lengths),
+                    "padded_tokens": sum(padded_lengths),
+                    "ho_ops": ho_ops,
                     "chunk_wall_p50_ms": statistics.median(elapsed),
                     "chunk_wall_p90_ms": sorted(elapsed)[math.ceil(iterations * 0.9) - 1],
                     "warmup": warmup,
@@ -334,6 +344,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=0, help="Timed WY samples per shape")
     parser.add_argument("--chunk-lengths", type=int, nargs="+", help="Override the packed GDN sequence lengths")
     parser.add_argument("--chunk-iterations", type=int, default=0, help="Timed single-layer GDN samples")
+    parser.add_argument("--require-legacy-ho", action="store_true", help="Require the service's legacy H/O kernels")
     parser.add_argument("--profile-only", action="store_true", help="Time a WY stage cutoff without reading outputs")
     parser.add_argument("--fingerprint", action="store_true", help="Hash the raw bytes of each WY output")
     parser.add_argument(
@@ -350,13 +361,16 @@ def main():
         parser.error("--padded-tails requires --stage wy")
     if args.chunk_iterations < 0 or any(length <= 0 for length in args.chunk_lengths or ()):
         parser.error("GDN sequence lengths must be positive and iterations must be non-negative")
-    if args.stage == "wy" and (args.chunk_lengths or args.chunk_iterations):
-        parser.error("GDN lengths and timings require --stage chunk or all")
+    if args.stage == "wy" and (args.chunk_lengths or args.chunk_iterations or args.require_legacy_ho):
+        parser.error("GDN options require --stage chunk or all")
     device = torch.device(f"npu:{args.device}")
     phase("startup", f"initialize {device}")
     torch.npu.set_device(device)
-    if args.stage != "wy" and not enable_custom_op():
-        raise RuntimeError("The stock 310P fwd_h/fwd_o extension is required")
+    if args.stage != "wy":
+        # Match the 310P worker and avoid unrelated TBE builds in the probe.
+        torch.npu.set_compile_mode(jit_compile=False)
+        if not enable_custom_op():
+            raise RuntimeError("The stock 310P fwd_h/fwd_o extension is required")
     phase("startup", "load compute WY library")
     if args.library is not None:
         library = args.library.resolve(strict=True)
@@ -368,7 +382,7 @@ def main():
     if args.stage != "chunk":
         check_wy(device, args.wy_tokens, args.iterations, args.profile_only, args.fingerprint, args.padded_tails)
     if args.stage != "wy":
-        check_chunk(device, args.chunk_lengths or [111, 2082], args.chunk_iterations)
+        check_chunk(device, args.chunk_lengths or [111, 2082], args.chunk_iterations, args.require_legacy_ho)
 
 
 if __name__ == "__main__":
