@@ -8,11 +8,14 @@
 
 #include <algorithm>
 
+#ifdef REPLAYSSM_CONV_INDEXED_INPUT
+#include "aclrtlaunch_prefill_310p_conv_indexed.h"
+#endif
 #include "aclrtlaunch_prefill_310p_conv_tile32.h"
 
 namespace {
-at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
-               const at::Tensor& slots, const at::Tensor& hasState)
+at::Tensor run_impl(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
+                    const at::Tensor& slots, const at::Tensor& hasState, const at::Tensor* sourceRows)
 {
     TORCH_CHECK(x.dim() == 2 && x.size(1) % 256 == 0 && x.size(1) <= 8192 && x.size(0) <= 16384,
                 "310P prefill Conv expects [tokens, channels] with channels divisible by 256");
@@ -39,27 +42,64 @@ at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, 
                     state.scalar_type() == at::kHalf && offsets.scalar_type() == at::kInt &&
                     slots.scalar_type() == at::kInt && hasState.scalar_type() == at::kInt,
                 "310P prefill Conv expects FP16 data and INT32 metadata");
+    auto tokens = x.size(0);
+    if (sourceRows != nullptr) {
+        TORCH_CHECK(sourceRows->dim() == 1 && sourceRows->numel() > 0 && sourceRows->numel() <= tokens &&
+                        sourceRows->scalar_type() == at::kLong && sourceRows->is_contiguous() &&
+                        sourceRows->device() == x.device(),
+                    "310P indexed Conv expects contiguous INT64 source rows");
+        tokens = sourceRows->numel();
+    }
     const c10_npu::OptionalNPUGuard guard(x.device());
     auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
     TORCH_CHECK(platform != nullptr && platform->GetCoreNumAiv() > 0, "could not query Vector cores");
     const auto cores = std::min<uint32_t>(platform->GetCoreNumAiv(), batch * (channels / 256));
     const auto stream = c10_npu::getCurrentNPUStream().stream();
-    auto y = at::empty(x.sizes(), x.options());
-    const auto status = aclrtlaunch_prefill_310p_conv_tile32(cores, stream, x.data_ptr(), weight.data_ptr(),
-        state.data_ptr(), offsets.data_ptr(), slots.data_ptr(), hasState.data_ptr(), y.data_ptr(), channels,
-        inputStride, batch, state.size(1), x.size(0), state.size(0));
+    auto y = at::empty({tokens, channels}, x.options());
+#ifdef REPLAYSSM_CONV_INDEXED_INPUT
+    const auto status = sourceRows != nullptr ?
+        aclrtlaunch_prefill_310p_conv_indexed(cores, stream, x.data_ptr(), weight.data_ptr(), state.data_ptr(),
+            offsets.data_ptr(), slots.data_ptr(), hasState.data_ptr(), sourceRows->data_ptr(), y.data_ptr(),
+            channels, inputStride, batch, state.size(1), tokens, x.size(0), state.size(0)) :
+#else
+    const auto status =
+#endif
+        aclrtlaunch_prefill_310p_conv_tile32(cores, stream, x.data_ptr(), weight.data_ptr(), state.data_ptr(),
+            offsets.data_ptr(), slots.data_ptr(), hasState.data_ptr(), y.data_ptr(), channels, inputStride,
+            batch, state.size(1), tokens, state.size(0));
     TORCH_CHECK(status == ACL_SUCCESS, "310P prefill Conv launch failed: ", status);
     return y;
 }
+
+at::Tensor run(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
+               const at::Tensor& slots, const at::Tensor& hasState)
+{
+    return run_impl(x, weight, state, offsets, slots, hasState, nullptr);
+}
+
+#ifdef REPLAYSSM_CONV_INDEXED_INPUT
+at::Tensor run_indexed(const at::Tensor& x, const at::Tensor& weight, at::Tensor state, const at::Tensor& offsets,
+                       const at::Tensor& slots, const at::Tensor& hasState, const at::Tensor& sourceRows)
+{
+    return run_impl(x, weight, state, offsets, slots, hasState, &sourceRows);
+}
+#endif
 }
 
 TORCH_LIBRARY(prefill_310p_conv, m) {
+#ifdef REPLAYSSM_CONV_INDEXED_INPUT
+    m.def("conv_indexed(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots,"
+          " Tensor has_state, Tensor source_rows) -> Tensor");
+#endif
     m.def("conv_tile32(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots, Tensor has_state) -> Tensor");
 #ifdef REPLAYSSM_CONV_STRIDED_INPUT
     m.def("conv_strided(Tensor x, Tensor weight, Tensor(a!) state, Tensor offsets, Tensor slots, Tensor has_state) -> Tensor");
 #endif
 }
 TORCH_LIBRARY_IMPL(prefill_310p_conv, PrivateUse1, m) {
+#ifdef REPLAYSSM_CONV_INDEXED_INPUT
+    m.impl("conv_indexed", &run_indexed);
+#endif
     m.impl("conv_tile32", &run);
 #ifdef REPLAYSSM_CONV_STRIDED_INPUT
     m.impl("conv_strided", &run);

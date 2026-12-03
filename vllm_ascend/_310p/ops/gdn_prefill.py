@@ -23,7 +23,7 @@ def load_prefill_conv_library() -> Path | None:
     return load_operator_library("libprefill_310p_conv.so", "prefill_310p_conv", "conv_tile32")
 
 
-def prefill_conv(x, weight, state, offsets, slots, has_state):
+def prefill_conv(x, weight, state, offsets, slots, has_state, *, source_rows=None):
     """Dispatch the tiled width-four SiLU convolution for packed prefill rows."""
     if (
         not operators_registered("prefill_310p_conv", "conv_tile32")
@@ -53,8 +53,32 @@ def prefill_conv(x, weight, state, offsets, slots, has_state):
         or any(t.device != x.device for t in (offsets, slots, has_state))
     ):
         return None
-    logger.info_once("310P tiled prefill Conv1d active", scope="process")
     ops = torch.ops.prefill_310p_conv
+    if source_rows is not None:
+        if (
+            not hasattr(ops, "conv_indexed")
+            or not 4096 <= source_rows.numel() <= x.shape[0]
+            or source_rows.ndim != 1
+            or source_rows.device != x.device
+            or source_rows.dtype != torch.int64
+            or not source_rows.is_contiguous()
+            or x.stride(1) != 1
+            or not x.shape[1] <= x.stride(0) <= CONV_MAX_CHANNELS
+            or x.stride(0) % FP16_ALIGNMENT_ELEMENTS
+        ):
+            return None
+        logger.info_once("310P indexed prefill Conv1d active", scope="process")
+        return ops.conv_indexed(
+            x,
+            weight.contiguous(),
+            state,
+            offsets.contiguous(),
+            slots.contiguous(),
+            has_state.to(torch.int32).contiguous(),
+            source_rows,
+        )
+
+    logger.info_once("310P tiled prefill Conv1d active", scope="process")
     use_strided = (
         not x.is_contiguous()
         and hasattr(ops, "conv_strided")

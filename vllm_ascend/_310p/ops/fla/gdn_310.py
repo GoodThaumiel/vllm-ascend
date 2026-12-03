@@ -317,7 +317,9 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 mixed_qkv_non_spec = None
             else:
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
-                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+                mixed_qkv_non_spec = None
+                if attn_metadata.num_prefills == 0:
+                    mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
         else:
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
@@ -368,33 +370,48 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
 
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
-            if mixed_qkv_non_spec is not None:
-                tiled_out = None
-                if prefill_updates and self.activation in ("silu", "swish") and self.conv1d.bias is None:
+            can_tile = prefill_updates and self.activation in ("silu", "swish") and self.conv1d.bias is None
+            tiled_out = None
+            if spec_sequence_masks is not None:
+                # The stable MRv1 partition keeps each request's query rows
+                # contiguous within the original projection.
+                if can_tile and use_prefill_index_ops and non_spec_token_indx is not None:
                     tiled_out = prefill_conv(
-                        mixed_qkv_non_spec,
+                        mixed_qkv,
                         conv_weights,
                         conv_state,
                         non_spec_query_start_loc,
                         non_spec_state_indices_tensor,
                         has_initial_state,
+                        source_rows=non_spec_token_indx,
                     )
-                if tiled_out is not None:
-                    mixed_qkv_non_spec = tiled_out
-                else:
-                    mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(
-                        mixed_qkv_non_spec,
-                        conv_weights,
-                        bias=self.conv1d.bias,
-                        conv_states=conv_state,
-                        query_start_loc=non_spec_query_start_loc,
-                        cache_indices=non_spec_state_indices_tensor,
-                        initial_state_mode=has_initial_state,
-                        num_accepted_tokens=None,
-                        activation_mode=activation_num,
-                        pad_slot_id=PAD_SLOT_ID,
-                        run_mode=0,
-                    )
+                if tiled_out is None:
+                    mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+            if tiled_out is None and can_tile:
+                tiled_out = prefill_conv(
+                    mixed_qkv_non_spec,
+                    conv_weights,
+                    conv_state,
+                    non_spec_query_start_loc,
+                    non_spec_state_indices_tensor,
+                    has_initial_state,
+                )
+            if tiled_out is not None:
+                mixed_qkv_non_spec = tiled_out
+            else:
+                mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(
+                    mixed_qkv_non_spec,
+                    conv_weights,
+                    bias=self.conv1d.bias,
+                    conv_states=conv_state,
+                    query_start_loc=non_spec_query_start_loc,
+                    cache_indices=non_spec_state_indices_tensor,
+                    initial_state_mode=has_initial_state,
+                    num_accepted_tokens=None,
+                    activation_mode=activation_num,
+                    pad_slot_id=PAD_SLOT_ID,
+                    run_mode=0,
+                )
         elif attn_metadata.num_decodes > 0:
             num_decodes = attn_metadata.num_decodes
             mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_310(

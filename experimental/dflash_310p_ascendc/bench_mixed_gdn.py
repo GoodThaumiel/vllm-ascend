@@ -6,6 +6,7 @@ import hashlib
 import json
 import statistics
 import time
+from contextlib import nullcontext
 from itertools import accumulate
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -23,7 +24,8 @@ from vllm_ascend._310p.operator_libraries import load_operator_library
 from vllm_ascend._310p.ops.fla import gdn_310
 from vllm_ascend.ops.gdn_attn_builder import GDNSpecCausalConv1dMetadata, GDNSpecDecodeMetadata
 
-MODES = ("index_put", "index_copy")
+INDEX_UPDATE_MODES = ("index_put", "index_copy")
+CONV_INPUT_MODES = ("gather_conv", "indexed_conv")
 CASES_MIXED = ("mixed8192", "mixed52_8192")
 VALUE_HEADS = 16
 HEAD_DIM = 128
@@ -136,42 +138,54 @@ def run_case(name, device, args):
     def call():
         gdn_310.AscendGatedDeltaNetAttention310._forward_core(layer, x, b, a, out)
 
+    modes = CONV_INPUT_MODES if args.compare_indexed_conv else INDEX_UPDATE_MODES
+    ops = torch.ops.prefill_310p_conv
+    dense_conv = SimpleNamespace(conv_tile32=ops.conv_tile32)
+    if hasattr(ops, "conv_strided"):
+        dense_conv.conv_strided = ops.conv_strided
+
+    def use_mode(mode):
+        config.prefill_gdn_index_ops = mode != "index_put"
+        if mode == "indexed_conv":
+            return nullcontext()
+        return patch.object(torch.ops, "prefill_310p_conv", dense_conv)
+
     records = {}
-    timing = {mode: [] for mode in MODES}
+    timing = {mode: [] for mode in modes}
     with (
         override_forward_context(context),
         patch.object(gdn_310, "get_ascend_config", return_value=config),
         patch.object(gdn_310, "enable_sp", return_value=False),
     ):
-        for mode in MODES:
-            config.prefill_gdn_index_ops = mode == "index_copy"
-            reset()
-            call()
-            torch.npu.synchronize()
-            assert torch.isfinite(out.cpu()).all()
-            records[mode] = {"output": digest(out), "conv": digest(conv_state), "state": digest(ssm_state)}
-            for cache, seed in ((conv_state, conv_seed), (ssm_state, ssm_seed)):
-                torch.testing.assert_close(cache[0].cpu(), seed[0].cpu(), rtol=0, atol=0)
-                torch.testing.assert_close(cache[-1].cpu(), seed[-1].cpu(), rtol=0, atol=0)
-        assert records["index_put"] == records["index_copy"], records
-        for mode in (*MODES, *reversed(MODES)):
-            config.prefill_gdn_index_ops = mode == "index_copy"
-            for _ in range(args.warmup):
+        for mode in modes:
+            with use_mode(mode):
                 reset()
-                call()
-            samples = []
-            for _ in range(args.repeats):
-                reset()
-                start = time.perf_counter_ns()
                 call()
                 torch.npu.synchronize()
-                samples.append((time.perf_counter_ns() - start) / 1_000_000)
-            timing[mode].append({"p50_ms": statistics.median(samples), "samples_ms": samples})
+                assert torch.isfinite(out.cpu()).all()
+                records[mode] = {"output": digest(out), "conv": digest(conv_state), "state": digest(ssm_state)}
+                for cache, seed in ((conv_state, conv_seed), (ssm_state, ssm_seed)):
+                    torch.testing.assert_close(cache[0].cpu(), seed[0].cpu(), rtol=0, atol=0)
+                    torch.testing.assert_close(cache[-1].cpu(), seed[-1].cpu(), rtol=0, atol=0)
+        assert records[modes[0]] == records[modes[1]], records
+        for mode in (*modes, *reversed(modes)):
+            with use_mode(mode):
+                for _ in range(args.warmup):
+                    reset()
+                    call()
+                samples = []
+                for _ in range(args.repeats):
+                    reset()
+                    start = time.perf_counter_ns()
+                    call()
+                    torch.npu.synchronize()
+                    samples.append((time.perf_counter_ns() - start) / 1_000_000)
+                timing[mode].append({"p50_ms": statistics.median(samples), "samples_ms": samples})
         if args.trace is not None:
-            for mode in MODES:
-                config.prefill_gdn_index_ops = mode == "index_copy"
-                reset()
-                profile_forward(call, args.trace / name / mode)
+            for mode in modes:
+                with use_mode(mode):
+                    reset()
+                    profile_forward(call, args.trace / name / mode)
     return {
         "name": name,
         "prefill_lengths": prefill_lengths,
@@ -193,6 +207,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=12)
     parser.add_argument("--trace", type=Path)
+    parser.add_argument("--compare-indexed-conv", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
@@ -202,6 +217,8 @@ def main():
     torch.npu.set_device(device)
     torch.npu.set_compile_mode(jit_compile=False)
     runtime = inspect_runtime(args.package, args.device, check_conv=True, check_optional_prefill=True)
+    if args.compare_indexed_conv and not hasattr(torch.ops.prefill_310p_conv, "conv_indexed"):
+        raise RuntimeError("The mixed benchmark requires the indexed Conv1d entry")
     if load_operator_library("librgdr_v310_cube_fp16_torch.so", "rgdr_v310_cube_fp16", "run_") is None:
         raise RuntimeError("The mixed benchmark requires the staged grouped RGDR library")
     with args.output.open("w", buffering=1) as output:

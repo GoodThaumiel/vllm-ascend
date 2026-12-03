@@ -88,10 +88,20 @@ baseline 的容器可用
 服务参数沿用 strided Conv 组。
 [三路门控消融](MNBT8192_HOTSPOTS.md#46-qwen-gdn-输出投影直接读取-gate)。
 
+验证混合批次的 indexed Conv1d 时，候选使用
+`PREFILL_OP_PROFILE=mnbt8192-indexed-conv`，对照使用
+`mnbt8192-gdn-gate`。两侧都设
+`"prefill_gdn_index_ops": true`，候选前置检查应报告
+`conv_indexed=true`。混合 prefill 和 verify 时，满足
+index-copy 的 prefill 条件且至少 4096 条 prefill 行的
+批次可直接读取原投影。两 rank 的 trace 核对
+`prefill_310p_conv_indexed` 和 IndexSelect 次数。
+[混合 GDN 板测](MNBT8192_HOTSPOTS.md#47-混合-gdn-的-conv1d-直接读取请求跨度)。
+
 ### 累计候选的 35B TP2 服务复测
 
 对照使用 `PREFILL_OP_PROFILE=baseline`，候选使用
-`PREFILL_OP_PROFILE=mnbt8192-gdn-gate`。在构建机从同一个
+`PREFILL_OP_PROFILE=mnbt8192-indexed-conv`。在构建机从同一个
 已提交的版本构建两侧，启动服务时沿用相同 DFlash K、图大小、
 显存预算、并发和前缀热身。保留现有 `additional_config`，在候选
 侧合并以下键。对照侧使用这些键的缺省值。

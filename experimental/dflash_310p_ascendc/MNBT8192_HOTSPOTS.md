@@ -2523,3 +2523,56 @@ decode、draft、模拟 capture 和 sigmoid 进入原入口。
 bundle 映射绑定及设备库，确认 `gated_norm_folded=true`。
 4096/6144/8191/8192 行重跑同五路实际 Qwen OOT 入口，
 20 项输出均逐位一致。
+
+## 47. 混合 GDN 的 Conv1d 直接读取请求跨度
+
+基于 `a087f80` 工作树的 indexed Conv1d 消融，复用
+64 行 Conv tile、FP32 计算和原本的 cache 边界。
+MRv1 稳定分区保证同一请求的 query 行在原 QKVZ 投影中
+连在一起。按请求从现成 INT64 索引读取输入起点，以
+32B 对齐跨步搬运，向原有打包布局写输出。只比较
+`index_select + Conv1d` 与 indexed Conv1d。两边同权重、
+相同 warm/cold 会话和状态槽，输入步长 6144。
+边界覆盖非零对齐 input offset、非零索引 offset、1/2 行尾部、
+8192 行下的 4/48 个 K7 verify 请求。四案输出、状态和哨兵
+槽均逐位通过。
+
+110 卡 0，Ascend310P3、CANN 9.2.1、torch 2.10.0+cpu、
+torch_npu 2.10.0.post7。合成 35B-A3B TP2 单 rank。
+A/B/B/A 每轮 5 次预热、25 次 NPU Event。
+下表取各模式两轮 p50 中位数，单位 ms。
+
+| 总行数 | K7 verify 请求 | Gather→Conv | Indexed Conv | 降幅 |
+| ---: | ---: | ---: | ---: | ---: |
+| 163 | 4 | 0.545 | 0.655 | −20.20% |
+| 6144 | 4 | 4.211 | 3.323 | 21.08% |
+| 8192 | 4 | 5.539 | 4.396 | 20.64% |
+| 8192 | 48 | 5.350 | 4.217 | 21.18% |
+
+小规格退化，候选分派仅试验 4096 以上的 non-spec 行。
+后续配对使用已启用 IndexCopy 的实际混合 GDN core，
+只更换 Conv 分派，独立捕获 IndexSelect 和 Conv 的任务时间。
+
+实际 `_forward_core` 使用同一环境，DFlash K7、align
+缓存、grouped RGDR，两侧都启用 IndexCopy。
+4 个 prefill 请求分别与 4/48 个 verify 请求混排，
+总行数都为 8192。候选只替换 prefill 的 QKV 搬运
+与 Conv1d。A/B/B/A 每轮预热 4 次、同步 wall 样本
+12 次，每轮重置缓存。两组的 GDN 输出、conv/SSM
+缓存指纹与对照逐位一致，保留槽也未改写。
+
+| Verify 请求 | Gather→Conv (ms) | Indexed Conv (ms) | 降幅 |
+| ---: | ---: | ---: | ---: |
+| 4 | 29.976 | 28.702 | 4.25% |
+| 48 | 31.655 | 30.512 | 3.61% |
+
+独立单 forward trace 中，IndexSelect 从 8 次降到 6 次，
+耗时和约 2.58→0.96 ms。Conv 自身耗时和增加约
+0.33–0.38 ms，设备任务和分别从 29.164→27.838 ms
+和 30.846→29.529 ms。
+
+构建 profile `mnbt8192-indexed-conv` 增加索引式绑定。
+对照 `mnbt8192-gdn-gate`，两侧统一开启
+`prefill_gdn_index_ops`。在已有 GDN core 探针命令加
+`--compare-indexed-conv` 可复现。真实服务需要在两 rank
+确认实际混合批次、每条路径命中率和端到端表现。

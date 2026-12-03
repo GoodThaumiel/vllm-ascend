@@ -22,11 +22,13 @@ constexpr bool kPrefetch = true;
 constexpr bool kPrefetch = false;
 #endif
 
+template <bool Indexed>
 class ConvPrefill {
 public:
     __aicore__ void Init(GM_ADDR x, GM_ADDR w, GM_ADDR state, GM_ADDR offsets, GM_ADDR slots,
                          GM_ADDR hasState, GM_ADDR y, uint32_t channels, uint32_t inputStride,
-                         uint32_t batch, uint32_t stateLen, uint32_t tokens, uint32_t numSlots)
+                         uint32_t batch, uint32_t stateLen, uint32_t tokens, uint32_t numSlots,
+                         GM_ADDR sourceRows = nullptr, uint32_t inputTokens = 0)
     {
         x_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x));
         w_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(w));
@@ -41,6 +43,10 @@ public:
         stateLen_ = stateLen;
         tokens_ = tokens;
         numSlots_ = numSlots;
+        if constexpr (Indexed) {
+            sourceRows_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(sourceRows), tokens);
+            inputTokens_ = inputTokens;
+        }
         pipe_.InitBuffer(xHalf_, (kPrefetch ? 2 : 1) * kInputTileElements * sizeof(half));
         pipe_.InitBuffer(weights_, (kHistory + 1) * kChannels * sizeof(float));
         pipe_.InitBuffer(xFloat_, (kRows + kHistory) * kChannels * sizeof(float));
@@ -61,6 +67,18 @@ public:
                 slot < 0 || static_cast<uint32_t>(slot) >= numSlots_) {
                 continue;
             }
+            uint32_t inputStart = static_cast<uint32_t>(start);
+            if constexpr (Indexed) {
+                // The stable MRv1 partition preserves contiguous rows within
+                // each request. Only the request's starting row is needed.
+                const int64_t sourceStart = sourceRows_.GetValue(start);
+                const int64_t length = end - start;
+                if (sourceStart < 0 || sourceStart > static_cast<int64_t>(inputTokens_) - length ||
+                    sourceRows_.GetValue(end - 1) != sourceStart + length - 1) {
+                    continue;
+                }
+                inputStart = static_cast<uint32_t>(sourceStart);
+            }
             const uint64_t cacheBase = static_cast<uint64_t>(slot) * stateLen_ * channels_ + c0;
             const bool warm = hasState_.GetValue(seq) != 0;
             auto xHalf = xHalf_.Get<half>();
@@ -79,6 +97,7 @@ public:
             uint32_t inputOffset = 0;
             for (uint32_t row = seqStart; row < seqEnd; row += kRows) {
                 const uint32_t rows = seqEnd - row < kRows ? seqEnd - row : kRows;
+                const uint32_t srcRow = inputStart + (row - seqStart);
                 auto input = xHalf[inputOffset];
                 // Only the first tile draws its halo from the previous checkpoint.
                 if (row == seqStart) {
@@ -87,10 +106,10 @@ public:
                     } else {
                         Duplicate(input, static_cast<half>(0), kHistory * kChannels);
                     }
-                    DataCopy(input[kHistory * kChannels], x_[row * inputStride_ + c0],
+                    DataCopy(input[kHistory * kChannels], x_[srcRow * inputStride_ + c0],
                              DataCopyParams{static_cast<uint16_t>(rows), kChannels / kHalfBlock, inputGap, 0});
                 } else if constexpr (!kPrefetch) {
-                    LoadWithHalo(input, row, rows, c0, inputGap);
+                    LoadWithHalo(input, srcRow, rows, c0, inputGap);
                 }
                 if (!kPrefetch || row == seqStart) {
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -102,7 +121,7 @@ public:
                     if (remaining > 0) {
                         // Current V work uses the other half of xHalf_. The
                         // tile-end PIPE_ALL makes this prefetch visible next time.
-                        LoadWithHalo(xHalf[inputOffset], row + rows, remaining < kRows ? remaining : kRows, c0, inputGap);
+                        LoadWithHalo(xHalf[inputOffset], srcRow + rows, remaining < kRows ? remaining : kRows, c0, inputGap);
                     }
                 }
                 auto xFloat = xFloat_.Get<float>();
@@ -149,7 +168,8 @@ private:
     TBuf<TPosition::VECCALC> xHalf_, weights_, xFloat_, acc_, output_;
     GlobalTensor<half> x_, w_, state_, y_;
     GlobalTensor<int32_t> offsets_, slots_, hasState_;
-    uint32_t channels_, inputStride_, batch_, stateLen_, tokens_, numSlots_;
+    GlobalTensor<int64_t> sourceRows_;
+    uint32_t channels_, inputStride_, batch_, stateLen_, tokens_, numSlots_, inputTokens_;
 };
 }
 
@@ -159,7 +179,19 @@ extern "C" __global__ __aicore__ void prefill_310p_conv_tile32(
     uint32_t tokens, uint32_t numSlots)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    ConvPrefill op;
+    ConvPrefill<false> op;
     op.Init(x, w, state, offsets, slots, hasState, y, channels, inputStride, batch, stateLen, tokens, numSlots);
+    op.Process();
+}
+
+extern "C" __global__ __aicore__ void prefill_310p_conv_indexed(
+    GM_ADDR x, GM_ADDR w, GM_ADDR state, GM_ADDR offsets, GM_ADDR slots, GM_ADDR hasState,
+    GM_ADDR sourceRows, GM_ADDR y, uint32_t channels, uint32_t inputStride, uint32_t batch,
+    uint32_t stateLen, uint32_t tokens, uint32_t inputTokens, uint32_t numSlots)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ConvPrefill<true> op;
+    op.Init(x, w, state, offsets, slots, hasState, y, channels, inputStride, batch, stateLen, tokens,
+            numSlots, sourceRows, inputTokens);
     op.Process();
 }

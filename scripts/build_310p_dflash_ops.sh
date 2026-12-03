@@ -14,7 +14,7 @@ case "$prefill_profile" in
     baseline)
         gmm2=baseline
         ;;
-    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm|mnbt8192-strided-conv|mnbt8192-gdn-gate)
+    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm|mnbt8192-strided-conv|mnbt8192-gdn-gate|mnbt8192-indexed-conv)
         gmm2=quant16-fused-epi-scale
         wy_flags+=(
             -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON
@@ -26,7 +26,7 @@ case "$prefill_profile" in
         case "$prefill_profile" in
             mnbt8192-wy-cube) wy_flags+=(-DREPLAYSSM_WY_BLOCKED_SOLVE=ON) ;;
             mnbt8192-wy-suffix) wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON) ;;
-            mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm|mnbt8192-strided-conv|mnbt8192-gdn-gate)
+            mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm|mnbt8192-strided-conv|mnbt8192-gdn-gate|mnbt8192-indexed-conv)
                 build_qnorm=true
                 wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON -DREPLAYSSM_BUILD_PREFILL_Q_NORM=ON)
                 ;;
@@ -39,27 +39,32 @@ case "$prefill_profile" in
 esac
 gmm_flags+=("-DGMM2_ABLATION=$gmm2")
 case "$prefill_profile" in
-    mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm|mnbt8192-strided-conv|mnbt8192-gdn-gate)
+    mnbt8192-qnorm-route|mnbt8192-indexed-gmm1|mnbt8192-hidden-norm|mnbt8192-strided-conv|mnbt8192-gdn-gate|mnbt8192-indexed-conv)
         build_route=true
         gmm_flags+=(-DREPLAYSSM_BUILD_PREFILL_ROUTE=ON)
         ;;
 esac
 if [[ "$prefill_profile" == mnbt8192-indexed-gmm1 || "$prefill_profile" == mnbt8192-hidden-norm ||
-    "$prefill_profile" == mnbt8192-strided-conv || "$prefill_profile" == mnbt8192-gdn-gate ]]; then
+    "$prefill_profile" == mnbt8192-strided-conv || "$prefill_profile" == mnbt8192-gdn-gate ||
+    "$prefill_profile" == mnbt8192-indexed-conv ]]; then
     gmm_flags+=(-DREPLAYSSM_GMM1_INDEXED_PROBE=ON)
 fi
 
 if [[ "$prefill_profile" == mnbt8192-hidden-norm || "$prefill_profile" == mnbt8192-strided-conv ||
-    "$prefill_profile" == mnbt8192-gdn-gate ]]; then
+    "$prefill_profile" == mnbt8192-gdn-gate || "$prefill_profile" == mnbt8192-indexed-conv ]]; then
     build_hidden_norm=true
     wy_flags+=(-DREPLAYSSM_BUILD_PREFILL_HIDDEN_NORM=ON)
 fi
-if [[ "$prefill_profile" == mnbt8192-strided-conv || "$prefill_profile" == mnbt8192-gdn-gate ]]; then
+if [[ "$prefill_profile" == mnbt8192-strided-conv || "$prefill_profile" == mnbt8192-gdn-gate ||
+    "$prefill_profile" == mnbt8192-indexed-conv ]]; then
     wy_flags+=(-DREPLAYSSM_CONV_STRIDED_INPUT=ON)
 fi
-if [[ "$prefill_profile" == mnbt8192-gdn-gate ]]; then
+if [[ "$prefill_profile" == mnbt8192-gdn-gate || "$prefill_profile" == mnbt8192-indexed-conv ]]; then
     build_gated_norm=true
     wy_flags+=(-DREPLAYSSM_BUILD_PREFILL_GATED_NORM=ON)
+fi
+if [[ "$prefill_profile" == mnbt8192-indexed-conv ]]; then
+    wy_flags+=(-DREPLAYSSM_CONV_INDEXED_INPUT=ON)
 fi
 
 cann=$(realpath "${1:-/usr/local/Ascend/cann-9.2.1}")
