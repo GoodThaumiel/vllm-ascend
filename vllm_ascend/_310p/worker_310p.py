@@ -31,6 +31,7 @@ from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
 from vllm_ascend._310p.ops.compute_wy import load_compute_wy_library
 from vllm_ascend._310p.ops.gdn_prefill import load_prefill_conv_library
 from vllm_ascend._310p.ops.prefill_gmm import load_prefill_gmm_library, supports_device
+from vllm_ascend._310p.ops.prefill_q_norm import load_prefill_q_norm_library
 from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
 from vllm_ascend.utils import is_rc_device
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
@@ -117,6 +118,7 @@ class NPUWorker310(NPUWorker):
                 ("AscendC compute WY", load_compute_wy_library),
                 ("tiled prefill Conv1d", load_prefill_conv_library),
                 ("prefill GMM1/GMM2", load_prefill_gmm_library),
+                ("prefill Q RMSNorm", load_prefill_q_norm_library),
             ):
                 if (library := load()) is not None:
                     logger.info("310P %s enabled rank=%d library=%s", name, self.rank, library)

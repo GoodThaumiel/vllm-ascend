@@ -54,7 +54,8 @@ at::Tensor apply_inverse(const at::Tensor& x, const at::Tensor& inverse, const a
 std::tuple<at::Tensor, at::Tensor> forward(const at::Tensor& x, const at::Tensor& weight, double eps, int64_t root)
 {
     check_inputs(x, weight);
-    TORCH_CHECK(root == 1 || root == 2, "expected refined rsqrt (1) or vector sqrt and division (2)");
+    TORCH_CHECK(root >= 1 && root <= 3,
+                "expected refined rsqrt (1), vector sqrt and division (2), or stripe reduction (3)");
     TORCH_CHECK(std::isfinite(static_cast<float>(eps)) && static_cast<float>(eps) > 0,
                 "epsilon must be finite and positive in FP32");
     auto inverse = at::empty({x.size(0), 1}, x.options().dtype(at::kFloat));

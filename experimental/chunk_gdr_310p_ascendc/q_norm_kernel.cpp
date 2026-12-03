@@ -56,6 +56,7 @@ extern "C" __global__ __aicore__ void prefill_310p_q_norm(
     const uint32_t cores = GetBlockNum();
     const BinaryRepeatParams scaleStride{1, 1, 0, ROW_BLOCKS, ROW_BLOCKS, 1};
     const BinaryRepeatParams gammaStride{1, 1, 1, ROW_BLOCKS, ROW_BLOCKS, 0};
+    const BinaryRepeatParams rowStride{1, 1, 1, ROW_BLOCKS, ROW_BLOCKS, ROW_BLOCKS};
     for (uint32_t tile = tiles * core / cores; tile < tiles * (core + 1) / cores; ++tile) {
         const uint32_t first = TILE_ROWS * tile;
         const uint32_t count = rows - first < TILE_ROWS ? rows - first : TILE_ROWS;
@@ -71,22 +72,34 @@ extern "C" __global__ __aicore__ void prefill_310p_q_norm(
             PipeBarrier<PIPE_V>();
             Mul(squares, xf, xf, count * WIDTH);
             PipeBarrier<PIPE_V>();
-            for (uint32_t col = 0; col < WIDTH; col += VEC_FLOATS) {
-                WholeReduceSum(sums[(col / VEC_FLOATS) * TILE_ROWS], squares[col],
-                               VEC_FLOATS, count, 1, 1, ROW_BLOCKS);
+            if (computeInverse == 3) {
+                // Match the native D256 reduction order: combine the four
+                // 64-wide stripes in pairs across the two halves first.
+                Add(squares, squares, squares[2 * VEC_FLOATS], VEC_FLOATS, count, rowStride);
+                Add(squares[VEC_FLOATS], squares[VEC_FLOATS], squares[3 * VEC_FLOATS],
+                    VEC_FLOATS, count, rowStride);
+                PipeBarrier<PIPE_V>();
+                Add(squares, squares, squares[VEC_FLOATS], VEC_FLOATS, count, rowStride);
+                PipeBarrier<PIPE_V>();
+                WholeReduceSum(sums, squares, VEC_FLOATS, count, 1, 1, ROW_BLOCKS);
+            } else {
+                for (uint32_t col = 0; col < WIDTH; col += VEC_FLOATS) {
+                    WholeReduceSum(sums[(col / VEC_FLOATS) * TILE_ROWS], squares[col],
+                                   VEC_FLOATS, count, 1, 1, ROW_BLOCKS);
+                }
+                PipeBarrier<PIPE_V>();
+                Add(sums, sums, sums[TILE_ROWS], count);
+                Add(sums[2 * TILE_ROWS], sums[2 * TILE_ROWS], sums[3 * TILE_ROWS], count);
+                PipeBarrier<PIPE_V>();
+                Add(sums, sums, sums[2 * TILE_ROWS], count);
             }
-            PipeBarrier<PIPE_V>();
-            Add(sums, sums, sums[TILE_ROWS], count);
-            Add(sums[2 * TILE_ROWS], sums[2 * TILE_ROWS], sums[3 * TILE_ROWS], count);
-            PipeBarrier<PIPE_V>();
-            Add(sums, sums, sums[2 * TILE_ROWS], count);
             PipeBarrier<PIPE_V>();
             Muls(sums, sums, 1.0f / WIDTH, count);
             PipeBarrier<PIPE_V>();
             Adds(sums, sums, eps, count);
             PipeBarrier<PIPE_V>();
             auto correction = sums[TILE_ROWS];
-            if (computeInverse == 2) {
+            if (computeInverse >= 2) {
                 Sqrt(sums, sums, count);
                 Duplicate(correction, 1.0f, count);
                 PipeBarrier<PIPE_V>();

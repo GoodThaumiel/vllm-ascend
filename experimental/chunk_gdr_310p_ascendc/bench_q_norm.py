@@ -97,7 +97,7 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--iterations", type=int, default=16)
     parser.add_argument("--seed", type=int, default=53)
-    parser.add_argument("--root", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--root", type=int, choices=(1, 2, 3), default=3)
     args = parser.parse_args()
     if min(args.tokens) < 1 or args.iterations < 0:
         parser.error("tokens must be positive and iterations nonnegative")

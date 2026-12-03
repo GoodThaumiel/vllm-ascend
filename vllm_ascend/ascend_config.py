@@ -425,6 +425,7 @@ class AscendConfig:
             "replayssm_sd_ring_capacity": null,
             "prefill_qkvz_nz": false,
             "prefill_qkvz_pad_row": false,
+            "prefill_attn_q_norm": false,
             "prefill_gdn_flat_cat": false,
             "prefill_gdn_index_ops": false,
             "prefill_splitfuse_query_split": false,
@@ -577,6 +578,7 @@ class AscendConfig:
     # Opt-in online activation packing for the 310P3 large-prefill QKVZ projection.
     prefill_qkvz_nz: bool = False
     prefill_qkvz_pad_row: bool = False
+    prefill_attn_q_norm: bool = False
     prefill_gdn_flat_cat: bool = False
     prefill_gdn_index_ops: bool = False
     prefill_splitfuse_query_split: bool = False

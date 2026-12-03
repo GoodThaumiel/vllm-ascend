@@ -43,6 +43,12 @@ baseline 的容器可用
 模型、服务参数和请求数据保持一致。构建与算子数据见
 [WY 系数裁剪](MNBT8192_HOTSPOTS.md#32-wy-前代裁剪系数的-gather-和-broadcast)。
 
+在 WY 系数裁剪组上验证 target Q RMSNorm 时，用
+`PREFILL_OP_PROFILE=mnbt8192-qnorm` 构建候选镜像，候选服务
+在 `--additional-config` 合并 `"prefill_attn_q_norm": true`。
+对照为 `mnbt8192-wy-suffix`。算子和验收范围见
+[Q RMSNorm 消融](MNBT8192_HOTSPOTS.md#33-310p-target-q-rmsnorm-路径消融)。
+
 ### 默认路径
 
 - DFlash prepare 自动加载。常规 MRv1 投机 decode 在支持的几何上走 grouped RGDR probe 11。
