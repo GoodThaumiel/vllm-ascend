@@ -143,7 +143,7 @@ class NPUModelRunner310(NPUModelRunner):
                 self.num_spec_tokens,
                 "rank1-gather16-interleave" if probe is not None else "legacy-grouped",
                 cores,
-                library,
+                grouped_library,
             )
         if self._replayssm_sd_ring_slots is not None:
             load_replayssm_sd_310p_ops()

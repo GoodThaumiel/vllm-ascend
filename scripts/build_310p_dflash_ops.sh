@@ -10,7 +10,10 @@ bundle="$root/vllm_ascend/_310p/_operator_libs"
 build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 
+# CANN's optional driver probes can return nonzero from a grep pipeline.
+set +o pipefail
 source "$cann/set_env.sh"
+set -o pipefail
 mkdir -p "$build/bundle/lib"
 
 build_project() {
