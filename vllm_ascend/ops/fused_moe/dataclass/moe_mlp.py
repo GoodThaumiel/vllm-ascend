@@ -59,6 +59,7 @@ class MoEMlpComputeInput:
     topk_ids: torch.Tensor | None = None
     # Optional per-layer MoE LoRA state, propagated from MoEFusedExpertsInput.
     lora_context: Any = None
+    gmm1_source_rows: torch.Tensor | None = None
 
 
 def build_mlp_compute_input(
@@ -88,6 +89,7 @@ def build_mlp_compute_input(
         group_list=token_dispatch_output.group_list,
         group_list_type=token_dispatch_output.group_list_type,
         dynamic_scale=token_dispatch_output.dynamic_scale,
+        gmm1_source_rows=token_dispatch_output.gmm1_source_rows,
         topk_scales=token_dispatch_output.topk_scales,
         weights=fused_experts_input.weights,
         quant=fused_experts_input.quant,

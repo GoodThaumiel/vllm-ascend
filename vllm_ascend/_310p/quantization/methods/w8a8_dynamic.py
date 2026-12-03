@@ -206,7 +206,13 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
                 get_tensor_model_parallel_rank(),
                 scope="process",
             )
-            hidden_states = prefill_gmm_ops().gmm1(x, w1, w1_scale, group_list, token_scale)
+            ops = prefill_gmm_ops()
+            if mlp_compute_input.gmm1_source_rows is None:
+                hidden_states = ops.gmm1(x, w1, w1_scale, group_list, token_scale)
+            else:
+                hidden_states = ops.gmm1_indexed(
+                    x, w1, w1_scale, group_list, token_scale, mlp_compute_input.gmm1_source_rows
+                )
         else:
             hidden_states = torch_npu.npu_quant_grouped_matmul_dequant(
                 x=x, quantized_weight=w1, weight_scale=w1_scale, group_list=group_list, quant_mode="pertoken"

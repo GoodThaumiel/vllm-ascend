@@ -114,6 +114,7 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
         "ho_registrations": ho,
         "opapi": str(opapi),
         "gmm_bundle_sha256": gmm,
+        "gmm1_indexed": hasattr(torch.ops.replayssm_310p_prefill_gmm, "gmm1_indexed"),
         "wy_bundle_sha256": wy,
     }
     if check_conv:

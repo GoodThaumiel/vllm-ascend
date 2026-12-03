@@ -81,11 +81,11 @@ def source_tokens_by_sorted_row(expanded_row_idx: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(source_token).scatter_(0, expanded_row_idx.to(torch.int64), source_token)
 
 
-def dispatch_prequantized(
+def prepare_prequantized(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize the unique tokens and permute activations and scale together."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return unique quantized tokens, sorted scales, and both routing maps."""
     q, scales = torch_npu.npu_dynamic_quant(hidden_states)
     tokens = hidden_states.shape[0]
     sorted_tokens = None
@@ -121,9 +121,13 @@ def dispatch_prequantized(
         )
     if sorted_tokens is None:
         sorted_tokens = source_tokens_by_sorted_row(source_to_sorted)
-    return (
-        q.index_select(0, sorted_tokens),
-        scales.reshape(-1).index_select(0, sorted_tokens),
-        source_to_sorted,
-        groups,
-    )
+    return q, scales.reshape(-1).index_select(0, sorted_tokens), source_to_sorted, groups, sorted_tokens
+
+
+def dispatch_prequantized(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Materialize sorted activations for the contiguous GMM1 entry point."""
+    q, scales, reverse, groups, sorted_tokens = prepare_prequantized(hidden_states, topk_ids)
+    return q.index_select(0, sorted_tokens), scales, reverse, groups

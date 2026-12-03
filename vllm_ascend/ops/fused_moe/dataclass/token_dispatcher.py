@@ -82,6 +82,8 @@ class MoETokenDispatchOutput(Generic[TMoECombineMetadata]):
     combine_metadata: TMoECombineMetadata
     dynamic_scale: torch.Tensor | None = None
     topk_scales: torch.Tensor | None = None
+    # A sorted row indexes a unique hidden_states row in indexed 310P GMM1.
+    gmm1_source_rows: torch.Tensor | None = None
 
 
 def build_token_dispatch_input(

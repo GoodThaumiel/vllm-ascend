@@ -5,11 +5,14 @@ set -eo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 prefill_profile=${3:-baseline}
 wy_flags=(-DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_BUILD_PREFILL_CONV=ON)
+gmm_flags=()
+build_qnorm=false
+build_route=false
 case "$prefill_profile" in
     baseline)
         gmm2=baseline
         ;;
-    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route)
+    mnbt8192|mnbt8192-wy-cube|mnbt8192-wy-suffix|mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1)
         gmm2=quant16-fused-epi-scale
         wy_flags+=(
             -DREPLAYSSM_WY_GRAM_SINGLE_STAGING=ON
@@ -21,16 +24,27 @@ case "$prefill_profile" in
         case "$prefill_profile" in
             mnbt8192-wy-cube) wy_flags+=(-DREPLAYSSM_WY_BLOCKED_SOLVE=ON) ;;
             mnbt8192-wy-suffix) wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON) ;;
-            mnbt8192-qnorm|mnbt8192-qnorm-route)
+            mnbt8192-qnorm|mnbt8192-qnorm-route|mnbt8192-indexed-gmm1)
+                build_qnorm=true
                 wy_flags+=(-DREPLAYSSM_WY_SOLVE_SUFFIX=ON -DREPLAYSSM_BUILD_PREFILL_Q_NORM=ON)
                 ;;
         esac
         ;;
     *)
-        printf 'Unknown 310P prefill profile: %s (expected baseline, mnbt8192, mnbt8192-wy-cube, mnbt8192-wy-suffix, mnbt8192-qnorm, or mnbt8192-qnorm-route)\n' "$prefill_profile" >&2
+        printf 'Unknown 310P prefill profile: %s\n' "$prefill_profile" >&2
         exit 2
         ;;
 esac
+gmm_flags+=("-DGMM2_ABLATION=$gmm2")
+case "$prefill_profile" in
+    mnbt8192-qnorm-route|mnbt8192-indexed-gmm1)
+        build_route=true
+        gmm_flags+=(-DREPLAYSSM_BUILD_PREFILL_ROUTE=ON)
+        ;;
+esac
+if [[ "$prefill_profile" == mnbt8192-indexed-gmm1 ]]; then
+    gmm_flags+=(-DREPLAYSSM_GMM1_INDEXED_PROBE=ON)
+fi
 
 cann=$(realpath "${1:-/usr/local/Ascend/cann-9.2.1}")
 jobs=${2:-1}
@@ -95,18 +109,14 @@ build_project chunk_gdr_310p_ascendc "${wy_flags[@]}"
 cmake --build "$build/chunk_gdr_310p_ascendc" --parallel "$jobs"
 stage_library chunk_gdr_310p_ascendc libreplayssm_310p_compute_wy.so libreplayssm_310p_compute_wy_kernel.so
 stage_library chunk_gdr_310p_ascendc libprefill_310p_conv.so libprefill_310p_conv_kernel.so
-if [[ "$prefill_profile" == mnbt8192-qnorm || "$prefill_profile" == mnbt8192-qnorm-route ]]; then
+if "$build_qnorm"; then
     stage_library chunk_gdr_310p_ascendc libprefill_310p_q_norm.so libprefill_310p_q_norm_kernel.so
 fi
 
-gmm_flags=("-DGMM2_ABLATION=$gmm2")
-if [[ "$prefill_profile" == mnbt8192-qnorm-route ]]; then
-    gmm_flags+=(-DREPLAYSSM_BUILD_PREFILL_ROUTE=ON)
-fi
 build_project gmm_310p_ascendc "${gmm_flags[@]}"
 cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target replayssm_310p_prefill_gmm_torch
 stage_library gmm_310p_ascendc libreplayssm_310p_prefill_gmm_torch.so libreplayssm_310p_prefill_gmm_kernel.so
-if [[ "$prefill_profile" == mnbt8192-qnorm-route ]]; then
+if "$build_route"; then
     cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target prefill_310p_route_torch
     stage_library gmm_310p_ascendc libprefill_310p_route_torch.so libprefill_310p_route_kernel.so
 fi

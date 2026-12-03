@@ -50,6 +50,23 @@ class Prefill310GmmTest(unittest.TestCase):
         torch.testing.assert_close(sorted_x[indices.long()], quantized.repeat_interleave(8, dim=0))
         torch.testing.assert_close(sorted_scales[indices.long()], scales.repeat_interleave(8))
 
+    def test_prepare_keeps_unique_activations_for_indexed_gmm1(self):
+        hidden = torch.zeros(2, 32, dtype=torch.float16)
+        quantized = hidden.to(torch.int8)
+        scales = torch.tensor([0.25, 0.5])
+        ids = torch.zeros((2, 8), dtype=torch.int32)
+        reverse = torch.arange(15, -1, -1, dtype=torch.int32)
+        groups = torch.full((256,), 16, dtype=torch.int64)
+        self.npu.npu_dynamic_quant.return_value = quantized, scales
+        self.npu.npu_moe_init_routing_v2.return_value = None, reverse, groups, None
+
+        unique, sorted_scales, actual_reverse, ends, source_rows = self.ops["prepare_prequantized"](hidden, ids)
+        self.assertIs(unique, quantized)
+        self.assertIs(actual_reverse, reverse)
+        self.assertIs(ends, groups)
+        torch.testing.assert_close(source_rows, torch.tensor([1] * 8 + [0] * 8, dtype=torch.int32))
+        torch.testing.assert_close(sorted_scales, torch.tensor([0.5] * 8 + [0.25] * 8))
+
     def test_prefers_supplied_sorted_map_and_uses_inverse_when_absent(self):
         tokens = 1024
         x = torch.zeros(tokens, 4, dtype=torch.float16)

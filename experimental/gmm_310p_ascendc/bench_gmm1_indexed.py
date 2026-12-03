@@ -84,7 +84,7 @@ def main():
                     return ops.gmm1(q.index_select(0, row_map), weights, weight_scale, groups, sorted_scale)
 
                 def candidate():
-                    return ops.gmm1_indexed_probe(q, weights, weight_scale, groups, sorted_scale, row_map)
+                    return ops.gmm1_indexed(q, weights, weight_scale, groups, sorted_scale, row_map)
 
                 exact(candidate(), baseline())
                 samples = {"baseline": [], "indexed": []}

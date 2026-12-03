@@ -97,7 +97,7 @@ at::Tensor gmm1_indexed(const at::Tensor& x, const at::Tensor& weight, const at:
 TORCH_LIBRARY(replayssm_310p_prefill_gmm, m) {
     m.def("gmm1(Tensor x, Tensor weight, Tensor scale, Tensor groups, Tensor token_scale) -> Tensor");
 #ifdef GMM1_INDEXED_PROBE
-    m.def("gmm1_indexed_probe(Tensor x, Tensor weight, Tensor scale, Tensor groups, Tensor token_scale, Tensor sorted_rows) -> Tensor");
+    m.def("gmm1_indexed(Tensor x, Tensor weight, Tensor scale, Tensor groups, Tensor token_scale, Tensor sorted_rows) -> Tensor");
 #endif
 #ifdef GMM2_PROBE_OP
     m.def(GMM2_PROBE_OP "(Tensor x, Tensor weight, Tensor scale, Tensor groups) -> ()");
@@ -108,7 +108,7 @@ TORCH_LIBRARY(replayssm_310p_prefill_gmm, m) {
 TORCH_LIBRARY_IMPL(replayssm_310p_prefill_gmm, PrivateUse1, m) {
     m.impl("gmm1", &gmm1);
 #ifdef GMM1_INDEXED_PROBE
-    m.impl("gmm1_indexed_probe", &gmm1_indexed);
+    m.impl("gmm1_indexed", &gmm1_indexed);
 #endif
 #ifdef GMM2_PROBE_OP
     m.impl(GMM2_PROBE_OP, [](const at::Tensor& x, const at::Tensor& weight, const at::Tensor& scale,

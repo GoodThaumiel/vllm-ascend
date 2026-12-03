@@ -7,6 +7,7 @@ import math
 import os
 import statistics
 import time
+from contextlib import ExitStack
 from datetime import timedelta
 from itertools import accumulate
 from pathlib import Path
@@ -215,6 +216,48 @@ def profile_forward(call, output_dir):
         recording.step()
 
 
+def production_moe(f):
+    from vllm_ascend._310p.fused_moe.token_dispatcher import TokenDispatcherWithAllGather310
+    from vllm_ascend._310p.quantization.methods.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod310
+    from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
+    from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
+    from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+    from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
+    from vllm_ascend.quantization.methods.base import QuantType
+
+    dispatcher = TokenDispatcherWithAllGather310(top_k=TOP_K, num_experts=EXPERTS, num_local_experts=EXPERTS)
+    method = object.__new__(AscendW8A8DynamicFusedMoEMethod310)
+    # The fixture uses one TP2-shaped weight shard even when HCCL is disabled.
+    method.prefill_gmm_tp2 = True
+    layer = SimpleNamespace(
+        w13_weight=f.w1[0],
+        w13_weight_scale=f.w1[1],
+        w2_weight=f.w2[0],
+        w2_weight_scale=f.w2[1],
+        ascend_expert_map=None,
+        global_redundant_expert_num=0,
+    )
+
+    def call(hidden_states, probs, ids):
+        fused = build_fused_experts_input(
+            hidden_states=hidden_states,
+            topk_weights=probs,
+            topk_ids=ids,
+            layer=layer,
+            quant_type=QuantType.W8A8,
+            dynamic_eplb=False,
+            prequantize_gmm1=True,
+        )
+        dispatched = dispatcher.token_dispatch(build_token_dispatch_input(fused_experts_input=fused))
+        compute = build_mlp_compute_input(
+            fused_experts_input=fused, token_dispatch_output=dispatched, use_fusion_ops=False
+        )
+        expert_out, _ = apply_moe_mlp(compute, method)
+        return dispatcher.token_combine(expert_out, dispatched.combine_metadata)
+
+    return call
+
+
 def measure_case(f, lengths, routing, device, args, context, attention=None, profile_dir=None):
     tp2 = args.tp2
     rows = sum(lengths)
@@ -238,6 +281,7 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
         warm.fill_(True)
     initials = [seed[slots.long()].masked_fill(~warm[:, None, None, None], 0) for seed in state_seeds]
     ops = prefill_gmm_ops()
+    model_moe = production_moe(f) if args.moe_path != "manual" else None
     mode = "baseline"
     padded_cu = [0, *accumulate((length + 63) // 64 * 64 for length in lengths)]
     if tuple(op.__name__ for op in _select_chunk_ho_ops(torch.ops._C_ascend, 128, 128, initials[0], padded_cu)) != (
@@ -306,11 +350,14 @@ def measure_case(f, lengths, routing, device, args, context, attention=None, pro
         hidden = residual + projected
         moe_in, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
         probs, ids = f.router._compute_routing(moe_in, logits, torch.int32)
-        quant, scale, reverse_map, groups = dispatch_prequantized(moe_in, ids)
-        groups = groups.to(torch.int64)
-        intermediate = torch_npu.npu_swiglu(ops.gmm1(quant, *f.w1, groups, scale))
-        expert_out = ops.gmm2(intermediate, *f.w2, groups)
-        moe = torch_npu.npu_moe_token_unpermute(expert_out, reverse_map.abs(), probs=probs)
+        if model_moe is None:
+            quant, scale, reverse_map, groups = dispatch_prequantized(moe_in, ids)
+            groups = groups.to(torch.int64)
+            intermediate = torch_npu.npu_swiglu(ops.gmm1(quant, *f.w1, groups, scale))
+            expert_out = ops.gmm2(intermediate, *f.w2, groups)
+            moe = torch_npu.npu_moe_token_unpermute(expert_out, reverse_map.abs(), probs=probs)
+        else:
+            moe = model_moe(moe_in, probs, ids)
         if tp2:
             dist.all_reduce(moe)
         return moe + hidden, ids
@@ -430,6 +477,7 @@ def run(args, device, rank):
     context = SimpleNamespace(attn_metadata={"gdn": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
     cases = []
     with (
+        ExitStack() as stack,
         override_forward_context(context),
         patch.object(grouped_topk_router, "_has_target_prefill", return_value=True),
         patch.object(
@@ -438,6 +486,18 @@ def run(args, device, rank):
             return_value=SimpleNamespace(prefill_splitfuse_query_split=args.split_attention),
         ),
     ):
+        if args.moe_path != "manual":
+            from vllm_ascend._310p.fused_moe import token_dispatcher
+            from vllm_ascend._310p.quantization.methods import w8a8_dynamic
+
+            if args.moe_path == "production-indexed" and not hasattr(prefill_gmm_ops(), "gmm1_indexed"):
+                raise RuntimeError("The selected GMM bundle does not register gmm1_indexed")
+            if args.moe_path == "production-gather":
+                # Both measurements can share one binary and differ only at the GMM1 dispatch.
+                stack.enter_context(patch.object(token_dispatcher, "prefill_gmm_ops", return_value=SimpleNamespace()))
+            if rank is None:
+                stack.enter_context(patch.object(w8a8_dynamic, "get_tensor_model_parallel_rank", return_value=0))
+
         for case in args.hybrid_cases or args.cases:
             attention = None
             if args.hybrid_cases:
@@ -465,6 +525,7 @@ def run(args, device, rank):
     )
     report = {
         "runtime": runtime,
+        "moe_path": args.moe_path,
         "warmup": args.warmup,
         "repeats": args.repeats,
         "cases": cases,
@@ -512,6 +573,7 @@ def main():
     parser.add_argument("--tp2", action="store_true", help="Use two local torchrun ranks and HCCL all-reduces")
     parser.add_argument("--hybrid-cases", nargs="+", choices=HYBRID_CASES)
     parser.add_argument("--split-attention", action="store_true")
+    parser.add_argument("--moe-path", choices=("manual", "production-gather", "production-indexed"), default="manual")
     parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate device trace after unprofiled timing")
     args = parser.parse_args()
