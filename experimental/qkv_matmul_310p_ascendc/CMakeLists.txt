@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(SOC_VERSION "Ascend310P3" CACHE STRING "AscendC compiler SoC")
 set(ASCEND_CANN_PACKAGE_PATH "/usr/local/Ascend/cann-9.2.1" CACHE PATH "CANN root")
+option(QKV_COMBINE_ND_STORE "Ablate row-wide FP32-to-FP16 output stores" OFF)
 if(NOT SOC_VERSION MATCHES "^[Aa]scend310[Pp]3$")
   message(FATAL_ERROR "This experiment targets Ascend310P3")
 endif()
@@ -16,6 +17,9 @@ find_file(ASCENDC_CMAKE ascendc.cmake
   NO_DEFAULT_PATH REQUIRED)
 include("${ASCENDC_CMAKE}")
 ascendc_library(qkv_matmul_310p_kernel SHARED qkv_matmul.cpp)
+if(QKV_COMBINE_ND_STORE)
+  ascendc_compile_definitions(qkv_matmul_310p_kernel PRIVATE QKV_COMBINE_ND_STORE)
+endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(

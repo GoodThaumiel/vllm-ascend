@@ -15,7 +15,6 @@
 
 namespace {
 using namespace qkv310p;
-constexpr int64_t MAX_ROWS = 4096;
 constexpr uintptr_t DMA_ALIGNMENT = 32;
 
 const torch_npu::NPUStorageDesc& descriptor(const at::Tensor& tensor) {

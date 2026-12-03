@@ -6,6 +6,7 @@
 namespace qkv310p {
 constexpr uint32_t K = 2048;
 constexpr uint32_t N = 6144;
+constexpr uint32_t MAX_ROWS = 8192;
 constexpr uint32_t TILE_M = 256;
 constexpr uint32_t TILE_N = 128;
 constexpr uint32_t TILE_K = 128;

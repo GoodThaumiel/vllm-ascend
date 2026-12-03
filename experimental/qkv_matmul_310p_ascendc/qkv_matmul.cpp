@@ -9,6 +9,12 @@ namespace {
 using namespace AscendC;
 using namespace qkv310p;
 
+#ifdef QKV_COMBINE_ND_STORE
+constexpr bool COMBINE_ND_STORE = true;
+#else
+constexpr bool COMBINE_ND_STORE = false;
+#endif
+
 template <typename Accumulator>
 class QkvMatmul {
     static constexpr bool FP32_ACCUM = std::is_same_v<Accumulator, float>;
@@ -130,18 +136,44 @@ private:
             auto converted = castOut_.AllocTensor<half>();
             const uint32_t stripElems = mBlocks * FRACTAL;
             PipeBarrier<PIPE_V>();
-            for (uint32_t n = 0; n < TILE_N / C0; ++n) {
-                const uint32_t offset = n * stripElems;
-                Cast(converted[offset], ub[offset], RoundMode::CAST_NONE, stripElems);
+            if constexpr (COMBINE_ND_STORE) {
+                CastTileToNd(converted, ub, validRows, stripElems);
+            } else {
+                for (uint32_t n = 0; n < TILE_N / C0; ++n) {
+                    const uint32_t offset = n * stripElems;
+                    Cast(converted[offset], ub[offset], RoundMode::CAST_NONE, stripElems);
+                }
             }
             castOut_.EnQue(converted);
             converted = castOut_.DeQue<half>();
-            StoreNd(converted, row, col, validRows, mBlocks);
+            if constexpr (COMBINE_ND_STORE) {
+                const uint64_t dst = static_cast<uint64_t>(row) * N + col;
+                DataCopy(out_[dst], converted, DataCopyParams{validRows, TILE_N / C0, 0, (N - TILE_N) / C0});
+            } else {
+                StoreNd(converted, row, col, validRows, mBlocks);
+            }
             castOut_.FreeTensor(converted);
         } else {
             StoreNd(ub, row, col, validRows, mBlocks);
         }
         c2_.FreeTensor(ub);
+    }
+
+    __aicore__ inline void CastTileToNd(LocalTensor<half> dst, LocalTensor<float> src,
+                                       uint16_t rows, uint32_t stripElems)
+    {
+        // One repeat casts a 16-column strip of one row. Source rows are
+        // contiguous inside each NZ strip. Destination repeats span an ND row.
+        constexpr uint16_t rowsPerCast = 128;
+        const UnaryRepeatParams strides{1, 1, TILE_N / C0, sizeof(float) / sizeof(half)};
+        for (uint32_t n = 0; n < TILE_N / C0; ++n) {
+            for (uint16_t first = 0; first < rows; first += rowsPerCast) {
+                const uint16_t remaining = rows - first;
+                const uint8_t count = remaining < rowsPerCast ? remaining : rowsPerCast;
+                Cast<half, float>(dst[first * TILE_N + n * C0], src[n * stripElems + first * C0],
+                                  RoundMode::CAST_NONE, static_cast<uint64_t>(C0), count, strides);
+            }
+        }
     }
 
     __aicore__ inline void StoreNd(LocalTensor<half> ub, uint32_t row, uint32_t col,

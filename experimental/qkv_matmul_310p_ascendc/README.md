@@ -1,6 +1,6 @@
 # Ascend310P3 QKV FP16 MatMul
 
-独立工程，用于复现 0.30.0 prefill/mixed batch 的 QKV 投影并和原生路径做单算子对比。算子计算 `Y = X @ W.T`，无 bias，固定 `K=2048`、`N=6144`，支持 `1 <= M <= 4096`。
+独立工程，用于复现 0.30.0 prefill/mixed batch 的 QKV 投影并和原生路径做单算子对比。算子计算 `Y = X @ W.T`，无 bias，固定 `K=2048`、`N=6144`，支持 `1 <= M <= 8192`。
 
 | 张量 | 逻辑形状 | 物理形状 |
 | --- | --- | --- |
@@ -52,3 +52,18 @@ done
 ```
 
 可将 `ROWS` 改为 4096 检查对齐整块，也可用 `ACCUM=fp16` 重测原 FP16 自研路径作为性能对照。每个 profile 只放一个 M，便于在自定义 launch 缺少 shape 标注时归属样本。回传 perf JSON 和对应的逐次算子记录，重点比较 native MatMul、`qkv_matmul_310p_fp32_accum` 的设备耗时，以及从 ND 激活出发时前置 `TransData` 的开销。统计 p50/p90 时排除每条路径的前 11 次 MatMul。
+
+## 8192 行的 FP32 输出写回消融
+
+对同一套 FP32 累加内核分别配置 `-DQKV_COMBINE_ND_STORE=OFF` 和
+`ON`。满 256×128 输出 tile 按 128 行两次重复 Cast，保持
+`CAST_NONE`。Cast 的目的 repeat stride 为 8 个 32B 块，直接把
+256 行写成 ND。每 tile 以一次 strided DataCopy 写出每行 256B，
+对照分成八次 32B 行突发。UB 总分配保持 192 KiB，仍只写有效行。
+
+两库分别执行 `--stage check --impl both --rows 8192`。用带前后
+哨兵的布局检查验证 8191/8192 尾块，随机输出按原精度门槛对照 CPU。
+对照两库的 `output_sha256`，再分别用
+`--stage perf --rows 6144 8192 --wall-timing --warmup 5 --repeats 25`
+测 `native`、`custom` 和 `custom-from-nd`。原生从 ND 输入的
+时延与 `custom-from-nd` 对应同一入口。
