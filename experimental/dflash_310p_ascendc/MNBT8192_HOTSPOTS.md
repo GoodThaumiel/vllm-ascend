@@ -1171,3 +1171,42 @@ Event p50，单位 ms，另含 6144 与 4 prefill + 48 verify 的用例。
 0.004，强制分段也改变了部分原生输出。生产守卫保留该输入的原生
 行为。该证据来自单 rank 算子入口，真实 TP2 forward 的命中率与
 端到端变化仍须按第 8、21 节核对。
+
+## 27. 四层混合 prefill 组合对照
+
+在第 25 节的 GDN → routed MoE 代理基础上，顺序执行三层 GDN 和
+一层 target 全注意力。各层输出传入下一层，GDN 按层保留独立的
+conv/SSM 状态。全注意力使用 8Q/1KV、head dim256、64-token
+NZ 物理页和 1536-token 预填充前缀。测量包含合成 QKV 投影、
+Q/K RMSNorm、真实 310P KV 写入、SplitFuse、gate 和 MoE。用
+合成投影模拟已施加位置变换的激活。代理使用合成权重，复用投影和
+专家参数，固定路由分布，不执行 draft 或拒绝采样。
+
+在同一台机器使用第 25 节的 paired bundle，保持工作区代码一致，
+按 A/B/C/C/B/A 交错执行。每轮分别设置 `$PACKAGE`、`$MODE`、
+`$TAG` 和 Bash 数组 `options`。以下是单 rank 命令。
+
+| 组 | 构建产物 | MODE | options |
+| --- | --- | --- | --- |
+| A | baseline | baseline | `options=()` |
+| B | mnbt8192 | flat_pad | `options=(--reference "$RESULTS/hybrid-A.json")` |
+| C | 与 B 相同 | flat_pad | `options=(--split-attention --reference "$RESULTS/hybrid-B.json")` |
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.bench_prefill_layer \
+  --package "$PACKAGE" --hybrid-cases prefix8192 ragged8192 odd8192 \
+  --routing balanced skewed --modes "$MODE" --warmup 4 --repeats 16 \
+  --output "$RESULTS/hybrid-$TAG.json" "${options[@]}"
+```
+
+`$PACKAGE` 要与实际 import 的目录一致。先用 B/A 检查上一组 kernel
+与打包的组合收益，再用 C/B 隔离 SplitFuse。保留每个样本的同步
+wall、峰值分配、库哈希、逐层 checkpoint/conv/SSM/路由指纹、最终
+输出及全注意力 KV 指纹。每次计时都包含第一次构建分段描述。
+`--reference` 在任一指纹变化时输出 FAILED JSON，测试场景不一致时
+终止比较。第二轮使用独立 TAG，避免覆盖首轮。
+
+双卡进程组可用时，使用第 25 节的 `torchrun` 启动方式并传入 `--tp2`，
+保持 rank 级指纹和逐次样本。真实服务的验收口径继续使用第 21 节。
+当前只有 CPU 搬运地址与对照判定验证。110 SSH 转发在 banner
+交换阶段超时，生产守卫复测及本节设备计时结果待回收。

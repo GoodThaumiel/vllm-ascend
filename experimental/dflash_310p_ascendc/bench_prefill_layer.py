@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model-free 310P3 TP2-rank GDN-to-routed-MoE prefill chain."""
+"""Model-free 310P3 GDN, full attention and routed MoE prefill timing."""
 
 import argparse
 import json
@@ -20,14 +20,19 @@ import torch_npu
 from vllm.forward_context import override_forward_context
 
 from experimental.chunk_gdr_310p_ascendc.bench_gdn_packing import CASES, fingerprint
+from experimental.dflash_310p_ascendc import bench_target_attention as target_attention
 from experimental.gmm_310p_ascendc.bench_moe_chain import make_weights
 from scripts.replayssm.check_mnbt8192_runtime import inspect_runtime
+from vllm_ascend._310p.attention import attention_v1
+from vllm_ascend._310p.attention.metadata_builder import set_query_lens_cpu
 from vllm_ascend._310p.fused_moe import grouped_topk_router
 from vllm_ascend._310p.ops import prefill_qkvz
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import _select_chunk_ho_ops, chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.gdn_prefill import prefill_conv, store_prefill_checkpoint
 from vllm_ascend._310p.ops.prefill_gmm import EXPERTS, TOP_K, dispatch_prequantized, prefill_gmm_ops
+from vllm_ascend.ascend_config import AscendConfig
+from vllm_ascend.device.device_op import Ascend310PDeviceAdaptor
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
 HIDDEN = 2048
@@ -38,6 +43,7 @@ GATED_MODE = "flat_pad_gated"
 GATE_ONLY_MODE = "flat_pad_gate_only"
 GATED_MODES = (GATED_MODE, GATE_ONLY_MODE)
 MODES = ("baseline", "flat", "flat_nz", "flat_pad", *GATED_MODES)
+HYBRID_CASES = ("prefix8192", "ragged8192", "odd8192", "prefix6144")
 
 
 def weight(n, k, device):
@@ -81,6 +87,54 @@ def exact_layout(conv_out, rows):
     )
 
 
+def hybrid_attention(case, device):
+    lengths, contexts = target_attention.CASES[case]
+    page, max_len = 64, 4096
+    dim, heads = target_attention.HEAD_DIM, target_attention.QUERY_HEADS
+    if not target_attention.is_compressed_mask_supported():
+        raise RuntimeError("The hybrid benchmark requires compressed SplitFuse")
+    target_attention.AttentionMaskBuilder310(device, max_len)
+    _, (keys, values), table, _, _ = target_attention.make_case(lengths, contexts, page, max_len, device)
+    slots = []
+    for pages, length, context in zip(table.cpu(), lengths, contexts, strict=True):
+        positions = torch.arange(context - length, context)
+        slots.append(pages[positions // page] * page + positions % page)
+    slot_mapping = torch.cat(slots).to(device=device, dtype=torch.int32)
+    metadata = attention_v1.AscendMetadata(
+        attn_state=attention_v1.AscendAttentionState.ChunkedPrefill,
+        num_actual_tokens=sum(lengths),
+        num_prefills=len(lengths),
+        seq_lens=torch.tensor(contexts, device=device, dtype=torch.int32),
+        seq_lens_list=list(contexts),
+        block_tables=table,
+        causal=True,
+    )
+    set_query_lens_cpu(metadata, torch.tensor(lengths, dtype=torch.int32))
+    impl = object.__new__(attention_v1.AscendAttentionBackendImpl310)
+    impl.support_compressed_mask = True
+    impl.head_size, impl.num_heads, impl.num_kv_heads = dim, heads, 1
+    impl.sliding_window = impl.sinks = None
+    impl.scale = dim**-0.5
+    impl.key_cache, impl.value_cache = keys, values
+    qkv = weight(2 * (heads + 1) * dim, HIDDEN, device)
+    head_norm = torch.ones(dim, device=device, dtype=torch.float16)
+    output = torch.empty((sum(lengths), heads, dim), device=device, dtype=torch.float16)
+
+    def attend(normed):
+        q_gate, k, v = F.linear(normed, qkv).split((2 * heads * dim, dim, dim), dim=-1)
+        q, gate = q_gate.reshape(-1, heads, 2 * dim).chunk(2, dim=-1)
+        # Synthetic projected inputs stand in for the positional transform.
+        q, _ = torch_npu.npu_rms_norm(q.contiguous(), head_norm, 1e-6)
+        k, _ = torch_npu.npu_rms_norm(k.contiguous(), head_norm, 1e-6)
+        Ascend310PDeviceAdaptor.reshape_and_cache(
+            k.view(-1, 1, dim), v.contiguous().view(-1, 1, dim), keys, values, slot_mapping
+        )
+        impl.forward_chunked_prefill_310(q, metadata, output)
+        return (output * torch.sigmoid(gate)).reshape(-1, HIDDEN)
+
+    return SimpleNamespace(attend=attend, metadata=metadata, keys=keys, values=values, contexts=contexts)
+
+
 def output_delta(actual, expected, *, rows_per_chunk):
     max_abs = squared_error = squared_reference = 0.0
     outside = mismatches = 0
@@ -104,7 +158,45 @@ def output_delta(actual, expected, *, rows_per_chunk):
     }
 
 
-def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False):
+def compare_hybrid(reference, current):
+    keys = ("scope", "rank", "gdn_layers", "full_attention_layers", "kv_page_tokens")
+    if reference["status"] != "PASSED" or any(reference.get(key) != current.get(key) for key in keys):
+        raise ValueError("Reference is incompatible with the current hybrid run")
+    if reference["warmup"] != current["warmup"] or reference["repeats"] != current["repeats"]:
+        raise ValueError("Reference and current hybrid runs need the same warmup and repeat counts")
+    old_cases = {(case["name"], case["routing"]): case for case in reference["cases"]}
+    current_cases = {(case["name"], case["routing"]): case for case in current["cases"]}
+    if old_cases.keys() != current_cases.keys():
+        raise ValueError("Reference and current hybrid runs use different workloads")
+    comparisons = []
+    for key, result in current_cases.items():
+        previous = old_cases[key]
+        if result["tokens"] != previous["tokens"] or any(
+            tuple(result[field]) != tuple(previous[field]) for field in ("lengths", "context_lengths")
+        ):
+            raise ValueError(f"Reference lengths differ for {key}")
+        (old_sample,) = previous["cases"]
+        (new_sample,) = result["cases"]
+        differences = [
+            name
+            for name, digest in old_sample["fingerprints"].items()
+            if new_sample["fingerprints"].get(name) != digest
+        ]
+        comparisons.append(
+            {
+                "name": result["name"],
+                "routing": result["routing"],
+                "reference_p50_ms": old_sample["p50_ms"],
+                "current_p50_ms": new_sample["p50_ms"],
+                "p50_reduction": 1.0 - new_sample["p50_ms"] / old_sample["p50_ms"],
+                "different_fingerprints": differences,
+            }
+        )
+    return comparisons
+
+
+def measure_case(f, lengths, routing, device, args, context, attention=None):
+    tp2 = args.tp2
     rows = sum(lengths)
     requests = len(lengths)
     # Both ranks receive the same residual but use different local weights and caches.
@@ -114,28 +206,35 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False)
     offsets = torch.tensor([0, *accumulate(lengths)], device=device, dtype=torch.int32)
     slots = torch.arange(1, 1 + requests, device=device, dtype=torch.int32)
     warm = torch.arange(requests, device=device, dtype=torch.int32).remainder(2).bool()
-    conv_state_seed = (torch.randn(requests + 2, 10, 4096) * 0.2).half().to(device)
-    conv_state = conv_state_seed.clone()
-    state_seed = (torch.randn(requests + 2, VALUE_HEADS, HEAD_DIM, HEAD_DIM) * 0.02).half().to(device)
-    state = state_seed.clone()
-    # Covers both zero and valid initial SSM state at entry.
-    initial = state_seed[slots.long()].masked_fill(~warm[:, None, None, None], 0)
+    gdn_layers = 3 if attention else 1
+    conv_seeds = [(torch.randn(requests + 2, 10, 4096) * 0.2).half().to(device) for _ in range(gdn_layers)]
+    state_seeds = [
+        (torch.randn(requests + 2, VALUE_HEADS, HEAD_DIM, HEAD_DIM) * 0.02).half().to(device) for _ in range(gdn_layers)
+    ]
+    conv_states = [seed.clone() for seed in conv_seeds]
+    states = [seed.clone() for seed in state_seeds]
+    # A shared prefix supplies an initial GDN state for every request in the hybrid block.
+    if attention:
+        warm.fill_(True)
+    initials = [seed[slots.long()].masked_fill(~warm[:, None, None, None], 0) for seed in state_seeds]
     ops = prefill_gmm_ops()
     mode = "baseline"
     padded_cu = [0, *accumulate((length + 63) // 64 * 64 for length in lengths)]
-    if tuple(op.__name__ for op in _select_chunk_ho_ops(torch.ops._C_ascend, 128, 128, initial, padded_cu)) != (
+    if tuple(op.__name__ for op in _select_chunk_ho_ops(torch.ops._C_ascend, 128, 128, initials[0], padded_cu)) != (
         "chunk_gated_delta_rule_fwd_h",
         "chunk_fwd_o",
     ):
         raise RuntimeError("Packed prefill is expected to use the paired legacy GDN H/O kernels")
 
     def reset():
-        conv_state.copy_(conv_state_seed)
-        state.copy_(state_seed)
+        for dst, seed in zip(conv_states + states, conv_seeds + state_seeds, strict=True):
+            dst.copy_(seed)
+        if attention:
+            # Every timed forward builds a new schedule. All query KV slots are overwritten before use.
+            getattr(context, "splitfuse_prefill_schedules", {}).clear()
         torch.npu.synchronize()
 
-    def call(diagnostic=None):
-        normed, _ = torch_npu.npu_rms_norm(x, f.norm, 1e-6)
+    def gdn_attention(normed, conv_state, state, initial, diagnostic):
         projection = f.qkvz.apply(f.qkvz_layer, normed)
         mixed, z = projection.split((4096, HIDDEN), dim=-1)
         b, a = F.linear(normed, f.ba).split(VALUE_HEADS, dim=-1)
@@ -178,10 +277,13 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False)
         else:
             gdn, _ = torch_npu.npu_rms_norm(gdn, f.head_norm, 1e-6)
             gated = gdn * F.silu(z.reshape(-1, HEAD_DIM))
-        projected = F.linear(gated.reshape(rows, HIDDEN), f.out_proj)
+        return gated.reshape(rows, HIDDEN), checkpoint
+
+    def finish_layer(residual, attn_out):
+        projected = F.linear(attn_out, f.out_proj)
         if tp2:
             dist.all_reduce(projected)
-        hidden = x + projected
+        hidden = residual + projected
         moe_in, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
         probs, ids = f.router._compute_routing(moe_in, logits, torch.int32)
         quant, scale, reverse_map, groups = dispatch_prequantized(moe_in, ids)
@@ -191,31 +293,56 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False)
         moe = torch_npu.npu_moe_token_unpermute(expert_out, reverse_map.abs(), probs=probs)
         if tp2:
             dist.all_reduce(moe)
-        return moe + hidden, checkpoint, ids
+        return moe + hidden, ids
+
+    def call(diagnostic=None):
+        hidden = x
+        checkpoints, routes = [], []
+        for conv_state, state, initial in zip(conv_states, states, initials, strict=True):
+            normed, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
+            attn_out, checkpoint = gdn_attention(normed, conv_state, state, initial, diagnostic)
+            hidden, ids = finish_layer(hidden, attn_out)
+            checkpoints.append(checkpoint)
+            routes.append(ids)
+        if attention:
+            normed, _ = torch_npu.npu_rms_norm(hidden, f.norm, 1e-6)
+            hidden, ids = finish_layer(hidden, attention.attend(normed))
+            routes.append(ids)
+        return hidden, checkpoints, routes
 
     # Measure the whole chain on one stream, with state reset before each sample.
     cases = []
     flat_pad_output = None
-    test_gated = any(mode in GATED_MODES for mode in modes)
-    for mode in modes:
+    test_gated = any(mode in GATED_MODES for mode in args.modes)
+    for mode in args.modes:
         flags = SimpleNamespace(
             prefill_qkvz_nz=mode == "flat_nz", prefill_qkvz_pad_row=mode in ("flat_pad", *GATED_MODES)
         )
         with patch.object(prefill_qkvz, "get_ascend_config", return_value=flags):
             reset()
             diagnostic = {} if mode in GATED_MODES else None
-            out, checkpoint, routed = call(diagnostic)
+            out, checkpoints, routes = call(diagnostic)
             torch.npu.synchronize()
             output_cpu = out.cpu()
             if not bool(torch.isfinite(output_cpu).all()):
                 raise AssertionError("Nonfinite layer output")
             digests = {
                 "output": fingerprint(out),
-                "conv_state": fingerprint(conv_state),
-                "checkpoint": fingerprint(checkpoint),
-                "gdn_state": fingerprint(state),
-                "routes": fingerprint(routed),
+                "conv_state": [fingerprint(tensor) for tensor in conv_states],
+                "checkpoint": [fingerprint(tensor) for tensor in checkpoints],
+                "gdn_state": [fingerprint(tensor) for tensor in states],
+                "routes": [fingerprint(tensor) for tensor in routes],
             }
+            segments = 0
+            if attention:
+                digests["attention_kv"] = [fingerprint(attention.keys), fingerprint(attention.values)]
+                schedule = getattr(context, "splitfuse_prefill_schedules", {}).get(id(attention.metadata))
+                if args.split_attention != (schedule is not None):
+                    raise AssertionError("SplitFuse dispatch disagrees with --split-attention")
+                if schedule is not None:
+                    segments = schedule.query_lens.numel()
+            else:
+                digests.update({name: value[0] for name, value in digests.items() if isinstance(value, list)})
             numeric = None
             if test_gated:
                 if mode == "flat_pad":
@@ -224,12 +351,12 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False)
                     numeric = output_delta(output_cpu, flat_pad_output, rows_per_chunk=512)
                     numeric["gated_output"] = diagnostic
             del output_cpu
-            del out, checkpoint, routed
-            for _ in range(warmup):
+            del out, checkpoints, routes
+            for _ in range(args.warmup):
                 reset()
                 call()
             samples = []
-            for _ in range(repeats):
+            for _ in range(args.repeats):
                 reset()
                 if tp2:
                     dist.barrier()
@@ -248,13 +375,15 @@ def measure_case(f, lengths, routing, device, modes, warmup, repeats, tp2=False)
         sample = {
             "mode": mode,
             "p50_ms": statistics.median(samples),
-            "p90_ms": sorted(samples)[(9 * repeats - 1) // 10],
+            "p90_ms": sorted(samples)[(9 * args.repeats - 1) // 10],
             "peak_allocated_mib": peak,
             "fingerprints": digests,
         }
         if numeric is not None:
             sample["gated_vs_flat_pad"] = numeric
-        if tp2:
+        if attention:
+            sample["attention_segments"] = segments
+        if tp2 or attention:
             sample["wall_ms"] = samples
         cases.append(sample)
     for case in cases:
@@ -278,10 +407,23 @@ def run(args, device, rank):
     with (
         override_forward_context(context),
         patch.object(grouped_topk_router, "_has_target_prefill", return_value=True),
+        patch.object(
+            attention_v1,
+            "get_ascend_config",
+            return_value=AscendConfig(prefill_splitfuse_query_split=args.split_attention),
+        ),
     ):
-        for case in args.cases:
+        for case in args.hybrid_cases or args.cases:
+            attention = None
+            if args.hybrid_cases:
+                attention = hybrid_attention(case, device)
+                context.attn_metadata["target"] = attention.metadata
+            lengths = target_attention.CASES[case][0] if attention else CASES[case]
             for routing in args.routing:
-                result = measure_case(f, CASES[case], routing, device, args.modes, args.warmup, args.repeats, args.tp2)
+                result = measure_case(f, lengths, routing, device, args, context, attention)
+                result["name"] = case
+                if attention:
+                    result["context_lengths"] = attention.contexts
                 print(json.dumps(result), flush=True)
                 cases.append(result)
     passed = all(
@@ -299,9 +441,28 @@ def run(args, device, rank):
         "status": "PASSED" if passed else "FAILED",
     }
     output = args.output
+    if args.hybrid_cases:
+        report.update(
+            {
+                "scope": "four_layer_hybrid_tp2_proxy" if args.tp2 else "four_layer_hybrid_single_rank_proxy",
+                "gdn_layers": 3,
+                "full_attention_layers": 1,
+                "split_attention": args.split_attention,
+                "kv_page_tokens": 64,
+            }
+        )
     if rank is not None:
-        report.update({"scope": "single_layer_tp2_proxy", "rank": rank, "all_reduces_per_layer": 2})
+        report.setdefault("scope", "single_layer_tp2_proxy")
+        report.update({"rank": rank, "all_reduces_per_layer": 2})
         output = output.with_name(f"{output.stem}.rank{rank}{output.suffix}")
+    if args.reference is not None:
+        reference = args.reference
+        if rank is not None:
+            reference = reference.with_name(f"{reference.stem}.rank{rank}{reference.suffix}")
+        report["reference"] = str(reference)
+        report["comparison"] = compare_hybrid(json.loads(reference.read_text()), report)
+        passed = passed and all(not sample["different_fingerprints"] for sample in report["comparison"])
+        report["status"] = "PASSED" if passed else "FAILED"
     output.write_text(json.dumps(report, indent=2) + "\n")
     if not passed:
         raise SystemExit(1)
@@ -319,12 +480,21 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--tp2", action="store_true", help="Use two local torchrun ranks and HCCL all-reduces")
+    parser.add_argument("--hybrid-cases", nargs="+", choices=HYBRID_CASES)
+    parser.add_argument("--split-attention", action="store_true")
+    parser.add_argument("--reference", type=Path, help="Compare fingerprints and p50 with a matched hybrid run")
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
     gated_positions = [i for i, mode in enumerate(args.modes) if mode in GATED_MODES]
     if gated_positions and (args.gated_norm_library is None or "flat_pad" not in args.modes[: gated_positions[0]]):
         parser.error("gated modes require --gated-norm-library and a preceding flat_pad mode")
+    if args.hybrid_cases and gated_positions:
+        parser.error("the hybrid benchmark supports the main prefill modes")
+    if args.split_attention and not args.hybrid_cases:
+        parser.error("--split-attention requires --hybrid-cases")
+    if args.reference is not None and (not args.hybrid_cases or len(args.modes) != 1):
+        parser.error("--reference requires --hybrid-cases and exactly one --modes entry")
     if args.tp2 and (os.environ.get("WORLD_SIZE") != "2" or os.environ.get("LOCAL_WORLD_SIZE") != "2"):
         parser.error("--tp2 requires torchrun --standalone --nproc-per-node=2")
 
