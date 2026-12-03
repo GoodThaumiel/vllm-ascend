@@ -808,3 +808,62 @@ ABBA 两轮，每轮 5 次预热、20 次同步墙钟。表中是两轮 p50 的�
 `{"prefill_gdn_flat_cat":true,"prefill_qkvz_nz":true}`。正式
 计时的 JSON 记录对应的两个开关值和三组库指纹。若实际批次的
 QKVZ 不命中指定行数，trace 中应记录由哪些形状构成。
+
+## 21. 原始 3200 ms 工程口径
+
+原始表的各算子耗时合计约 3253 ms。若 3200 ms 指的是一次
+target prefill forward 的设备任务累计，使用本节的 `compute`
+口径。另在关闭 profiler 后用第 8 节测客户端指标，分别归档。
+
+在 baseline 和 candidate 各抓同负载 trace。开启现有的
+`VLLM_ASCEND_310P_DFLASH_STAGE_TRACE`，将值设为覆盖待选
+forward 的调度步数。两 rank 的 `target_input_begin` 记录
+`query_lens`、`remaining_prompt_lens` 和 `draft_lens`。
+结合 `target_forward_begin` 的 mode/token descriptor 及
+profile 中已有的 `forward` 范围，选定相同组成的 prefill/mixed
+forward。输出 scheduler 有效 query 长度，按批内顺序填入下面
+的清单。纯 decode 不进入这组计算口径。
+
+对每个 forward，在设备时间线中选取目标算子的完整边界。下面的
+`start_us`、`end_us` 用各 rank 的 op_summary CSV 同一时间坐标，
+保留完整精度。两个 rank 可以引用同一个 CSV 中的不同 `device_id`。
+从后续采样和 drafter 开始之前结束窗口，带形状及 operator hit 的
+trace 连同 JSON 一起归档。
+
+```json
+{
+  "windows": [
+    {
+      "prefill_query_lens": [3601, 3599, 960],
+      "verify_query_lens": [8, 8, 8, 8],
+      "decode_tokens": 0,
+      "ranks": {
+        "0": {"op_summary": "op_summary.csv", "device_id": 0, "start_us": "rank0 start", "end_us": "rank0 end"},
+        "1": {"op_summary": "op_summary.csv", "device_id": 1, "start_us": "rank1 start", "end_us": "rank1 end"}
+      }
+    }
+  ]
+}
+```
+
+地址和时间是示意值。若原报告来自单 rank，`--rank-policy` 使用
+同一个 rank。若原报告以两 rank 中较大值为准，使用
+`--rank-policy max_rank`。设备任务 `Task Duration` 逐条累加，
+可能包含重叠。每个 rank 的首尾 `device_span_ms` 独立留存，
+两 rank 的时长不做求和。
+
+```bash
+python3 scripts/replayssm/collect_mnbt8192_compute.py \
+  --bench "$RESULTS/baseline-1.json" --windows "$RESULTS/baseline-windows-1.json" \
+  --rank-policy rank0 --output "$RESULTS/baseline-compute-1.json"
+python3 scripts/replayssm/collect_mnbt8192_compute.py \
+  --bench "$RESULTS/candidate-1.json" --windows "$RESULTS/candidate-windows-1.json" \
+  --rank-policy rank0 --output "$RESULTS/candidate-compute-1.json"
+python3 scripts/replayssm/compare_mnbt8192_ab.py --metric compute \
+  --pair "$RESULTS/baseline-compute-1.json" "$RESULTS/candidate-compute-1.json" \
+  --output "$RESULTS/compute-ab.json"
+```
+
+分析检查配对的 rank 口径、实际调度形状和请求输出。任务跨边界或窗口
+相互重叠时报错。该结果的 scope 是 `target_forward_device_task_sum`，
+客户端墙钟和整次请求的结果分别按 `window` 和 `request` 报告。

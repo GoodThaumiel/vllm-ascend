@@ -2,11 +2,13 @@
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from runpy import run_path
 
 ROOT = Path(__file__).resolve().parents[3]
 compare = run_path(str(ROOT / "scripts/replayssm/compare_mnbt8192_ab.py"))["compare"]
+collect = run_path(str(ROOT / "scripts/replayssm/collect_mnbt8192_compute.py"))["collect"]
 
 
 class CompareMnbt8192ABTest(unittest.TestCase):
@@ -91,3 +93,78 @@ class CompareMnbt8192ABTest(unittest.TestCase):
         self.assertEqual(result["prefill_gdn_flat_cat"], {"baseline": "0", "candidate": "1"})
         with self.assertRaisesRegex(ValueError, "record prefill_gdn_flat_cat"):
             self.run_pair(prefill_gdn_flat_cat="1")
+
+    def test_compares_matched_compute_workload_with_explicit_scope(self):
+        matching = {
+            "prefill_compute_rank_policy": "rank0",
+            "prefill_compute_shape_signature": [[[4095, 4097], [], 0]],
+        }
+        baseline = {"prefill_task_sum_ms": 3200, **matching}
+        result = self.run_pair(metric="compute", baseline_routes=baseline, prefill_task_sum_ms=2880, **matching)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["scope"], "target_forward_device_task_sum")
+        for field, updated in (
+            ("prefill_compute_rank_policy", "rank1"),
+            ("prefill_compute_shape_signature", [[[4096, 4096], [], 0]]),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                self.run_pair(
+                    metric="compute",
+                    baseline_routes=baseline,
+                    prefill_task_sum_ms=2880,
+                    **{**matching, field: updated},
+                )
+
+
+class CollectMnbt8192ComputeTest(unittest.TestCase):
+    def setUp(self):
+        self.temporal_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporal_dir.cleanup)
+        self.directory = Path(self.temporal_dir.name)
+        (self.directory / "summary.csv").write_text(
+            "Device_id,Task Start Time(us),Task Duration(us)\n"
+            "0,1796302066084000.000,0.01\n"
+            "0,1796302066084001.001,6.001\n"
+            "0,1796302066084004.001,5.002\n"
+            "1,1796302066084001.009,12.101\n"
+            "1,1796302066084020.000,2.000\n"
+        )
+        self.window = {
+            "prefill_query_lens": [4095, 4093],
+            "verify_query_lens": [4],
+            "decode_tokens": 0,
+            "ranks": {
+                str(device): {
+                    "op_summary": "summary.csv",
+                    "device_id": device,
+                    "start_us": "1796302066084001.000",
+                    "end_us": "1796302066084016.000",
+                }
+                for device in (0, 1)
+            },
+        }
+
+    def test_keeps_rank_policy_and_distinguishes_sum_from_device_span(self):
+        bench = {"mnbt": "8192", "duration": 7.0}
+        max_result = collect(bench, {"windows": [self.window]}, "max_rank", self.directory)
+        self.assertAlmostEqual(max_result["prefill_task_sum_ms"], 0.012101)
+        self.assertEqual(max_result["duration"], 7.0)
+        ranks = max_result["prefill_compute_windows"][0]["ranks"]
+        self.assertEqual(ranks["0"]["task_count"], 2)
+        self.assertAlmostEqual(ranks["0"]["task_sum_ms"], 0.011003)
+        self.assertAlmostEqual(ranks["0"]["device_span_ms"], 0.008002)
+        rank_result = collect(bench, {"windows": [self.window]}, "rank0", self.directory)
+        self.assertAlmostEqual(rank_result["prefill_task_sum_ms"], 0.011003)
+
+    def test_rejects_partial_tasks_or_duplicate_rank_assignment(self):
+        bench = {"mnbt": "8192"}
+        window = deepcopy(self.window)
+        window["ranks"]["0"]["start_us"] = "1796302066084002.000"
+        with self.assertRaisesRegex(ValueError, "straddles"):
+            collect(bench, {"windows": [window]}, "max_rank", self.directory)
+        window = deepcopy(self.window)
+        window["ranks"]["1"]["device_id"] = 0
+        with self.assertRaisesRegex(ValueError, "same device trace"):
+            collect(bench, {"windows": [window]}, "max_rank", self.directory)
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            collect(bench, {"windows": [self.window, self.window]}, "max_rank", self.directory)

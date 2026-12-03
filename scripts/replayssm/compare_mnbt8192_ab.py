@@ -28,15 +28,20 @@ MATCH_FIELDS = (
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
 CONV_BUNDLE_FIELD = "conv_bundle_sha256"
 ROUTE_FIELDS = ("prefill_qkvz_nz", "prefill_gdn_flat_cat")
-METRICS = {"window": ("duration", 1000.0), "request": ("median_e2el_ms", 1.0)}
+METRICS = {
+    "window": ("duration", 1000.0),
+    "request": ("median_e2el_ms", 1.0),
+    "compute": ("prefill_task_sum_ms", 1.0),
+}
+COMPUTE_MATCH_FIELDS = ("prefill_compute_rank_policy", "prefill_compute_shape_signature")
 
 
-def load_result(path, metric):
+def load_result(path, metric, match_fields):
     data = json.loads(path.read_text())
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected one vLLM benchmark JSON object")
     key, multiplier = METRICS[metric]
-    for field in (*MATCH_FIELDS, *BUNDLE_FIELDS, "mnbt", "completed", "failed", "errors", "generated_texts", key):
+    for field in (*match_fields, *BUNDLE_FIELDS, "mnbt", "completed", "failed", "errors", "generated_texts", key):
         if field not in data or data[field] is None:
             raise ValueError(f"{path}: missing {field}; use the recorded metadata and --save-detailed")
     if str(data["mnbt"]) != "8192":
@@ -60,19 +65,20 @@ def load_result(path, metric):
 def compare(pairs, metric):
     if not pairs:
         raise ValueError("At least one baseline/candidate pair is required")
+    match_fields = MATCH_FIELDS + COMPUTE_MATCH_FIELDS if metric == "compute" else MATCH_FIELDS
     rows = []
     workload = None
     bundles = None
     routes = None
     reference_texts = None
     for left, right in pairs:
-        baseline, baseline_ms = load_result(left, metric)
-        candidate, candidate_ms = load_result(right, metric)
+        baseline, baseline_ms = load_result(left, metric, match_fields)
+        candidate, candidate_ms = load_result(right, metric, match_fields)
         if workload is None:
-            workload = {field: baseline[field] for field in MATCH_FIELDS}
+            workload = {field: baseline[field] for field in match_fields}
             reference_texts = baseline["generated_texts"]
         for data, path in ((baseline, left), (candidate, right)):
-            fields = [field for field in MATCH_FIELDS if data[field] != workload[field]]
+            fields = [field for field in match_fields if data[field] != workload[field]]
             if fields:
                 raise ValueError(f"{path}: different workload fields: {', '.join(fields)}")
         pair_bundles = [{field: data[field] for field in BUNDLE_FIELDS} for data in (baseline, candidate)]
@@ -115,6 +121,7 @@ def compare(pairs, metric):
     latency_met = candidate_p50_ms <= target_ms and paired_ratio_p50 <= TARGET_RATIO
     return {
         "metric": metric,
+        "scope": "target_forward_device_task_sum" if metric == "compute" else "client",
         "target_ms": target_ms,
         "paired_target_improvement_pct": round(100 * (1 - TARGET_RATIO), 6),
         "candidate_p50_ms": candidate_p50_ms,

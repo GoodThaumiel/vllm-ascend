@@ -131,10 +131,7 @@ class NPUModelRunner310(NPUModelRunner):
             and self._replayssm_sd_ring_slots is None
             and not self.cache_config.use_replayssm
             and not ascend_envs.VLLM_ASCEND_REPLAYSSM_310_TRACE_CONFIG
-            and (
-                self.cache_config.mamba_cache_mode == "none"
-                or dflash_prefix_align_enabled(spec, self.cache_config)
-            )
+            and (self.cache_config.mamba_cache_mode == "none" or dflash_prefix_align_enabled(spec, self.cache_config))
             and supports_device(self.device)
         ):
             grouped_library = load_operator_library("librgdr_v310_cube_fp16_torch.so", "rgdr_v310_cube_fp16", "run_")
@@ -418,15 +415,24 @@ class NPUModelRunner310(NPUModelRunner):
         assert num_reqs > 0
         if self._dflash_trace_limit:
             self._dflash_trace_step += 1
-            self._trace_dflash(
-                "target_input_begin",
-                rows=num_reqs,
-                tokens=total_num_scheduled_tokens,
-                max_query=int(num_scheduled_tokens.max()),
-                spec_rows=len(scheduler_output.scheduled_spec_decode_tokens),
-                preempted=sorted(scheduler_output.preempted_req_ids or ()),
-                resumed=sorted(scheduler_output.scheduled_cached_reqs.resumed_req_ids),
-            )
+            if self._dflash_trace_step <= self._dflash_trace_limit:
+                drafts = scheduler_output.scheduled_spec_decode_tokens
+                remaining_prompt = np.maximum(
+                    self.input_batch.num_prompt_tokens[:num_reqs] - self.input_batch.num_computed_tokens_cpu[:num_reqs],
+                    0,
+                )
+                self._trace_dflash(
+                    "target_input_begin",
+                    rows=num_reqs,
+                    tokens=total_num_scheduled_tokens,
+                    max_query=int(num_scheduled_tokens.max()),
+                    spec_rows=len(drafts),
+                    query_lens=num_scheduled_tokens.tolist(),
+                    remaining_prompt_lens=remaining_prompt.tolist(),
+                    draft_lens=[len(drafts.get(req_id, ())) for req_id in self.input_batch.req_ids[:num_reqs]],
+                    preempted=sorted(scheduler_output.preempted_req_ids or ()),
+                    resumed=sorted(scheduler_output.scheduled_cached_reqs.resumed_req_ids),
+                )
 
         self.input_batch.block_table.commit_block_table(num_reqs)
 
