@@ -10,7 +10,9 @@ compare = run_path(str(ROOT / "scripts/replayssm/compare_mnbt8192_ab.py"))["comp
 
 
 class CompareMnbt8192ABTest(unittest.TestCase):
-    def run_pair(self, baseline_s=3.20, candidate_s=2.88, metric="window", conv_baseline=None, **changes):
+    def run_pair(
+        self, baseline_s=3.20, candidate_s=2.88, metric="window", conv_baseline=None, qkvz_baseline=None, **changes
+    ):
         baseline = {
             "source_commit": "a1",
             "server_config_sha256": "a2",
@@ -39,6 +41,8 @@ class CompareMnbt8192ABTest(unittest.TestCase):
         candidate = {**baseline, "gmm_bundle_sha256": "b4", "duration": candidate_s, **changes}
         if conv_baseline is not None:
             baseline["conv_bundle_sha256"] = conv_baseline
+        if qkvz_baseline is not None:
+            baseline["prefill_qkvz_nz"] = qkvz_baseline
         with tempfile.TemporaryDirectory() as directory:
             pair = [Path(directory) / name for name in ("baseline.json", "candidate.json")]
             for path, data in zip(pair, (baseline, candidate), strict=True):
@@ -70,3 +74,12 @@ class CompareMnbt8192ABTest(unittest.TestCase):
         self.assertEqual(result["bundles"]["candidate"]["conv_bundle_sha256"], "b6")
         with self.assertRaisesRegex(ValueError, "missing conv_bundle_sha256"):
             self.run_pair(conv_bundle_sha256="b6")
+
+    def test_compares_online_qkvz_route_with_same_bundles(self):
+        result = self.run_pair(qkvz_baseline="0", prefill_qkvz_nz="1", gmm_bundle_sha256="a4")
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["prefill_qkvz_nz"], {"baseline": "0", "candidate": "1"})
+        with self.assertRaisesRegex(ValueError, "record prefill_qkvz_nz"):
+            self.run_pair(prefill_qkvz_nz="1")
+        with self.assertRaisesRegex(ValueError, "record prefill_qkvz_nz"):
+            self.run_pair(qkvz_baseline="0", prefill_qkvz_nz="2")

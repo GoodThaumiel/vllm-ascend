@@ -27,6 +27,7 @@ MATCH_FIELDS = (
 )
 BUNDLE_FIELDS = ("gmm_bundle_sha256", "wy_bundle_sha256")
 CONV_BUNDLE_FIELD = "conv_bundle_sha256"
+QKVZ_ROUTE_FIELD = "prefill_qkvz_nz"
 METRICS = {"window": ("duration", 1000.0), "request": ("median_e2el_ms", 1.0)}
 
 
@@ -62,6 +63,7 @@ def compare(pairs, metric):
     rows = []
     workload = None
     bundles = None
+    qkvz_routes = None
     reference_texts = None
     for left, right in pairs:
         baseline, baseline_ms = load_result(left, metric)
@@ -79,12 +81,18 @@ def compare(pairs, metric):
                 if not data.get(CONV_BUNDLE_FIELD):
                     raise ValueError(f"{path}: missing {CONV_BUNDLE_FIELD} for the Conv1d A/B")
                 bundle[CONV_BUNDLE_FIELD] = data[CONV_BUNDLE_FIELD]
-        if pair_bundles[0] == pair_bundles[1]:
-            raise ValueError(f"{right}: all operator bundles match baseline")
+        pair_routes = tuple(data.get(QKVZ_ROUTE_FIELD, "0") for data in (baseline, candidate))
+        if QKVZ_ROUTE_FIELD in baseline or QKVZ_ROUTE_FIELD in candidate:
+            for data, path in ((baseline, left), (candidate, right)):
+                if data.get(QKVZ_ROUTE_FIELD) not in ("0", "1"):
+                    raise ValueError(f"{path}: record {QKVZ_ROUTE_FIELD} as 0 or 1")
+        if pair_bundles[0] == pair_bundles[1] and pair_routes[0] == pair_routes[1]:
+            raise ValueError(f"{right}: all operator bundles and routes match baseline")
         if bundles is None:
             bundles = pair_bundles
-        if pair_bundles != bundles:
-            raise ValueError(f"{left}, {right}: bundles changed between repetitions")
+            qkvz_routes = pair_routes
+        if pair_bundles != bundles or pair_routes != qkvz_routes:
+            raise ValueError(f"{left}, {right}: bundles or QKVZ route changed between repetitions")
         baseline_text_changes = sum(a != b for a, b in zip(reference_texts, baseline["generated_texts"], strict=True))
         candidate_text_changes = sum(a != b for a, b in zip(reference_texts, candidate["generated_texts"], strict=True))
         rows.append(
@@ -114,6 +122,7 @@ def compare(pairs, metric):
         "passed": latency_met and exact,
         "workload": {key: value for key, value in workload.items() if key not in ("input_lens", "output_lens")},
         "bundles": dict(zip(("baseline", "candidate"), bundles, strict=True)),
+        QKVZ_ROUTE_FIELD: dict(zip(("baseline", "candidate"), qkvz_routes, strict=True)),
         "pairs": rows,
     }
 

@@ -640,3 +640,62 @@ done
 此处 compressed 对应 target 生产路径的 SplitFuse v2，explicit
 对应同一 causal 语义的 SplitFuse v1。DFlash drafter 的显式滑窗和
 非因果 mask 另用 LEVEL1 验证。
+
+## 18. Target QKVZ 在线转 NZ
+
+Qwen 35B-A3B TP2 的 FP16 GDN 输入投影，单 rank 输入为 M×2048，
+权重为 6144×2048 NZ。Ascend310P3，CANN 9.2.1，torch
+2.10.0+cpu 和 torch_npu 2.10.0.post7，JIT compile 关闭。
+8192 行的原生 ND 路径与在线转 NZ 路径输出逐位一致，返回 ND。
+
+| 8192 行单 rank 路径 | 上板任务 p50 |
+| --- | ---: |
+| ND 激活 / NZ 权重的 MatMulWeightNz | 7.641 ms |
+| 在线转 NZ 的输入 TransData | 0.573 ms |
+| 双 NZ 输入的 MatMul2/v2 | 4.106 ms |
+| 双 NZ 路径的输出转回 ND | 1.642 ms |
+| 自研 FP32 内核，原条带写回 | 6.706 ms |
+| 自研 FP32 内核，整行写回 | 5.928 ms |
+
+自研两行只计计算内核。原生在线转 NZ 的三个任务累计约 6.32 ms，
+独立同步 wall 的 p50 为 6.426 ms，对照为 7.804 ms。msprof 的
+Cube、Vector、MTE 的计数在这些记录里为零，不能用来定量解释各单元。
+30 层均命中 8192 行时，按同步 wall 外推约省 41 ms。真实通常还要
+核对每批行数、显存峰值和调度。
+
+用当前镜像中的 Python 依赖运行下列命令，检查服务使用的
+`AscendUnquantizedLinearMethod` 入口。它通过合成的 6144/7680/8192
+行输入比对输出、调用分派、时延和 PyTorch allocator 的峰值。
+
+```bash
+python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
+  --device 0 --warmup 5 --repeats 25 --output "$RESULTS/qkvz-dispatch.json"
+```
+
+服务开关为 `--additional-config '{"prefill_qkvz_nz":true}'`，
+合并到现有 JSON 中。开关默认关闭，仅覆盖 310P3 的 FP16 target
+prefill 或含 prefill 的 mixed batch，且行数在 6144–8192 之间并能
+被 16 整除。开关无需重编 `.so`。decode 图、draft、形状或布局不符
+的调用保留原有分派。
+
+对照用第 8 节的相同 runtime 和服务脚本，通过脚本参数分别传入
+布尔值 `false` 和 `true`。客户端在第 8 节的 `--metadata` 增加
+`prefill_qkvz_nz=0` 和 `prefill_qkvz_nz=1`。先用相同三库隔离这个
+改动，再与三库候选联合做最终 A/B。核对两 rank 的输入
+`TransData → MatMul2/v2 → TransData`、实际行数和 warmup 后的
+显存可用量。两次使用同一数据、预热、prefix 状态和调度参数。
+
+该入口已在 310P3 单卡验证。5 次预热、25 次同步墙钟取样，三个
+形状的 FP16 输出逐位一致。无上下文、decode、draft 和模拟 capture
+检查未触发转换。
+
+| 行数 | 原生 p50/p90 | 转 NZ p50/p90 | allocator 峰值变化 |
+| ---: | ---: | ---: | ---: |
+| 6144 | 6.040 / 6.147 ms | 5.605 / 5.694 ms | 72 → 168 MiB |
+| 7680 | 6.783 / 6.852 ms | 5.832 / 5.896 ms | 90 → 210 MiB |
+| 8192 | 7.896 / 8.031 ms | 6.416 / 6.874 ms | 96 → 224 MiB |
+
+8192 行多出的约 128 MiB 包含 32 MiB NZ 激活和 96 MiB NZ
+中间结果。这是单次调用的 PyTorch allocator 峰值差。服务 A/B
+需额外记录每 rank 的 profiling/dummy run 峰值、KV 定容和实际
+running/waiting，确认显存余量足够且吞吐没有受并发变化影响。

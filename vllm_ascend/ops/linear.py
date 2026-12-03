@@ -136,7 +136,17 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
+        weight = layer.weight
+        if (
+            bias is None
+            and x.device.type == "npu"
+            and getattr(layer, "prefix", "").endswith(".in_proj_qkvz")
+            and not torch.compiler.is_compiling()
+        ):
+            from vllm_ascend._310p.ops.prefill_qkvz import maybe_pack_qkvz_input
+
+            x = maybe_pack_qkvz_input(x, weight)
+        return torch.ops.vllm.unquantized_gemm(x, weight, bias)
 
 
 # TODO(realliujiaxu): Remove this class after linear of vllm supports custom comm group
