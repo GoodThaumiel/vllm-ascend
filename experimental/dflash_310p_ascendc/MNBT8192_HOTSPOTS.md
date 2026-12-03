@@ -463,6 +463,10 @@ done
 同步 wall。计时包括输入归一化、padding、WY、H/O 和输出裁切，关闭
 诊断 hooks，不在中间阶段插入同步。初始化及 CPU 比对在计时窗口外。
 
+从只读源码挂载运行时，将当前目录切换到可写的结果目录，保留源码目录在
+`PYTHONPATH`。CANN 9.2.1 首次运行 RMSNorm 会在当前目录下写入
+`kernel_meta`，只读工作目录会在初始化阶段中断。
+
 ```bash
 for mode in baseline candidate; do
   case "$mode" in
