@@ -302,6 +302,19 @@ stage_runtime baseline "$RESULTS/build-gmm-baseline" "$RESULTS/build-wy-round2-b
 stage_runtime candidate "${GMM_FULL_BUILD:?select a passed GMM build}" "${WY_FULL_BUILD:?select a passed WY build}"
 ```
 
+在启动 A/B 前，比对两个 staged runtime 的实际导入路径、legacy
+H/O 注册和 ACLNN 符号，并保存 GMM2、WY 完整库的 SHA256。
+服务 trace 仍负责确认算子真正命中。
+
+```bash
+for side in baseline candidate; do
+  runtime="$RESULTS/runtime-$side"
+  PYTHONPATH="$runtime${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 scripts/replayssm/check_mnbt8192_runtime.py --package "$runtime/vllm_ascend" \
+    --output "$RESULTS/runtime-$side.json"
+done
+```
+
 `SERVE_CONFIG` 为同一启动脚本，设置 `--max-num-batched-tokens 8192`。
 `PROMPTS`、`PROMPT_COUNT`、`CONCURRENCY`、`OUTPUT_TOKENS` 使用原负载的值。
 每轮启动后检查健康，执行原有暖机。交换 A/B 顺序，按原负载的冷或热状态
