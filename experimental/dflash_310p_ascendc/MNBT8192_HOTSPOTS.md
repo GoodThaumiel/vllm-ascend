@@ -303,7 +303,8 @@ stage_runtime candidate "${GMM_FULL_BUILD:?select a passed GMM build}" "${WY_FUL
 ```
 
 在启动 A/B 前，比对两个 staged runtime 的实际导入路径、legacy
-H/O 注册和 ACLNN 符号，并保存 GMM2、WY 完整库的 SHA256。
+H/O 注册和 ACLNN 符号。检查绑定和 kernel 的进程映射，并保存 GMM2、
+WY 完整库的 SHA256。
 服务 trace 仍负责确认算子真正命中。
 
 ```bash

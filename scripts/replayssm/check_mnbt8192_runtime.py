@@ -8,13 +8,24 @@ import json
 from pathlib import Path
 
 
-def bundle_digest(loaded, directory, binding, kernel):
+def loaded_paths():
+    paths = set()
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and fields[5].startswith("/"):
+            paths.add(Path(fields[5]).resolve())
+    return paths
+
+
+def bundle_digest(loaded, directory, binding, kernel, mapped):
     expected = directory / binding
     if loaded is None or loaded.resolve() != expected:
         raise RuntimeError(f"Expected the binding at {expected}, resolved {loaded}")
     files = (expected, directory / "lib" / kernel)
     hashes = []
     for path in files:
+        if path.resolve() not in mapped:
+            raise RuntimeError(f"The process did not map {path}")
         with path.open("rb") as stream:
             hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
     return hashlib.sha256(("\n".join(hashes) + "\n").encode()).hexdigest()
@@ -52,17 +63,24 @@ def inspect_runtime(package, device):
                 raise RuntimeError(f"{symbol} is missing from {opapi}")
 
     bundle = package / "_310p/_operator_libs"
+    gmm_binding = load_prefill_gmm_library()
+    wy_binding = load_compute_wy_library()
+    mapped = loaded_paths()
+    if opapi.resolve() not in mapped:
+        raise RuntimeError(f"The process did not map {opapi}")
     gmm = bundle_digest(
-        load_prefill_gmm_library(),
+        gmm_binding,
         bundle,
         "libreplayssm_310p_prefill_gmm_torch.so",
         "libreplayssm_310p_prefill_gmm_kernel.so",
+        mapped,
     )
     wy = bundle_digest(
-        load_compute_wy_library(),
+        wy_binding,
         bundle,
         "libreplayssm_310p_compute_wy.so",
         "libreplayssm_310p_compute_wy_kernel.so",
+        mapped,
     )
     return {
         "package": str(package),
