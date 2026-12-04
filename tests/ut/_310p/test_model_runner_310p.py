@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from tests.ut.base import TestBase
 from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 
 
 def _prepare_inputs_source() -> str:
@@ -94,6 +95,44 @@ def test_model_forward_updates_mtp_full_graph_params_before_replay() -> None:
         )
 
     assert calls == ["update", "model"]
+    torch.testing.assert_close(hidden_states, torch.ones(1))
+
+
+@pytest.mark.parametrize(
+    ("runtime_mode", "is_profile"),
+    [(CUDAGraphMode.NONE, True), (CUDAGraphMode.NONE, False), (CUDAGraphMode.FULL, False)],
+)
+def test_dflash_target_bypasses_dynamo_but_preserves_aclgraph(runtime_mode, is_profile) -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner.uses_mrope = False
+    runner.enable_enpu = False
+    runner.speculative_config = SimpleNamespace(method="dflash")
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    runner._dflash_trace_step = 0
+    runner._dflash_trace_limit = 0
+    runner._update_full_graph_params_if_needed = MagicMock()
+
+    descriptor = object()
+    forward_context = SimpleNamespace(
+        cudagraph_runtime_mode=runtime_mode,
+        in_profile_run=is_profile,
+        capturing=runtime_mode == CUDAGraphMode.FULL,
+        batch_descriptor=descriptor,
+        skip_compiled=False,
+    )
+
+    def fake_model(**kwargs):
+        assert forward_context.skip_compiled
+        assert forward_context.cudagraph_runtime_mode == runtime_mode
+        assert forward_context.batch_descriptor is descriptor
+        return torch.ones(1)
+
+    runner.model = MagicMock(spec=ACLGraphWrapper, side_effect=fake_model)
+    runner.model.concrete_aclgraph_entries = {}
+    with patch("vllm_ascend._310p.model_runner_310p.get_forward_context", return_value=forward_context):
+        hidden_states = runner._model_forward(6)
+
+    runner.model.assert_called_once()
     torch.testing.assert_close(hidden_states, torch.ones(1))
 
 

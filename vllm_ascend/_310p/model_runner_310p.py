@@ -891,10 +891,10 @@ class NPUModelRunner310(NPUModelRunner):
         if self.speculative_config is not None and self.speculative_config.method == "dflash":
             self._dflash_target_graph = None
             if self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
-                if forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE:
-                    if not forward_context.in_profile_run:
-                        forward_context.skip_compiled = True
-                elif forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
+                # Record the original forward in ACLGraph, as the drafter does.
+                # Memory profiling also runs this forward with prefill shapes.
+                forward_context.skip_compiled = True
+                if forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
                     descriptor = forward_context.batch_descriptor
                     if not isinstance(self.model, ACLGraphWrapper) or descriptor is None:
                         raise RuntimeError("310P DFlash target FULL requires an ACLGraph wrapper and descriptor")
