@@ -51,6 +51,15 @@ def grouped_draft_conv(
     return out.reshape_as(hidden)
 
 
+def normalize_draft_block_table(
+    raw_table: torch.Tensor, counts: torch.Tensor, columns: torch.Tensor, null_pages: int
+) -> torch.Tensor:
+    """Exclude stale tail entries and collapse the physical null page range."""
+    allocated = columns[None, :] < counts[:, None]
+    normalized = torch.where((raw_table >= 0) & (raw_table < null_pages), 0, raw_table)
+    return torch.where(allocated, normalized, -1)
+
+
 def compact_draft_pages(
     lengths: torch.Tensor,
     tables: torch.Tensor,

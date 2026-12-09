@@ -25,7 +25,12 @@ from vllm_ascend._310p.dflash_config import (
     usable_decode_sizes,
     validate_packed_context,
 )
-from vllm_ascend._310p.dflash_handoff import accepted_draft_anchor, compact_draft_pages, greedy_selector_tokens
+from vllm_ascend._310p.dflash_handoff import (
+    accepted_draft_anchor,
+    compact_draft_pages,
+    greedy_selector_tokens,
+    normalize_draft_block_table,
+)
 from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 from vllm_ascend.ascend_forward_context import set_ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendMetadata
@@ -59,6 +64,9 @@ class FullDraftInputs:
     hidden: torch.Tensor
     query: torch.Tensor
     context: torch.Tensor
+    raw_tables: tuple[torch.Tensor, ...] = ()
+    table_counts: torch.Tensor | None = None
+    table_padding: tuple[torch.Tensor, ...] = ()
 
 
 class DFlashRotary310(nn.Module):
@@ -134,9 +142,11 @@ class AscendDFlashProposer310(AscendDflashProposer):
             raise ValueError("310P DFlash L2 requires text FP16, K=1–7, greedy, TP2 and MRv1; see LEVEL2.md")
         self.query_width = self.num_speculative_tokens + 1
         self.use_dflash2_selector = is_dflash2_draft(spec)
-        self.device_handoff_enabled = self.use_dflash2_selector or (
-            vllm_config.additional_config or {}
-        ).get("dflash_device_handoff", False)
+        additional_config = vllm_config.additional_config or {}
+        self.device_handoff_enabled = self.use_dflash2_selector or additional_config.get(
+            "dflash_device_handoff", False
+        )
+        self.reuse_target_block_tables = bool(additional_config.get("dflash_target_handoff", False))
         if self.use_dflash2_selector:
             self.selector_top_k = int(spec.draft_model_config.hf_config.dflash_config["selector_top_k"])
         self._full_draft_buffers: dict[int, FullDraftInputs] = {}
@@ -297,6 +307,15 @@ class AscendDFlashProposer310(AscendDflashProposer):
             table_width = max(group.table_width for group in self._groups)
             assert self._full_draft_hidden is not None
             options = dict(dtype=torch.int32, device=self.device)
+            raw_tables, table_padding = (), ()
+            table_counts = None
+            if self.reuse_target_block_tables:
+                raw_tables = tuple(torch.empty((rows, group.table_width), **options) for group in self._groups)
+                table_counts = torch.empty((len(self._groups), rows), **options)
+                table_padding = tuple(
+                    torch.full((rows, table_width - group.table_width), -1, **options)
+                    for group in self._groups
+                )
             self._full_draft_buffers[rows] = FullDraftInputs(
                 offsets=torch.arange(rows + 1, **options) * self.query_width,
                 positions=torch.zeros(aligned, **options),
@@ -306,6 +325,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
                 hidden=self._full_draft_hidden[:count],
                 query=torch.empty((len(self._groups), rows, QUERY_FIELDS, DFLASH_QUERY_DMA_LANES), **options),
                 context=torch.empty((len(self._groups), 2, aligned), **options),
+                raw_tables=raw_tables,
+                table_counts=table_counts,
+                table_padding=table_padding,
             )
         return self._full_draft_buffers[rows]
 
@@ -313,6 +335,40 @@ class AscendDFlashProposer310(AscendDflashProposer):
         width = inputs.tables.shape[-1]
         host = torch.stack([torch.nn.functional.pad(table, (0, width - table.shape[1]), value=-1) for table in tables])
         inputs.tables.copy_(host.pin_memory(), non_blocking=True)
+
+    @staticmethod
+    def _stage_full_hidden_states(dest, source, count):
+        if isinstance(source, (tuple, list)):
+            torch.cat([hidden[:count] for hidden in source], dim=-1, out=dest)
+        else:
+            dest.copy_(source[:count])
+
+    def _stage_target_block_tables(self, inputs, rows):
+        assert inputs.table_counts is not None
+        counts = []
+        for dest, group in zip(inputs.raw_tables, self._groups):
+            block_table = self.runner.input_batch.block_table[group.gid]
+            # The target already committed every group to the current stream.
+            dest.copy_(block_table.get_device_tensor(rows))
+            counts.append(block_table.num_blocks_per_row[:rows])
+        host_counts = torch.from_numpy(np.stack(counts)).pin_memory()
+        inputs.table_counts.copy_(host_counts, non_blocking=True)
+
+    def _full_block_tables(self, inputs):
+        if inputs.table_counts is None:
+            return inputs.tables
+        packed = []
+        for index, group in enumerate(self._groups):
+            table = normalize_draft_block_table(
+                inputs.raw_tables[index],
+                inputs.table_counts[index],
+                inputs.page_columns[:group.table_width],
+                group.null_pages,
+            )
+            if inputs.table_padding[index].shape[1]:
+                table = torch.cat((table, inputs.table_padding[index]), dim=1)
+            packed.append(table)
+        return torch.stack(packed)
 
     def _prepare_full_draft(self, num_input_tokens):
         rows = num_input_tokens // self.query_width
@@ -322,8 +378,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
         requests = torch.stack((
             inputs.offsets[:-1], inputs.offsets[1:], rejected, anchors, zero, zero, zero, zero,
         ), dim=1)
+        block_tables = self._full_block_tables(inputs)
         torch.ops.dflash_310p.prepare_(
-            requests, inputs.positions, inputs.tables, self._group_info, inputs.query, inputs.context,
+            requests, inputs.positions, block_tables, self._group_info, inputs.query, inputs.context,
             self.num_speculative_tokens, self.max_model_len, self.parallel_drafting_token_id, False,
         )
         self.input_ids[:num_input_tokens].copy_(pack_query_lanes(inputs.query[0, :, 0], self.query_width))
@@ -334,7 +391,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
         packed_groups = []
         for index, (group, metadata) in enumerate(zip(self._groups, caches)):
             lengths = inputs.query[index, :, REQUEST_INFO, 2].contiguous()
-            table = inputs.tables[index, :, :group.table_width]
+            table = block_tables[index, :, :group.table_width]
             lengths, table, bad_page = compact_draft_pages(
                 lengths, table, inputs.page_columns[:group.table_width], self.query_width,
                 group.page_size, group.window, group.null_pages, group.page_count,
@@ -587,7 +644,6 @@ class AscendDFlashProposer310(AscendDflashProposer):
         full_draft = mode == CUDAGraphMode.FULL and self.device_handoff_enabled
         if full_draft and "sampled_token_ids_gpu" not in kwargs:
             raise RuntimeError("310P DFlash full draft graph requires uniform padded sampled token IDs")
-        tables = self._host_tables(rows)
         prepared = None
         if full_draft:
             if count != rows * self.query_width:
@@ -595,10 +651,14 @@ class AscendDFlashProposer310(AscendDflashProposer):
             inputs = self._full_inputs(rows)
             positions = target_positions[0] if target_positions.ndim == 2 else target_positions
             inputs.positions[:count].copy_(positions)
-            inputs.hidden.copy_(target_hidden_states)
+            self._stage_full_hidden_states(inputs.hidden, target_hidden_states, count)
             inputs.sampled.copy_(kwargs["sampled_token_ids_gpu"])
-            self._upload_full_tables(inputs, tables)
+            if inputs.table_counts is not None:
+                self._stage_target_block_tables(inputs, rows)
+            else:
+                self._upload_full_tables(inputs, self._host_tables(rows))
         else:
+            tables = self._host_tables(rows)
             if self.use_cuda_graph:
                 self.runner._trace_dflash("draft_prior_stream_wait_begin")
                 torch.npu.current_stream().synchronize()
@@ -685,7 +745,12 @@ class AscendDFlashProposer310(AscendDflashProposer):
             inputs.sampled[:, 0].zero_()
             # The accepted context lane occupies slot zero within each page.
             # Query positions start at one and remain inside the same page.
-            self._upload_full_tables(inputs, tables)
+            if inputs.table_counts is not None:
+                for dest, table in zip(inputs.raw_tables, tables):
+                    dest.copy_(table)
+                inputs.table_counts.fill_(1)
+            else:
+                self._upload_full_tables(inputs, tables)
         hidden_states = self._forward(
             rows, aclgraph_runtime_mode, batch_descriptor, is_profile=is_profile, full_draft=full_draft
         )

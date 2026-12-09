@@ -21,6 +21,7 @@ import math
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from time import perf_counter_ns
 from typing import Any, cast
 
 import numpy as np
@@ -122,6 +123,7 @@ class NPUModelRunner310(NPUModelRunner):
     uniform_decode_query_len: int
     _spec_dummy_capture: bool = False
     _keep_dflash_drafts_on_device: bool = False
+    _dflash_timing_trace: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -131,6 +133,9 @@ class NPUModelRunner310(NPUModelRunner):
             else 0
         )
         self._dflash_trace_step = 0
+        self._dflash_timing_trace = bool(
+            (self.vllm_config.additional_config or {}).get("dflash_timing_trace", False)
+        )
         self._dflash_reported_replays: set[int] = set()
         self._dflash_target_handoff = bool(
             (self.vllm_config.additional_config or {}).get("dflash_target_handoff", False)
@@ -842,6 +847,8 @@ class NPUModelRunner310(NPUModelRunner):
 
     def _trace_dflash(self, phase: str, **fields) -> None:
         if 0 < self._dflash_trace_step <= self._dflash_trace_limit:
+            if self._dflash_timing_trace:
+                fields["host_ns"] = perf_counter_ns()
             logger.info(
                 "310P DFlash stage rank=%d step=%d phase=%s %s",
                 get_tensor_model_parallel_rank(),
@@ -851,7 +858,11 @@ class NPUModelRunner310(NPUModelRunner):
             )
 
     def _trace_dflash_replayssm_sd(self, forward_context) -> None:
-        if not 0 < self._dflash_trace_step <= self._dflash_trace_limit or self._replayssm_sd_ring_slots is None:
+        if (
+            self._dflash_timing_trace
+            or not 0 < self._dflash_trace_step <= self._dflash_trace_limit
+            or self._replayssm_sd_ring_slots is None
+        ):
             return
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
@@ -1043,14 +1054,17 @@ class NPUModelRunner310(NPUModelRunner):
             self.input_ids.gpu.scatter_(0, indices[1], values)
 
     def take_draft_token_ids(self):
+        self._trace_dflash("draft_take_begin")
         snapshot = self._drafts_pending_readback if self._keep_dflash_drafts_on_device else None
         if snapshot is not None:
             self._trace_dflash("draft_device_slots_published", rows=len(snapshot.req_ids))
+            self._trace_dflash("draft_take_end")
             return DraftTokenIds(
                 snapshot.req_ids,
                 [[_DEVICE_DRAFT_PLACEHOLDER] * self.num_spec_tokens for _ in snapshot.req_ids],
             )
         drafts = super().take_draft_token_ids()
+        self._trace_dflash("draft_take_end")
         trace = getattr(self, "_replayssm_trace", None)
         if trace is None or trace.request_id is None:
             return drafts

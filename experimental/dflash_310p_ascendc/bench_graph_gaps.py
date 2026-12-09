@@ -165,7 +165,202 @@ def device_draft_ids_case(batch, k, device, args, report):
     ordered_device_ids()
     assert_tensors((runner.input_ids.gpu.view(batch, width)[:, 1:],), ((source.cpu() + 9).to(torch.int32),))
     report["device_ids_stable_order"] = measure(ordered_device_ids, args.repeats)
+    if args.overlap:
+        report["overlap"] = draft_handoff_overlap(runner, source, scheduler_output, end, args.repeats)
     report["dynamic_replay_bitwise"] = True
+
+
+def draft_handoff_overlap(runner, source, scheduler_output, end, repeats):
+    """Price the handoff against measured draft work, not a token-only producer."""
+    batch, k = source.shape
+    width = k + 1
+    device = source.device
+    input_ids = runner.input_ids.gpu
+    target_input = torch.empty_like(input_ids)
+    hidden = torch.ones((batch * width, 1024), device=device, dtype=torch.float16)
+    weight = torch.full((1024, 1024), 2**-10, device=device, dtype=hidden.dtype)
+    projected = torch.empty_like(hidden)
+    stage = torch.empty_like(hidden)
+
+    def graph_with_work(count, result):
+        graph = torch.npu.NPUGraph()
+        for _ in range(3):
+            torch.mm(hidden, weight, out=projected)
+        torch.npu.synchronize()
+        with torch.npu.graph(graph):
+            for _ in range(count):
+                torch.mm(hidden, weight, out=projected)
+                torch.mm(projected, weight, out=stage)
+            result()
+        graph.replay()
+        torch.npu.synchronize()
+        return graph
+
+    target = graph_with_work(4, lambda: target_input.copy_(input_ids))
+    report = {}
+    for projections in (0, 8, 32):
+        producer = graph_with_work(projections, lambda: runner._draft_token_ids.copy_(source + 9))
+        draft_us = measure(producer.replay, repeats)["sync_wall_p50_us"]
+
+        def run(use_device, schedule_us):
+            begin = time.perf_counter_ns()
+            producer.replay()
+            runner._keep_dflash_drafts_on_device = use_device
+            runner._copy_draft_token_ids_to_cpu(scheduler_output)
+            drafts = runner.take_draft_token_ids()
+            wait_until = time.perf_counter_ns() + 1000 * schedule_us
+            while time.perf_counter_ns() < wait_until:
+                pass
+            if use_device:
+                scheduled = SimpleNamespace(
+                    scheduled_spec_decode_tokens=dict(zip(drafts.req_ids, drafts.draft_token_ids))
+                )
+                runner._stage_resident_dflash_drafts(scheduled, end)
+            else:
+                packed = torch.zeros((batch, width), dtype=torch.int32, pin_memory=True)
+                packed[:, 1:] = torch.tensor(drafts.draft_token_ids, dtype=torch.int32)
+                input_ids.copy_(packed.flatten(), non_blocking=True)
+            target.replay()
+            target_enqueued = time.perf_counter_ns()
+            if use_device:
+                runner._read_back_consumed_dflash_drafts(restore_cpu_mirror=False)
+            torch.npu.synchronize()
+            return (target_enqueued - begin) / 1e3, (time.perf_counter_ns() - begin) / 1e3
+
+        source.add_(23)
+        expected = (source.cpu() + 9).to(torch.int32)
+        for use_device in (False, True):
+            target_input.fill_(-1)
+            run(use_device, 0)
+            assert_tensors((target_input.view(batch, width)[:, 1:],), (expected,))
+
+        timings = {}
+        for schedule_us in (0, 500, 1500):
+            samples = {False: [], True: []}
+            for i in range(repeats + 3):
+                # Alternate order to limit temperature and frequency drift.
+                for use_device in (bool(i % 2), not bool(i % 2)):
+                    sample = run(use_device, schedule_us)
+                    if i >= 3:
+                        samples[use_device].append(sample)
+            timings[str(schedule_us)] = {
+                label: {
+                    "target_enqueue_p50_us": statistics.median(x[0] for x in results),
+                    "draft_to_target_done_p50_us": statistics.median(x[1] for x in results),
+                }
+                for label, results in (("host_roundtrip", samples[False]), ("device_ids", samples[True]))
+            }
+        report[str(projections)] = {"draft_proxy_p50_us": draft_us, "cpu_schedule": timings}
+    return report
+
+
+def context_staging_case(batch, k, device, args, report):
+    """Measure direct writes of layer outputs into the captured context buffer."""
+    from vllm_ascend._310p.spec_decode.dflash_proposer_310 import AscendDFlashProposer310
+
+    count, dim = batch * (k + 1), 2048
+    report["cases"] = {}
+    for layers in (3, 5):
+        source = [
+            torch.randn(count + 8, dim, dtype=torch.float16, device=device)
+            for _ in range(layers)
+        ]
+        dest = torch.empty(count, layers * dim, dtype=torch.float16, device=device)
+
+        def cat_copy():
+            dest.copy_(torch.cat([hidden[:count] for hidden in source], dim=-1))
+
+        def direct():
+            AscendDFlashProposer310._stage_full_hidden_states(dest, tuple(source), count)
+
+        cat_copy()
+        expected = dest.cpu()
+        direct()
+        assert_tensors((dest,), (expected,))
+        source[-1].zero_()
+        cat_copy()
+        expected = dest.cpu()
+        direct()
+        assert_tensors((dest,), (expected,))
+        report["cases"][str(layers)] = {
+            "dtype": "float16", "shape": [count, layers * dim],
+            "intermediate_bytes_avoided": dest.numel() * dest.element_size(),
+            "cat_plus_copy": measure(cat_copy, args.repeats),
+            "direct": measure(direct, args.repeats),
+            "bitwise": True,
+        }
+
+
+def block_table_reuse_case(batch, k, device, args, report):
+    """Compare the actual full-draft upload and reuse methods for two KV groups."""
+    import numpy as np
+
+    from vllm_ascend._310p.spec_decode.dflash_proposer_310 import AscendDFlashProposer310, DraftKVGroup
+
+    widths, nulls = (32, 40), (2, 5)
+    proposer = object.__new__(AscendDFlashProposer310)
+    proposer._groups = tuple(
+        DraftKVGroup(gid, 128, 256, width, null_pages, None, True)
+        for gid, (width, null_pages) in enumerate(zip(widths, nulls))
+    )
+    tables = []
+    for width in widths:
+        data = np.empty((batch, width), dtype=np.int32)
+        gpu = torch.empty((batch, width), device=device, dtype=torch.int32)
+        tables.append(SimpleNamespace(
+            block_table=SimpleNamespace(np=data),
+            num_blocks_per_row=np.empty(batch, dtype=np.int32),
+            gpu=gpu,
+            get_device_tensor=lambda rows, gpu=gpu: gpu[:rows],
+        ))
+    proposer.runner = SimpleNamespace(input_batch=SimpleNamespace(block_table=tables))
+    opts = dict(device=device, dtype=torch.int32)
+    old = SimpleNamespace(tables=torch.empty((2, batch, max(widths)), **opts))
+    new = SimpleNamespace(
+        raw_tables=tuple(torch.empty((batch, width), **opts) for width in widths),
+        table_counts=torch.empty((2, batch), **opts),
+        page_columns=torch.arange(max(widths), **opts),
+        table_padding=tuple(torch.full((batch, max(widths) - width), -1, **opts) for width in widths),
+    )
+
+    def target_upload(seed):
+        gen = np.random.default_rng(seed)
+        for table, width, null_pages in zip(tables, widths, nulls):
+            table.block_table.np[:] = gen.integers(null_pages, 255, (batch, width), dtype=np.int32)
+            table.block_table.np[:, 0] = gen.integers(0, null_pages, batch, dtype=np.int32)
+            table.num_blocks_per_row[:] = gen.integers(1, width + 1, batch, dtype=np.int32)
+            table.gpu.copy_(torch.from_numpy(table.block_table.np))
+
+    def host():
+        proposer._upload_full_tables(old, proposer._host_tables(batch))
+        return old.tables
+
+    def reuse_stage():
+        proposer._stage_target_block_tables(new, batch)
+
+    def device_pack():
+        return proposer._full_block_tables(new)
+
+    def reuse_eager():
+        reuse_stage()
+        return device_pack()
+
+    def check(result):
+        assert_tensors((result,), (host(),))
+
+    def update():
+        target_upload(817)
+        reuse_stage()
+
+    target_upload(311)
+    check(reuse_eager())
+    report["host_normalize_and_upload"] = measure(host, args.repeats)
+    report["reuse_copy_counts"] = measure(reuse_stage, args.repeats)
+    report["reuse_stage_and_normalize_eager"] = measure(reuse_eager, args.repeats)
+    report["uploaded_block_table_bytes"] = old.tables.numel() * old.tables.element_size()
+    report["uploaded_row_counts_bytes"] = new.table_counts.numel() * new.table_counts.element_size()
+    if args.graph:
+        report["reuse_pack_graph"] = capture(device_pack, check, update, args.repeats)
 
 
 def target_replay_case(batch, k, device, args, report):
@@ -639,7 +834,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=("greedy", "metadata", "mask", "draft_return", "target_sampler", "target_replay", "device_draft_ids"),
+        choices=(
+            "greedy", "metadata", "mask", "draft_return", "target_sampler", "target_replay",
+            "device_draft_ids", "block_table_reuse", "context_staging",
+        ),
         required=True,
     )
     parser.add_argument("--device", type=int, default=0)
@@ -648,6 +846,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--vocab-size", type=int, default=248320)
+    parser.add_argument("--overlap", action="store_true", help="Sweep device and CPU overlap in device_draft_ids")
     parser.add_argument("--fixed-only", action="store_true", help="For greedy, skip current sampler timing")
     parser.add_argument("--library", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -672,6 +871,8 @@ def main():
             "target_sampler": target_sampler_case,
             "target_replay": target_replay_case,
             "device_draft_ids": device_draft_ids_case,
+            "block_table_reuse": block_table_reuse_case,
+            "context_staging": context_staging_case,
             "metadata": metadata_case,
             "mask": mask_case,
             "draft_return": draft_return_case,

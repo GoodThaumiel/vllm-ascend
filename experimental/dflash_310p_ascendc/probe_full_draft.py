@@ -112,7 +112,7 @@ def probe_selector(batch, k, device, repeats):
     return capture(graph_body, equal_to_eager, update, repeats)
 
 
-def probe_pipeline(batch, k, device, repeats):
+def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
     """Exercise the production capture body with toy weights and real KV operations."""
     from vllm_ascend._310p.spec_decode.dflash_proposer_310 import (
         AscendDFlashProposer310,
@@ -199,6 +199,10 @@ def probe_pipeline(batch, k, device, repeats):
     proposer._full_inputs = lambda rows: inputs
     proposer._buffers = lambda rows: ([metadata], {}, rope_tables)
     proposer._groups = (DraftKVGroup(0, page, pages, 2, 1, 128, True),)
+    if reuse_target_tables:
+        inputs.raw_tables = (inputs.tables[0].clone(),)
+        inputs.table_padding = (torch.empty((batch, 0), **options),)
+    table_counts = torch.full((1, batch), 2, **options) if reuse_target_tables else None
     proposer._group_info = torch.tensor([[page, pages, 0, 0, 0, 0, 0, 0]], **options)
     proposer._layer_group_indices = (0,)
     proposer.num_speculative_tokens = k
@@ -234,7 +238,9 @@ def probe_pipeline(batch, k, device, repeats):
 
     def snapshot():
         nonlocal expected
+        inputs.table_counts = None
         expected = tuple(x.cpu() for x in graph_body())
+        inputs.table_counts = table_counts
         assert expected[0].min() >= 0
         key.zero_()
         value.zero_()
@@ -257,6 +263,7 @@ def main():
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--suite", choices=("mask", "selector", "pipeline"), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reuse-target-tables", action="store_true", help="Compare device table reuse with host tables")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--k", type=int, choices=range(1, 8), nargs="+", default=[5, 7])
     parser.add_argument("--repeats", type=int, default=10)
@@ -266,7 +273,16 @@ def main():
     torch.npu.set_compile_mode(jit_compile=False)
     torch.ops.load_library(str(args.library.resolve(strict=True)))
     probe = {"mask": probe_mask, "selector": probe_selector, "pipeline": probe_pipeline}[args.suite]
-    report = {"suite": args.suite, "batch": args.batch, "device": torch.npu.get_device_name(device), "cases": {}}
+    if args.reuse_target_tables:
+        if args.suite != "pipeline":
+            parser.error("--reuse-target-tables requires --suite pipeline")
+        from functools import partial
+
+        probe = partial(probe, reuse_target_tables=True)
+    report = {
+        "suite": args.suite, "batch": args.batch, "device": torch.npu.get_device_name(device),
+        "reuse_target_tables": args.reuse_target_tables, "cases": {},
+    }
     for k in args.k:
         print(f"Capturing {args.suite} B={args.batch} K={k}", flush=True)
         report["cases"][k] = probe(args.batch, k, device, args.repeats)

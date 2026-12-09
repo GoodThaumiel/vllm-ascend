@@ -2100,11 +2100,7 @@ class NPUModelRunner(GPUModelRunner):
                     or any(n != k for n in spec_decode_metadata.num_draft_tokens)
                 ):
                     raise RuntimeError("310P DFlash draft FULL requires complete, uniformly sampled rows")
-                context_hidden = (
-                    torch.cat([h[:count] for h in aux_hidden_states], dim=-1)
-                    if self.use_aux_hidden_state_outputs
-                    else hidden_states[:count]
-                )
+                context_hidden = aux_hidden_states if self.use_aux_hidden_state_outputs else hidden_states
                 return self.drafter._propose(
                     num_speculative_tokens=k,
                     target_token_ids=self.input_ids.gpu[:count],
@@ -3023,7 +3019,12 @@ class NPUModelRunner(GPUModelRunner):
 
         bookkeeping_output = sampler_output
         if sampled_tokens_event is not None:
+            trace_dflash = getattr(self, "_trace_dflash", None)
+            if trace_dflash is not None:
+                trace_dflash("sampled_token_host_wait_begin")
             sampled_tokens_event.synchronize()
+            if trace_dflash is not None:
+                trace_dflash("sampled_token_host_wait_end")
             assert sampled_tokens_host is not None
             bookkeeping_output = SamplerOutput(sampled_tokens_host, None)
 

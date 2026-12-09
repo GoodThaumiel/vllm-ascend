@@ -11,6 +11,7 @@ accepted_draft_anchor = HANDOFF["accepted_draft_anchor"]
 compact_draft_pages = HANDOFF["compact_draft_pages"]
 greedy_selector_tokens = HANDOFF["greedy_selector_tokens"]
 grouped_draft_conv = HANDOFF["grouped_draft_conv"]
+normalize_draft_block_table = HANDOFF["normalize_draft_block_table"]
 score_selector_edges = HANDOFF["score_selector_edges"]
 uniform_greedy_from_logits = HANDOFF["uniform_greedy_from_logits"]
 
@@ -37,6 +38,12 @@ class DFlashHandoffTest(unittest.TestCase):
                     parent = (parent + step) % 4
                     expected[:, step] = ids[:, step, parent]
                 torch.testing.assert_close(greedy_selector_tokens(ids, scores), expected)
+
+    def test_reused_device_block_table_masks_old_tail_and_split_null(self):
+        raw = torch.tensor([[0, 1, 12, 13, 99], [7, 8, -1, 71, 72]], dtype=torch.int32)
+        counts = torch.tensor([4, 3], dtype=torch.int32)
+        expected = torch.tensor([[0, 0, 12, 13, -1], [7, 8, -1, -1, -1]], dtype=torch.int32)
+        torch.testing.assert_close(normalize_draft_block_table(raw, counts, torch.arange(5), 2), expected)
 
     def test_uniform_target_matches_reference_for_every_rejection_position(self):
         for k in range(1, 8):
