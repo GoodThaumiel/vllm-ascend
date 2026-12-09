@@ -122,9 +122,7 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
     )
     from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
-    if batch != 2:
-        raise ValueError("The pipeline fixture uses two requests")
-    width, page, pages, hidden_size, top_k, vocab = k + 1, 128, 5, 128, 4, 256
+    width, page, pages, hidden_size, top_k, vocab = k + 1, 128, 2 * batch + 1, 128, 4, 256
     count = batch * width
     aligned = (count + 7) // 8 * 8
     gen = torch.Generator().manual_seed(711 + k)
@@ -185,11 +183,15 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
             return ids, unary.float()
 
     options = dict(dtype=torch.int32, device=device)
+    row = torch.arange(batch, dtype=torch.int32)
+    lane = torch.arange(width, dtype=torch.int32)
+    even_row = row.remainder(2) == 0
+    tables = torch.arange(1, pages, **options).reshape(1, batch, 2)
     inputs = FullDraftInputs(
         offsets=torch.arange(batch + 1, **options) * width,
         positions=torch.zeros(aligned, **options),
         sampled=torch.empty(batch, width, **options),
-        tables=torch.tensor([[[1, 2], [3, 4]]], **options),
+        tables=tables,
         page_columns=torch.arange(2, **options),
         hidden=weights(count, hidden_size),
         query=torch.empty(1, batch, 6, 8, **options),
@@ -219,11 +221,11 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
     proposer.selector_top_k = top_k
 
     def set_input(seed):
-        inputs.sampled.fill_(-1)
-        inputs.sampled[0, :width - seed].fill_(11 + seed)
-        inputs.sampled[1, :1 + seed].fill_(23 - seed)
-        positions = torch.arange(width, **options)
-        inputs.positions[:count].copy_(torch.cat((positions + 125 - seed, positions + 119 + seed)))
+        accepted = torch.where(even_row, width - seed, 1 + seed)
+        token = torch.where(even_row, 11 + seed, 23 - seed)
+        inputs.sampled.copy_(torch.where(lane[None, :] < accepted[:, None], token[:, None], -1))
+        starts = torch.where(even_row, 125 - seed, 119 + seed)
+        inputs.positions[:count].copy_((starts[:, None] + lane[None, :]).reshape(-1))
         # Ensure a repeated graph really writes KV rather than reading the eager reference.
         key.zero_()
         value.zero_()
@@ -268,6 +270,8 @@ def main():
     parser.add_argument("--k", type=int, choices=range(1, 8), nargs="+", default=[5, 7])
     parser.add_argument("--repeats", type=int, default=10)
     args = parser.parse_args()
+    if args.batch < 1:
+        parser.error("--batch must be positive")
     device = torch.device("npu:0")
     torch.npu.set_device(device)
     torch.npu.set_compile_mode(jit_compile=False)

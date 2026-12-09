@@ -60,6 +60,9 @@ ldd "$operator_dir/libdflash_310p_torch.so" | grep libdflash_310p_kernel
 选择所需档位。未 capture 的实际 batch size 可走 eager，统计时按两个 rank 的 replay
 日志识别实际图命中。
 
+`GRAPH_SIZES` 填 token 数，即请求行数乘 `K+1`。例如 K5 的 B48/B52 对应 288/312。
+需要验证连续并发的图覆盖时，先确认 graph workspace 余量，再按所需请求行数增加档位。
+
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=0
 export TARGET=${TARGET:-/data/models/Qwen3.6-35B-A3B-w8a8}
@@ -219,6 +222,7 @@ TP2 HCCL、两模型整图、真实权重与长跑性能需按服务清单验证
 |---|---|
 | B48/K5，两组页表，页宽 32/40，25 次 | 上行 15,360 → 384 B，每 rank 节约 97.5%。上传同步 wall p50 0.585 → 0.395 ms。归一化图单测 p50 0.137 ms，换输入逐位相等。提交 p50 0.223 → 0.253 ms |
 | B2/K1–7，完整 Draft 图开启页表复用 | 7 档动态重放逐位一致，p50 0.559–0.629 ms，含 prepare、context KV、模拟 backbone 和 selector |
+| B48/K5、K7，完整 Draft 图开启页表复用，25 次 | 一个真实 SplitFuse KV group，每请求两私有页，换位置及接受长度后与 eager 逐位一致，p50 0.840 / 0.918 ms |
 | B48/K5，FP16 `288×6144` 和 `288×10240`，25 次 | 直接拼接逐位一致。同步 wall p50 分别为 0.281 → 0.194 ms 和 0.231 → 0.132 ms |
 | B48/K5，候选交接，16 次每格 | Draft 代理约 0.117/0.401 ms 时，设备路径在所测调度延迟均慢。Draft 约 1.401 ms 时，调度延迟 0/0.5/1.5 ms 的整体 p50 分别为 2.355 → 2.068、4.726 → 4.963、4.494 → 3.167 ms。每格验证了真正填入 target 的候选 ID |
 
@@ -226,6 +230,9 @@ TP2 HCCL、两模型整图、真实权重与长跑性能需按服务清单验证
 python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
   --library "$lib" --suite pipeline --batch 2 --k 1 2 3 4 5 6 7 --reuse-target-tables \
   --output /tmp/dflash2-table-reuse-pipeline.json
+python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
+  --library "$lib" --suite pipeline --batch 48 --k 5 7 --repeats 25 --reuse-target-tables \
+  --output /tmp/dflash2-full-pipeline-b48-k57.json
 for suite in block_table_reuse context_staging; do
   python3 -m experimental.dflash_310p_ascendc.bench_graph_gaps \
     --suite "$suite" --batch 48 --k 5 --repeats 25 --output "/tmp/dflash2-$suite.json"
