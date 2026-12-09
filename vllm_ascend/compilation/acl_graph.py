@@ -55,7 +55,7 @@ def _is_old_hdk_capture_error(exc: RuntimeError) -> bool:
 @dataclasses.dataclass
 class ACLGraphEntry:
     batch_descriptor: BatchDescriptor
-    aclgraph: torch.npu.NPUGraph | None = None
+    aclgraph: UpdatableGraph | None = None
     output: Any | None = None
 
     # for aclgraph debugging, track the input addresses
@@ -153,10 +153,26 @@ class ACLGraphWrapper:
         # in case we need to access the original runnable.
         return self.runnable
 
-    def __call__(self, *args, **kwargs):
+    def can_replay_device_metadata(self, batch_descriptor: BatchDescriptor) -> bool:
+        """Check that a captured graph consumes device metadata without host task updates."""
+        entry = self.concrete_aclgraph_entries.get(batch_descriptor)
+        return (
+            self.runtime_mode == CUDAGraphMode.FULL
+            and use_updatable_graph(self.attn_backend)
+            and entry is not None
+            and entry.aclgraph is not None
+            and not entry.aclgraph.tasks
+        )
+
+    def __call__(self, *args, _replay_device_metadata=False, **kwargs):
         forward_context = get_forward_context()
         batch_descriptor = forward_context.batch_descriptor
         aclgraph_runtime_mode = forward_context.cudagraph_runtime_mode
+
+        if _replay_device_metadata and (
+            aclgraph_runtime_mode != self.runtime_mode or not self.can_replay_device_metadata(batch_descriptor)
+        ):
+            raise RuntimeError("Device-metadata replay requires a captured FULL graph without host task updates")
 
         if aclgraph_runtime_mode == CUDAGraphMode.NONE or aclgraph_runtime_mode != self.runtime_mode:
             # CUDAGraphMode.NONE could mean the profile run, a warmup run, or
@@ -280,6 +296,10 @@ class ACLGraphWrapper:
                 f"during replay. Expected {entry.input_addresses}, "
                 f"got {new_input_addresses}"
             )
+
+        if _replay_device_metadata:
+            entry.aclgraph.replay()
+            return entry.output
 
         # In async scheduling or multi-threaded (MT) scenarios, it is possible that
         # the CPU's record event (from update_attn_params) for the iteration i completes

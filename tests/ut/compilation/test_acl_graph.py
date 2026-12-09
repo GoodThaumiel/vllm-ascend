@@ -85,6 +85,34 @@ def test_update_full_graph_params_dispatches_draft_metadata_by_keyword(mock_use_
     )
 
 
+def test_device_metadata_full_replay_bypasses_host_update_only_with_no_tasks():
+    wrapper = object.__new__(ACLGraphWrapper)
+    descriptor = BatchDescriptor(num_tokens=12, uniform=True)
+    wrapper.runtime_mode = CUDAGraphMode.FULL
+    wrapper.attn_backend = object()
+    wrapper.is_debugging_mode = False
+    graph = Mock()
+    graph.tasks = []
+    output = torch.tensor([9])
+    wrapper.concrete_aclgraph_entries = {descriptor: ACLGraphEntry(batch_descriptor=descriptor, aclgraph=graph, output=output)}
+    context = SimpleNamespace(batch_descriptor=descriptor, cudagraph_runtime_mode=CUDAGraphMode.FULL)
+
+    with (
+        patch.object(acl_graph, "get_forward_context", return_value=context),
+        patch.object(acl_graph, "use_updatable_graph", return_value=True),
+        patch("torch.npu.current_stream") as current_stream,
+    ):
+        assert wrapper(_replay_device_metadata=True) is output
+        graph.replay.assert_called_once()
+        graph.update.assert_not_called()
+        current_stream.assert_not_called()
+
+        graph.tasks = [object()]
+        with pytest.raises(RuntimeError, match="without host task updates"):
+            wrapper(_replay_device_metadata=True)
+        graph.replay.assert_called_once()
+
+
 class TestACLGraphEntry(TestBase):
     def test_aclgraph_entry_initialization(self):
         """Test ACLGraphEntry initialization with default values"""

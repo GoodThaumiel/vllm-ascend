@@ -60,7 +60,7 @@ class DFlash310PServiceContractTest(unittest.TestCase):
         self.assertIn(mixed_dflash, config._get_v1_model_runner_unsupported_features())
         hardware.supports = lambda capability: True
         config._is_dflash2_draft = lambda: True
-        self.assertIn(mixed_dflash, config._get_v1_model_runner_unsupported_features())
+        self.assertEqual(config._get_v1_model_runner_unsupported_features(), ["adaptive draft verification"])
 
     def test_mixed_layer_bypass_is_scoped_and_retains_each_layer(self):
         resolve = CONTRACT["dflash_layer_attention"]

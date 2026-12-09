@@ -81,3 +81,21 @@ def accepted_draft_anchor(sampled: torch.Tensor, vocab_size: int) -> tuple[torch
     counts = valid.sum(dim=1, dtype=torch.int32)
     last = sampled.gather(1, (counts - 1).clamp_min(0).long()[:, None]).squeeze(1)
     return torch.where(counts > 0, last, -1).to(torch.int32), sampled.shape[1] - counts
+
+
+def uniform_greedy_verify(
+    target_ids: torch.Tensor, draft_ids: torch.Tensor, lanes: torch.Tensor
+) -> torch.Tensor:
+    """Emit matching drafts and the first correction, or the bonus on full acceptance."""
+    mismatches = target_ids[:, :-1] != draft_ids
+    first = torch.where(mismatches, lanes[:-1], lanes.numel() - 1).amin(dim=1)
+    return torch.where(lanes[None, :] <= first[:, None], target_ids, -1)
+
+
+def uniform_greedy_from_logits(
+    logits: torch.Tensor, draft_ids: torch.Tensor, lanes: torch.Tensor
+) -> torch.Tensor:
+    """Reduce packed verification and bonus rows together before greedy acceptance."""
+    width = lanes.numel()
+    target_ids = logits.argmax(dim=-1).to(torch.int32).reshape(-1, width)
+    return uniform_greedy_verify(target_ids, draft_ids.reshape(-1, width - 1), lanes)

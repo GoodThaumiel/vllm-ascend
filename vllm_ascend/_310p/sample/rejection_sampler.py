@@ -19,10 +19,12 @@ from contextlib import contextmanager
 
 import torch
 from vllm.v1.outputs import SamplerOutput
+from vllm.v1.sample.logits_processor.builtin import LogitBiasLogitsProcessor, MinTokensLogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 import vllm_ascend.sample.rejection_sampler as rejection_sampler_module
+from vllm_ascend._310p.dflash_handoff import uniform_greedy_from_logits
 from vllm_ascend._310p.sample.sampler import fill_exponential_310p
 from vllm_ascend.sample.rejection_sampler import (
     AscendRejectionSampler,
@@ -43,6 +45,40 @@ def _bind_sample_recovered_tokens(fn):
 
 class AscendRejectionSampler310(AscendRejectionSampler):
     """310P rejection sampler: PyTorch recovered-token path with CPU RNG (no Triton)."""
+
+    def try_uniform_greedy(
+        self,
+        metadata: SpecDecodeMetadata,
+        logits: torch.Tensor,
+        sampling: SamplingMetadata,
+        lanes: torch.Tensor,
+        vocab_size: int,
+    ) -> SamplerOutput | None:
+        width = lanes.numel()
+        k = width - 1
+        batch = len(metadata.num_draft_tokens)
+        holder = sampling.thinking_budget_state_holder
+        if (
+            self.synthetic_mode
+            or not sampling.all_greedy
+            or sampling.max_num_logprobs is not None
+            or sampling.logprob_token_ids
+            or not sampling.no_penalties
+            or sampling.allowed_token_ids_mask is not None
+            or sampling.bad_words_token_ids
+            or (holder is not None and holder.has_tracked_requests())
+            or metadata.num_draft_tokens.count(k) != batch
+            or metadata.draft_token_ids.numel() != batch * k
+            or logits.shape != (batch * width, vocab_size)
+        ):
+            return None
+        for processor in sampling.logitsprocs.non_argmax_invariant:
+            if type(processor) is MinTokensLogitsProcessor and not processor.min_toks:
+                continue
+            if type(processor) is LogitBiasLogitsProcessor and not processor.biases:
+                continue
+            return None
+        return SamplerOutput(uniform_greedy_from_logits(logits, metadata.draft_token_ids, lanes), None)
 
     def forward(
         self,

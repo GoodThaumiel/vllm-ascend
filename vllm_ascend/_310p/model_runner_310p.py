@@ -121,6 +121,12 @@ class NPUModelRunner310(NPUModelRunner):
         )
         self._dflash_trace_step = 0
         self._dflash_reported_replays: set[int] = set()
+        self._dflash_target_handoff = bool(
+            (self.vllm_config.additional_config or {}).get("dflash_target_handoff", False)
+        )
+        self._dflash_greedy_lanes: torch.Tensor | None = None
+        self._dflash_spec_indices: tuple[torch.Tensor, ...] | None = None
+        self._accepted_tokens_ready_on_host = False
         spec = self.speculative_config
         grouped_library = None
         if (
@@ -372,9 +378,31 @@ class NPUModelRunner310(NPUModelRunner):
             return copy_funcs
         return {mamba_type: (funcs[0], _replay_checkpoint_copy_spec) for mamba_type, funcs in copy_funcs.items()}
 
+    def _wait_num_accepted_tokens(self) -> None:
+        if not self._accepted_tokens_ready_on_host:
+            super()._wait_num_accepted_tokens()
+
+    def _publish_accepted_tokens_from_host(self, sampled_token_ids_cpu: torch.Tensor) -> bool:
+        if (
+            not self._dflash_target_handoff
+            or self.use_async_scheduling
+            or self._replayssm_sd_ring_slots is None
+            or self.cache_config.mamba_cache_mode != "align"
+        ):
+            return False
+        # Bookkeeping has already waited for these padded results on the copy stream.
+        # Keep the exact accepted-count contract of the device postprocess.
+        rows = sampled_token_ids_cpu.size(0)
+        self.input_batch.num_accepted_tokens_cpu[:rows] = np.count_nonzero(
+            sampled_token_ids_cpu.numpy() != -1, axis=1
+        )
+        self._accepted_tokens_ready_on_host = True
+        return True
+
     def _update_states_after_model_execute(
         self, output_token_ids: torch.Tensor, scheduler_output: SchedulerOutput
     ) -> None:
+        self._accepted_tokens_ready_on_host = False
         if self._replayssm_sd_ring_slots is None or self.cache_config.mamba_cache_mode != "align":
             return super()._update_states_after_model_execute(output_token_ids, scheduler_output)
 
@@ -398,6 +426,50 @@ class NPUModelRunner310(NPUModelRunner):
             attn_state = AscendAttentionState.SpecDecoding
             self.attn_state = attn_state
         return attn_state
+
+    def _calc_spec_decode_metadata(
+        self, num_draft_tokens: np.ndarray, cu_num_scheduled_tokens: np.ndarray
+    ) -> SpecDecodeMetadata:
+        rows = len(num_draft_tokens)
+        k = self.num_spec_tokens
+        width = k + 1
+        if (
+            not self._dflash_target_handoff
+            or self.speculative_config is None
+            or self.speculative_config.method != "dflash"
+            or self.use_async_scheduling
+            or not rows
+            or cu_num_scheduled_tokens[-1] != rows * width
+            or not np.all(num_draft_tokens == k)
+        ):
+            return super()._calc_spec_decode_metadata(num_draft_tokens, cu_num_scheduled_tokens)
+
+        # Every scheduled row supplies k drafts plus one verified token.
+        # With exactly rows * (k + 1) scheduled tokens, these indices depend
+        # only on the batch size and configured width.
+        if self._dflash_spec_indices is None:
+            row_ends = torch.arange(1, self.max_num_reqs + 1, dtype=torch.int32, device=self.device)
+            packed = torch.arange(
+                self.max_num_reqs * width, dtype=torch.int32, device=self.device
+            ).reshape(-1, width)
+            self._dflash_spec_indices = (
+                row_ends * k,
+                row_ends * width,
+                packed[:, :-1].contiguous().flatten(),
+                packed[:, -1].contiguous(),
+                packed.flatten(),
+            )
+        cu_draft, cu_sampled, target, bonus, logits = self._dflash_spec_indices
+        draft = self.input_ids.gpu[: rows * width].reshape(rows, width)[:, 1:].contiguous().flatten()
+        return SpecDecodeMetadata(
+            draft_token_ids=draft,
+            num_draft_tokens=[k] * rows,
+            cu_num_draft_tokens=cu_draft[:rows],
+            cu_num_sampled_tokens=cu_sampled[:rows],
+            target_logits_indices=target[: rows * k],
+            bonus_logits_indices=bonus[:rows],
+            logits_indices=logits[: rows * width],
+        )
 
     def _prepare_inputs(  # type: ignore[override]
         self,
@@ -459,7 +531,7 @@ class NPUModelRunner310(NPUModelRunner):
         self._compute_prev_positions(num_reqs)
 
         if self.num_accepted_tokens_event is not None:
-            self.num_accepted_tokens_event.synchronize()
+            self._wait_num_accepted_tokens()
             # Keep accepted-token ownership by request when async scheduling
             # condenses/reorders the 310P input batch.
             self._sync_num_accepted_tokens(num_reqs, has_prev_mapping=bool(prev_req_id_to_index))
@@ -796,7 +868,29 @@ class NPUModelRunner310(NPUModelRunner):
         trace = getattr(self, "_replayssm_trace", None)
         if trace is None or not trace.record:
             self._trace_dflash("target_sample_begin", logits_rows=logits.shape[0])
-            output = super()._sample(logits, spec_decode_metadata)
+            output = None
+            if (
+                self._dflash_target_handoff
+                and getattr(self, "_dflash_target_graph", None) is not None
+                and spec_decode_metadata is not None
+                and not self.num_discarded_requests
+                and not self.use_async_scheduling
+                and self.speculative_config.rejection_sample_method != "synthetic"
+                and not lmhead_tp_enable()
+                and isinstance(self.rejection_sampler, AscendRejectionSampler310)
+            ):
+                if self._dflash_greedy_lanes is None:
+                    self._dflash_greedy_lanes = torch.arange(
+                        self.num_spec_tokens + 1, dtype=torch.int32, device=self.device
+                    )
+                output = self.rejection_sampler.try_uniform_greedy(
+                    spec_decode_metadata, logits, self.input_batch.sampling_metadata,
+                    self._dflash_greedy_lanes, self.input_batch.vocab_size,
+                )
+                if output is not None:
+                    self._trace_dflash("target_sample_uniform_greedy")
+            if output is None:
+                output = super()._sample(logits, spec_decode_metadata)
             self._trace_dflash("target_sample_end")
             return output
         raw_logits = logits.detach().cpu().clone()
@@ -915,6 +1009,16 @@ class NPUModelRunner310(NPUModelRunner):
                 raise ValueError("Replay trace requires text token inputs")
             with trace.forward(input_ids):
                 return run_model()
+        target_descriptor = getattr(self, "_dflash_target_graph", None)
+        device_metadata_replay = (
+            target_descriptor is not None
+            and self._dflash_target_handoff
+            and not self.use_async_scheduling
+            and not self.enable_enpu
+            and not forward_context.capturing
+            and isinstance(self.model, ACLGraphWrapper)
+            and self.model.can_replay_device_metadata(target_descriptor)
+        )
         update_before_replay = (
             self.speculative_config is not None
             and not self.enable_enpu
@@ -923,7 +1027,12 @@ class NPUModelRunner310(NPUModelRunner):
             and hasattr(self, "update_stream")
         )
 
-        if self.enable_enpu or update_before_replay:
+        if device_metadata_replay:
+            # Target inputs and graph are submitted on the current stream.
+            # Accepted counts and cache maintenance keep their own ordering.
+            hidden_states = run_model(_replay_device_metadata=True)
+            self._trace_dflash("target_device_metadata_replay")
+        elif self.enable_enpu or update_before_replay:
             if update_before_replay:
                 torch.npu.current_stream().synchronize()
             self._update_full_graph_params_if_needed(

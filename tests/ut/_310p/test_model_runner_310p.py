@@ -136,6 +136,54 @@ def test_dflash_target_bypasses_dynamo_but_preserves_aclgraph(runtime_mode, is_p
     torch.testing.assert_close(hidden_states, torch.ones(1))
 
 
+def test_dflash_uniform_spec_metadata_keeps_indices_and_reads_new_drafts() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._dflash_target_handoff = True
+    runner._dflash_spec_indices = None
+    runner.speculative_config = SimpleNamespace(method="dflash")
+    runner.use_async_scheduling = False
+    runner.num_spec_tokens = 3
+    runner.max_num_reqs = 4
+    runner.device = torch.device("cpu")
+    runner.input_ids = SimpleNamespace(gpu=torch.arange(16, dtype=torch.int32))
+    metadata = runner._calc_spec_decode_metadata(np.array([3, 3]), np.array([4, 8]))
+    torch.testing.assert_close(metadata.draft_token_ids, torch.tensor([1, 2, 3, 5, 6, 7], dtype=torch.int32))
+    torch.testing.assert_close(metadata.cu_num_draft_tokens, torch.tensor([3, 6], dtype=torch.int32))
+    torch.testing.assert_close(metadata.bonus_logits_indices, torch.tensor([3, 7], dtype=torch.int32))
+    torch.testing.assert_close(metadata.target_logits_indices, torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int32))
+
+    runner.input_ids.gpu.add_(100)
+    next_metadata = runner._calc_spec_decode_metadata(np.array([3]), np.array([4]))
+    assert next_metadata.logits_indices.data_ptr() == metadata.logits_indices.data_ptr()
+    torch.testing.assert_close(next_metadata.draft_token_ids, torch.tensor([101, 102, 103], dtype=torch.int32))
+    with patch("vllm_ascend.worker.model_runner_v1.NPUModelRunner._calc_spec_decode_metadata") as parent:
+        runner._calc_spec_decode_metadata(np.array([3, 2]), np.array([4, 7]))
+        parent.assert_called_once()
+
+
+def test_replay_align_uses_the_host_sample_snapshot_for_accepted_counts() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._dflash_target_handoff = True
+    runner._accepted_tokens_ready_on_host = False
+    runner._replayssm_sd_ring_slots = object()
+    runner.cache_config = SimpleNamespace(mamba_cache_mode="align")
+    runner.use_async_scheduling = False
+    runner.num_accepted_tokens_event = MagicMock()
+    runner.input_batch = SimpleNamespace(num_accepted_tokens_cpu=np.ones(3, dtype=np.int32))
+
+    sampled = torch.tensor([[7, -1, -1], [0, 9, 11]], dtype=torch.int32)
+    assert runner._publish_accepted_tokens_from_host(sampled)
+    np.testing.assert_array_equal(runner.input_batch.num_accepted_tokens_cpu, [1, 3, 1])
+    runner._wait_num_accepted_tokens()
+    runner.num_accepted_tokens_event.synchronize.assert_not_called()
+
+    runner._accepted_tokens_ready_on_host = False
+    runner._wait_num_accepted_tokens()
+    runner.num_accepted_tokens_event.synchronize.assert_called_once()
+    runner.cache_config.mamba_cache_mode = "none"
+    assert not runner._publish_accepted_tokens_from_host(sampled)
+
+
 def test_310p_runner_does_not_advertise_standardized_shared_kv_backing() -> None:
     assert NPUModelRunner310.supports_standardized_shared_kv_backing is False
 

@@ -1000,7 +1000,7 @@ class NPUModelRunner(GPUModelRunner):
                 self._replayssm_sd_deferred_state.pop(req_id, None)
             deferred = unscheduled - preempted
             if deferred and not self.use_async_scheduling and self.num_accepted_tokens_event is not None:
-                self.num_accepted_tokens_event.synchronize()
+                self._wait_num_accepted_tokens()
             for req_id in deferred:
                 row = self.input_batch.req_id_to_index[req_id]
                 accepted = (
@@ -1047,6 +1047,13 @@ class NPUModelRunner(GPUModelRunner):
             self._replayssm_sd_ring_slots.assign(self.input_batch.req_id_to_index)
         self._track_tmp_encoder_cache_refs(scheduler_output)
         return sampling_metadata
+
+    def _wait_num_accepted_tokens(self) -> None:
+        assert self.num_accepted_tokens_event is not None
+        self.num_accepted_tokens_event.synchronize()
+
+    def _publish_accepted_tokens_from_host(self, sampled_token_ids_cpu: torch.Tensor) -> bool:
+        return False
 
     def _update_states_after_model_execute(
         self, output_token_ids: torch.Tensor, scheduler_output: "SchedulerOutput"
@@ -3092,7 +3099,9 @@ class NPUModelRunner(GPUModelRunner):
 
         self._finalize_dump_data()
 
-        if self.need_accepted_tokens:
+        if self.need_accepted_tokens and (
+            sampled_tokens_host is None or not self._publish_accepted_tokens_from_host(sampled_tokens_host)
+        ):
             assert self.sampling_done_event is not None
             with (
                 record_function_or_nullcontext("async_state_update"),

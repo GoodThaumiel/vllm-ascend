@@ -8,6 +8,8 @@ import time
 import traceback
 from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch_npu  # noqa: F401
@@ -80,6 +82,80 @@ def greedy_inputs(batch, k, seed):
     emitted[torch.arange(k + 1)[None, :] > matches[:, None]] = -1
     next_ids = target[torch.arange(batch), matches]
     return draft, target, (emitted, (matches + 1).int(), (k - matches).int(), next_ids)
+
+
+def target_sampler_case(batch, k, device, args, report):
+    """Compare the full uniform target sampler with the 310P legacy sampler."""
+    from vllm.v1.sample.logits_processor import LogitsProcessors
+    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
+
+    from vllm_ascend._310p.dflash_handoff import uniform_greedy_from_logits
+    from vllm_ascend._310p.sample.rejection_sampler import AscendRejectionSampler310
+    from vllm_ascend._310p.sample.sampler import AscendSampler310
+    from vllm_ascend.ascend_config import RejectionSamplerConfig
+
+    host_draft, target, expected = greedy_inputs(batch, k, 0)
+    vocab_size = args.vocab_size
+    if target.max().item() + 1 >= vocab_size:
+        raise ValueError("vocab is too small for the fixture")
+    report["vocab_size"] = vocab_size
+    report["dtype"] = "float16"
+    width = k + 1
+    logits = torch.full((batch * width, vocab_size), -7, dtype=torch.float16, device=device)
+    metadata = SpecDecodeMetadata.make_dummy(host_draft.tolist(), device=device)
+    # The dummy builder initializes gather indices to zero. Populate the
+    # reference sampler's actual target/bonus column mappings for uniform K.
+    row_indices = torch.arange(batch * width, dtype=torch.int32, device=device).reshape(batch, width)
+    metadata.target_logits_indices.copy_(row_indices[:, :-1].reshape(-1))
+    metadata.bonus_logits_indices.copy_(row_indices[:, -1])
+    lanes = torch.arange(width, dtype=torch.int32, device=device)
+    sampling = SamplingMetadata(
+        temperature=None, all_greedy=True, all_random=False, top_p=None, top_k=None, generators={},
+        max_num_logprobs=None, no_penalties=True, prompt_token_ids=None,
+        frequency_penalties=torch.empty(0), presence_penalties=torch.empty(0), repetition_penalties=torch.empty(0),
+        output_token_ids=[], allowed_token_ids_mask=None, bad_words_token_ids={}, logitsprocs=LogitsProcessors(),
+    )
+    sampler = AscendRejectionSampler310(AscendSampler310())
+
+    def set_logits(values):
+        logits.fill_(-7)
+        columns = values.reshape(-1, 1).long().to(device)
+        logits.scatter_(1, columns, 5.0)
+        # Compete with an equal logit at a larger ID to verify tie ordering.
+        logits[:, -1].fill_(5.0)
+
+    def direct():
+        result = sampler.try_uniform_greedy(metadata, logits, sampling, lanes, vocab_size)
+        assert result is not None and result.logprobs_tensors is None
+        return result.sampled_token_ids
+
+    def legacy():
+        return sampler(metadata, None, logits, sampling).sampled_token_ids
+
+    def check(result):
+        assert_tensors((result,), expected[:1])
+
+    def update():
+        nonlocal expected
+        _, new_target, expected = greedy_inputs(batch, k, 1)
+        set_logits(new_target)
+
+    set_logits(target)
+    check(direct())
+    if not args.fixed_only:
+        default_config = SimpleNamespace(rejection_sampler_config=RejectionSamplerConfig())
+        with patch("vllm_ascend.sample.rejection_sampler.get_ascend_config", return_value=default_config):
+            check(legacy())
+            report["legacy"] = measure(legacy, args.repeats)
+    report["uniform_greedy"] = measure(direct, args.repeats)
+    if args.graph:
+        report["uniform_greedy_graph"] = capture(
+            lambda: uniform_greedy_from_logits(logits, metadata.draft_token_ids, lanes), check, update, args.repeats
+        )
+    assert sampler.try_uniform_greedy(metadata, logits, sampling, lanes, vocab_size - 1) is None
+    sampling.max_num_logprobs = 0
+    assert sampler.try_uniform_greedy(metadata, logits, sampling, lanes, vocab_size) is None
 
 
 def greedy_case(batch, k, device, args, report):
@@ -410,12 +486,13 @@ def draft_return_case(batch, k, device, args, report):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("greedy", "metadata", "mask", "draft_return"), required=True)
+    parser.add_argument("--suite", choices=("greedy", "metadata", "mask", "draft_return", "target_sampler"), required=True)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--batch", type=int, choices=(1, 16, 48), default=48)
     parser.add_argument("--k", type=int, choices=(5, 7), default=5)
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--vocab-size", type=int, default=248320)
     parser.add_argument("--fixed-only", action="store_true", help="For greedy, skip current sampler timing")
     parser.add_argument("--library", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -437,6 +514,7 @@ def main():
             torch.ops.load_library(str(args.library.resolve()))
         cases = {
             "greedy": greedy_case,
+            "target_sampler": target_sampler_case,
             "metadata": metadata_case,
             "mask": mask_case,
             "draft_return": draft_return_case,

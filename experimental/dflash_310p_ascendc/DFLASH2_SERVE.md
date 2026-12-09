@@ -94,7 +94,37 @@ vllm serve "$TARGET" --host 127.0.0.1 --port 18083 --served-model-name dflash310
    `--additional-config '{"replayssm_sd":true,"dflash_device_handoff":true}'` 中的
    `dflash_device_handoff`。DFlash2 对照采用同一 checkpoint 的 eager 路径。
 
-## 3. 110 单卡验证记录
+## 3. Target 交接的 A/B
+
+在相同 DFlash2 checkpoint、ReplaySSM、图档和请求集上，依次测
+`--additional-config '{"replayssm_sd":true}'` 和
+`--additional-config '{"replayssm_sd":true,"dflash_target_handoff":true}'`。
+两边都使用上一节的完整 draft 图。普通 DFlash 对照两边均加
+`"dflash_device_handoff":true` 时，draft 图范围也一致。
+
+`dflash_target_handoff` 包含四处变化。均匀 target 批次的 logits 行索引常驻设备。
+纯 greedy 验证对打包后的 target 和 bonus logits 一次取 argmax，再按首次拒绝位置
+填充输出。没有 Host attention 更新任务的已捕获 target 图直接在当前 stream 回放。
+ReplaySSM align 复用已回传的采样结果写入 accepted count，省去单独的计数回传与等待。
+有温度、有生效的 logits processor、有 logprobs 或布局不匹配时保留原验证路径。
+
+用阶段 trace 核对 `target_sample_uniform_greedy` 和 `target_device_metadata_replay`。
+先对照验证输出 token、接受长度、请求补入和 prefix align 的状态更新，再关闭 trace，
+比较 Target→Draft、Draft→Target 两段以及 TPOT。第二段仍由同步 MRv1 调度器读取 draft IDs。
+
+可单独测完整词表的采样路径：
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.bench_graph_gaps \
+  --suite target_sampler --batch 48 --k 5 --vocab-size 248320 --graph --repeats 25 \
+  --output /tmp/dflash2-target-sampler-b48-k5.json
+```
+
+该探针与原 310P 拒绝采样逐位对比，覆盖每个首次拒绝位置、全部接受及 logits 并列。
+`--graph` 同时测固定形状计算入图的上限，当前服务使用同一设备张量计算的 eager 路径，
+避免再复制或常驻一份完整词表 logits。
+
+## 4. 110 单卡验证记录
 
 Ascend310P3 物理 1 号卡映射为容器 `npu:0`，CANN 9.2.1，torch 2.10.0+cpu，
 torch_npu 2.10.0.post7，vLLM-Ascend 0.30.0，代码基于 `980f6c5` 加本次提交。

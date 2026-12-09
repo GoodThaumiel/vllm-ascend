@@ -12,6 +12,7 @@ compact_draft_pages = HANDOFF["compact_draft_pages"]
 greedy_selector_tokens = HANDOFF["greedy_selector_tokens"]
 grouped_draft_conv = HANDOFF["grouped_draft_conv"]
 score_selector_edges = HANDOFF["score_selector_edges"]
+uniform_greedy_from_logits = HANDOFF["uniform_greedy_from_logits"]
 
 
 class DFlashHandoffTest(unittest.TestCase):
@@ -36,6 +37,22 @@ class DFlashHandoffTest(unittest.TestCase):
                     parent = (parent + step) % 4
                     expected[:, step] = ids[:, step, parent]
                 torch.testing.assert_close(greedy_selector_tokens(ids, scores), expected)
+
+    def test_uniform_target_matches_reference_for_every_rejection_position(self):
+        for k in range(1, 8):
+            with self.subTest(k=k):
+                width = k + 1
+                desired = torch.arange(width ** 2, dtype=torch.int32).view(width, width)
+                draft = desired[:, :k].clone()
+                for row in range(k):
+                    draft[row, row] += width ** 2
+                logits = torch.full((width ** 2, 128), -5, dtype=torch.float16)
+                logits.scatter_(1, desired.flatten().long()[:, None], 1)
+                logits[:, -1] = 1  # Later tied index must not replace the winner.
+                lanes = torch.arange(width, dtype=torch.int32)
+                actual = uniform_greedy_from_logits(logits, draft.flatten(), lanes)
+                expected = torch.tril(desired + 1) - 1
+                torch.testing.assert_close(actual, expected)
 
     def test_bilinear_scores_and_grouped_conv(self):
         gen = torch.Generator().manual_seed(381)
