@@ -11,6 +11,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend._310p.attention.dflash_splitfuse import DFlashSplitFuse310
 from vllm_ascend._310p.dflash_handoff import (
+    accepted_draft_anchor,
     compact_draft_pages,
     greedy_selector_tokens,
     grouped_draft_conv,
@@ -112,7 +113,61 @@ def probe_selector(batch, k, device, repeats):
     return capture(graph_body, equal_to_eager, update, repeats)
 
 
-def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
+def probe_sampled_prepare(batch, k, device, repeats):
+    width = k + 1
+    capacity = (batch * width + 7) // 8 * 8
+    options = dict(dtype=torch.int32, device=device)
+    sampled = torch.empty((batch, width), **options)
+    positions = torch.zeros(capacity, **options)
+    offsets = torch.arange(batch + 1, **options) * width
+    table = torch.arange(1, batch * 2 + 1, **options).reshape(batch, 2)
+    tables = torch.stack((table, table + batch * 2))
+    group_info = torch.tensor([[128, 4 * batch + 1, 0, 0, 0, 0, 0, 0]] * 2, **options)
+    query = torch.empty((2, batch, 6, 8), **options)
+    context = torch.empty((2, 2, capacity), **options)
+    row = torch.arange(batch, dtype=torch.int32)
+    lane = torch.arange(width, dtype=torch.int32)
+    vocab = 256
+
+    def set_input(seed):
+        accepted = (row + seed).remainder(width + 1)
+        ids = torch.where(lane[None, :] < accepted[:, None], 2 + seed + lane[None, :], -1)
+        ids[0, -1] = vocab
+        sampled.copy_(ids)
+        positions[: batch * width].copy_((124 + seed + lane[None, :]).expand(batch, -1).reshape(-1))
+
+    def legacy():
+        anchor, rejected = accepted_draft_anchor(sampled, vocab)
+        zero = torch.zeros_like(anchor)
+        requests = torch.stack((offsets[:-1], offsets[1:], rejected, anchor, zero, zero, zero, zero), dim=1)
+        torch.ops.dflash_310p.prepare_(requests, positions, tables, group_info, query, context, k, 256, 255, False)
+        return query, context
+
+    def fused():
+        torch.ops.dflash_310p.prepare_sampled_(sampled, positions, tables, group_info, query, context, k, 256, 255, vocab)
+        return query, context
+
+    def run(body):
+        expected = ()
+
+        def update(seed=1):
+            nonlocal expected
+            set_input(seed)
+            expected = tuple(x.cpu() for x in legacy())
+            query.fill_(123456)
+            context.fill_(123456)
+
+        def check(actual):
+            assert_tensors(actual, expected)
+
+        update(0)
+        check(body())
+        return capture(body, check, update, repeats)
+
+    return {"legacy": run(legacy), "fused": run(fused)}
+
+
+def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False, fuse_sampled_prepare=False):
     """Exercise the production capture body with toy weights and real KV operations."""
     from vllm_ascend._310p.spec_decode.dflash_proposer_310 import (
         AscendDFlashProposer310,
@@ -218,6 +273,7 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
     proposer.model = ToyDraft()
     proposer.runner = SimpleNamespace(input_batch=SimpleNamespace(vocab_size=vocab))
     proposer._capture_full_draft = proposer.device_handoff_enabled = proposer.use_dflash2_selector = True
+    proposer.fuse_sampled_prepare = False
     proposer.selector_top_k = top_k
 
     def set_input(seed):
@@ -241,7 +297,9 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
     def snapshot():
         nonlocal expected
         inputs.table_counts = None
+        proposer.fuse_sampled_prepare = False
         expected = tuple(x.cpu() for x in graph_body())
+        proposer.fuse_sampled_prepare = fuse_sampled_prepare
         inputs.table_counts = table_counts
         assert expected[0].min() >= 0
         key.zero_()
@@ -263,9 +321,10 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
-    parser.add_argument("--suite", choices=("mask", "selector", "pipeline"), required=True)
+    parser.add_argument("--suite", choices=("mask", "selector", "pipeline", "sampled_prepare"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reuse-target-tables", action="store_true", help="Compare device table reuse with host tables")
+    parser.add_argument("--fuse-sampled-prepare", action="store_true", help="Test the fused prepare in the full pipeline")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--k", type=int, choices=range(1, 8), nargs="+", default=[5, 7])
     parser.add_argument("--repeats", type=int, default=10)
@@ -276,16 +335,17 @@ def main():
     torch.npu.set_device(device)
     torch.npu.set_compile_mode(jit_compile=False)
     torch.ops.load_library(str(args.library.resolve(strict=True)))
-    probe = {"mask": probe_mask, "selector": probe_selector, "pipeline": probe_pipeline}[args.suite]
-    if args.reuse_target_tables:
+    probe = {"mask": probe_mask, "selector": probe_selector, "pipeline": probe_pipeline,
+             "sampled_prepare": probe_sampled_prepare}[args.suite]
+    if args.reuse_target_tables or args.fuse_sampled_prepare:
         if args.suite != "pipeline":
-            parser.error("--reuse-target-tables requires --suite pipeline")
+            parser.error("--reuse-target-tables and --fuse-sampled-prepare require --suite pipeline")
         from functools import partial
 
-        probe = partial(probe, reuse_target_tables=True)
+        probe = partial(probe, reuse_target_tables=args.reuse_target_tables, fuse_sampled_prepare=args.fuse_sampled_prepare)
     report = {
         "suite": args.suite, "batch": args.batch, "device": torch.npu.get_device_name(device),
-        "reuse_target_tables": args.reuse_target_tables, "cases": {},
+        "reuse_target_tables": args.reuse_target_tables, "fuse_sampled_prepare": args.fuse_sampled_prepare, "cases": {},
     }
     for k in args.k:
         print(f"Capturing {args.suite} B={args.batch} K={k}", flush=True)

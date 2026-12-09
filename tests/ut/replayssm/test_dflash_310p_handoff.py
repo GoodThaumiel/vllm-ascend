@@ -39,6 +39,12 @@ class DFlashHandoffTest(unittest.TestCase):
                     expected[:, step] = ids[:, step, parent]
                 torch.testing.assert_close(greedy_selector_tokens(ids, scores), expected)
 
+    def test_sampled_prepare_never_anchors_an_out_of_vocab_id(self):
+        sampled = torch.tensor([[7, 8, -1, 33], [5, 33, 8, -1], [-1, -1, 33, 33]], dtype=torch.int32)
+        anchors, rejected = accepted_draft_anchor(sampled, 33)
+        torch.testing.assert_close(anchors, torch.tensor([8, -1, -1], dtype=torch.int32))
+        torch.testing.assert_close(rejected, torch.tensor([2, 2, 4], dtype=torch.int32))
+
     def test_reused_device_block_table_masks_old_tail_and_split_null(self):
         raw = torch.tensor([[0, 1, 12, 13, 99], [7, 8, -1, 71, 72]], dtype=torch.int32)
         counts = torch.tensor([4, 3], dtype=torch.int32)

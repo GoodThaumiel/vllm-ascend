@@ -89,7 +89,7 @@ def accepted_draft_anchor(sampled: torch.Tensor, vocab_size: int) -> tuple[torch
     valid = (sampled >= 0) & (sampled < vocab_size)
     counts = valid.sum(dim=1, dtype=torch.int32)
     last = sampled.gather(1, (counts - 1).clamp_min(0).long()[:, None]).squeeze(1)
-    return torch.where(counts > 0, last, -1).to(torch.int32), sampled.shape[1] - counts
+    return torch.where((counts > 0) & (last < vocab_size), last, -1).to(torch.int32), sampled.shape[1] - counts
 
 
 def uniform_greedy_verify(

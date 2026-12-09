@@ -24,7 +24,7 @@ class PrepareDFlash {
   __aicore__ inline void Init(GM_ADDR requests, GM_ADDR positions, GM_ADDR tables, GM_ADDR group_info,
                               GM_ADDR query_out, GM_ADDR context_out, uint32_t batch, uint32_t context_capacity,
                               uint32_t table_width, uint32_t spec, uint32_t max_model_len, int32_t mask_id,
-                              uint32_t from_anchor) {
+                              uint32_t from_anchor, int32_t sampled_vocab) {
     const uint32_t group = GetBlockIdx();
     batch_ = batch;
     capacity_ = context_capacity;
@@ -34,7 +34,9 @@ class PrepareDFlash {
     max_model_len_ = static_cast<int32_t>(max_model_len);
     mask_id_ = mask_id;
     from_anchor_ = from_anchor;
-    requests_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(requests), batch * kDmaLanes);
+    sampled_vocab_ = sampled_vocab;
+    requests_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(requests),
+                              batch * (sampled_vocab_ > 0 ? width_ : kDmaLanes));
     positions_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(positions), capacity_);
     tables_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tables) + group * batch * table_width,
                             batch * table_width);
@@ -119,15 +121,30 @@ class PrepareDFlash {
 
  private:
   __aicore__ inline Request ReadRequest(uint32_t row) {
-    const uint32_t offset = row * kDmaLanes;
     Request req{};
-    req.start = requests_.GetValue(offset + ContextStart);
-    if (req.start == -1) {
-      return req;
+    if (sampled_vocab_ > 0) {
+      req.start = row * width_;
+      req.end = req.start + width_;
+      int32_t accepted = 0;
+      for (uint32_t lane = 0; lane < width_; ++lane) {
+        const int32_t token = requests_.GetValue(req.start + lane);
+        accepted += token >= 0 && token < sampled_vocab_;
+      }
+      req.rejected = width_ - accepted;
+      req.bonus = accepted > 0 ? requests_.GetValue(req.start + accepted - 1) : -1;
+      if (req.bonus >= sampled_vocab_) {
+        req.bonus = -1;
+      }
+    } else {
+      const uint32_t offset = row * kDmaLanes;
+      req.start = requests_.GetValue(offset + ContextStart);
+      if (req.start == -1) {
+        return req;
+      }
+      req.end = requests_.GetValue(offset + ContextEnd);
+      req.rejected = requests_.GetValue(offset + Rejected);
+      req.bonus = requests_.GetValue(offset + BonusId);
     }
-    req.end = requests_.GetValue(offset + ContextEnd);
-    req.rejected = requests_.GetValue(offset + Rejected);
-    req.bonus = requests_.GetValue(offset + BonusId);
     if (req.start < 0 || req.end <= req.start || req.end > static_cast<int32_t>(capacity_) ||
         req.rejected < 0 || req.rejected > req.end - req.start || req.bonus < 0) {
       req.status = 1;
@@ -196,7 +213,7 @@ class PrepareDFlash {
   TBuf<TPosition::VECCALC> query_buf_, context_buf_;
   GlobalTensor<int32_t> requests_, positions_, tables_, group_info_, query_out_, context_out_;
   uint32_t batch_, capacity_, table_width_, spec_, width_, from_anchor_;
-  int32_t max_model_len_, mask_id_, page_size_, page_count_, null_page_;
+  int32_t max_model_len_, mask_id_, page_size_, page_count_, null_page_, sampled_vocab_;
 };
 
 }  // namespace
@@ -204,9 +221,9 @@ class PrepareDFlash {
 extern "C" __global__ __aicore__ void dflash_310p_prepare(
     GM_ADDR requests, GM_ADDR positions, GM_ADDR tables, GM_ADDR group_info, GM_ADDR query_out, GM_ADDR context_out,
     uint32_t batch, uint32_t context_capacity, uint32_t table_width, uint32_t spec, uint32_t max_model_len,
-    int32_t mask_id, uint32_t from_anchor) {
+    int32_t mask_id, uint32_t from_anchor, int32_t sampled_vocab) {
   PrepareDFlash op;
   op.Init(requests, positions, tables, group_info, query_out, context_out, batch, context_capacity,
-          table_width, spec, max_model_len, mask_id, from_anchor);
+          table_width, spec, max_model_len, mask_id, from_anchor, sampled_vocab);
   op.Process();
 }

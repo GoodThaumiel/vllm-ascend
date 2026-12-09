@@ -188,6 +188,30 @@ K1–7 的图模式验收每档分别抓两个 rank 的 target、draft 和 selec
 使用第 1 轮配置，K5 再跑三轮对比。将输出 token、接受长度、prefix 命中和 ReplaySSM
 状态正确性一起回传。详细数值对照轮可以单独打开状态 trace。
 
+### 可选消融：把采样整理并入 Draft prepare
+
+在相同完整 Draft 图上，用 `"dflash_fuse_sampled_prepare":true` 独立切换。开启后，
+AscendC `prepare_sampled_` 直接读取固定 `[B,K+1]` 的 int32 设备输入，在原 kernel 内
+计算接受长度、anchor 和请求边界，再生成相同的 query/context metadata。页表复用与
+候选 ID 回传开关可独立控制。融合默认关闭，启用前按 §1 重建并同时安装两个 `.so`。
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
+  --library "$lib" --suite sampled_prepare --batch 48 --k 1 2 3 4 5 6 7 --repeats 25 \
+  --output /tmp/dflash2-prepare-fusion-b48.json
+for variant in legacy fused; do
+  flags=()
+  if [[ "$variant" == fused ]]; then flags=(--fuse-sampled-prepare); fi
+  python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
+    --library "$lib" --suite pipeline --batch 48 --k 5 7 --repeats 25 --reuse-target-tables \
+    "${flags[@]}" --output "/tmp/dflash2-prepare-fusion-pipeline-$variant.json"
+done
+```
+
+`sampled_prepare` 输出含两条路径的 graph p50，且比较换输入时的 query metadata、
+context 位置和 slot。先核对两组页表与非法行，再看完整图上的收益。当前仅完成 CPU
+侧取值逻辑验证，设备数值、CANN 构建和时延待上机。
+
 ## 4. 110 单卡验证记录
 
 Ascend310P3 物理 1 号卡映射为容器 `npu:0`，CANN 9.2.1，torch 2.10.0+cpu，

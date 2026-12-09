@@ -147,6 +147,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
             "dflash_device_handoff", False
         )
         self.reuse_target_block_tables = bool(additional_config.get("dflash_target_handoff", False))
+        self.fuse_sampled_prepare = bool(additional_config.get("dflash_fuse_sampled_prepare", False))
         if self.use_dflash2_selector:
             self.selector_top_k = int(spec.draft_model_config.hf_config.dflash_config["selector_top_k"])
         self._full_draft_buffers: dict[int, FullDraftInputs] = {}
@@ -256,6 +257,10 @@ class AscendDFlashProposer310(AscendDflashProposer):
                 raise FileNotFoundError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
         if self.device_handoff_enabled and self.use_cuda_graph and not operators_registered("dflash_310p", "mask_copy_"):
             raise RuntimeError("Rebuild the 310P DFlash operator bundle with the graph mask writer")
+        if self.fuse_sampled_prepare and self.use_cuda_graph and self.device_handoff_enabled and not operators_registered(
+            "dflash_310p", "prepare_sampled_"
+        ):
+            raise RuntimeError("Rebuild the 310P DFlash operator bundle with prepare_sampled_")
         self._context_capacity = (self.max_num_tokens + 7) // 8 * 8
         self._positions_in = torch.empty(self._context_capacity, dtype=torch.int32, device=self.device)
         self._context_out = torch.empty(
@@ -373,16 +378,23 @@ class AscendDFlashProposer310(AscendDflashProposer):
     def _prepare_full_draft(self, num_input_tokens):
         rows = num_input_tokens // self.query_width
         inputs = self._full_inputs(rows)
-        anchors, rejected = accepted_draft_anchor(inputs.sampled, self.runner.input_batch.vocab_size)
-        zero = torch.zeros_like(anchors)
-        requests = torch.stack((
-            inputs.offsets[:-1], inputs.offsets[1:], rejected, anchors, zero, zero, zero, zero,
-        ), dim=1)
         block_tables = self._full_block_tables(inputs)
-        torch.ops.dflash_310p.prepare_(
-            requests, inputs.positions, block_tables, self._group_info, inputs.query, inputs.context,
-            self.num_speculative_tokens, self.max_model_len, self.parallel_drafting_token_id, False,
-        )
+        vocab_size = self.runner.input_batch.vocab_size
+        if self.fuse_sampled_prepare:
+            torch.ops.dflash_310p.prepare_sampled_(
+                inputs.sampled, inputs.positions, block_tables, self._group_info, inputs.query, inputs.context,
+                self.num_speculative_tokens, self.max_model_len, self.parallel_drafting_token_id, vocab_size,
+            )
+        else:
+            anchors, rejected = accepted_draft_anchor(inputs.sampled, vocab_size)
+            zero = torch.zeros_like(anchors)
+            requests = torch.stack((
+                inputs.offsets[:-1], inputs.offsets[1:], rejected, anchors, zero, zero, zero, zero,
+            ), dim=1)
+            torch.ops.dflash_310p.prepare_(
+                requests, inputs.positions, block_tables, self._group_info, inputs.query, inputs.context,
+                self.num_speculative_tokens, self.max_model_len, self.parallel_drafting_token_id, False,
+            )
         self.input_ids[:num_input_tokens].copy_(pack_query_lanes(inputs.query[0, :, 0], self.query_width))
         self.positions[:num_input_tokens].copy_(pack_query_lanes(inputs.query[0, :, 1], self.query_width))
 
