@@ -36,6 +36,8 @@ python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
   --library "$lib" --suite selector --batch 16 --k 1 2 3 4 5 6 7 --output /tmp/dflash2-selector.json
 python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
   --library "$lib" --suite mask --batch 48 --k 5 --output /tmp/dflash2-mask-b48-k5.json
+python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
+  --library "$lib" --suite pipeline --batch 2 --k 1 2 3 4 5 6 7 --output /tmp/dflash2-pipeline.json
 python3 -m experimental.dflash_310p_ascendc.probe_attention \
   --draft-graph-library "$lib" --stage graph --k 7 --output /tmp/dflash2-attn-k7.json
 ```
@@ -105,6 +107,7 @@ torch_npu 2.10.0.post7，vLLM-Ascend 0.30.0，代码基于 `980f6c5` 加本次�
 | 裁剪、mask 生成和 NZ 写入，B48 K5 | 换输入逐位一致，graph p50 0.528 ms。此前 B48/K5 单独 mask refresh eager 探针约 2.800 ms，两轮范围略有差异 |
 | 模拟卷积、LM head、TopK、边打分与 selector，B16 K1–7 | 每档换输入重放逐位一致，p50 0.161–0.221 ms |
 | KV 写入、mask 更新和 SplitFuse 同图，B2 K7 | causal SWA 和 noncausal full 各两组，含 `-1` 拒绝槽，均通过 CPU 混合容差。最大绝对误差 0.00390625 |
+| 生产捕获入口，B2 K1–7 | 使用模拟权重、原生 KV 写入和 SplitFuse，改变接受长度和 positions，并清空 KV 后重放。输出、attention 和 prepare metadata 与 eager 逐位一致，p50 0.537–0.597 ms |
 
 旧方案在 ACLGraph 捕获时走 `npu_format_cast → aclop Identity` 失败。新方案把已经按物理
 NZ 顺序排列的 FP16 数据，以对齐 DMA 写入固定地址。新 writer 首轮拒绝了连续 NCHW 源，
