@@ -1619,6 +1619,36 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_dflash_additional_config_switches_are_accepted(self, mock_fix):
+        switches = {
+            "dflash_device_handoff": False,
+            "dflash_target_handoff": True,
+            "dflash_device_draft_ids": True,
+            "dflash_fuse_sampled_prepare": True,
+            "dflash_timing_trace": True,
+        }
+        vc = VllmConfig()
+        vc.additional_config = {
+            "replayssm_sd": True,
+            "prefill_splitfuse_query_split": True,
+            **switches,
+        }
+        ascend_config = init_ascend_config(vc)
+        for key, value in switches.items():
+            with self.subTest(key=key):
+                self.assertIs(getattr(ascend_config, key), value)
+                self.assertIs(vc.additional_config[key], value)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_dflash_handoff_requires_a_json_boolean(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {"dflash_target_handoff": "false"}
+        with self.assertRaisesRegex(ValueError, "dflash_target_handoff"):
+            init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_enable_prefill_mc2_string_false_disables(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {"enable_prefill_mc2": "false"}

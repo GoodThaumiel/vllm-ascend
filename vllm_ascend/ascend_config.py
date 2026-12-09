@@ -23,7 +23,7 @@ import os
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, StrictBool, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -423,6 +423,11 @@ class AscendConfig:
             "enable_cpu_binding": true,
             "replayssm_sd": false,
             "replayssm_sd_ring_capacity": null,
+            "dflash_device_handoff": false,
+            "dflash_target_handoff": false,
+            "dflash_device_draft_ids": false,
+            "dflash_fuse_sampled_prepare": false,
+            "dflash_timing_trace": false,
             "prefill_qkvz_nz": false,
             "prefill_qkvz_pad_row": false,
             "prefill_attn_q_norm": false,
@@ -576,6 +581,12 @@ class AscendConfig:
     # None uses max_num_seqs; the request-ring allocator validates the
     # effective capacity against max_num_seqs before allocating its buffers.
     replayssm_sd_ring_capacity: int | None = None
+    # The 310P runner reads these switches from the original additional_config.
+    dflash_device_handoff: StrictBool = False
+    dflash_target_handoff: StrictBool = False
+    dflash_device_draft_ids: StrictBool = False
+    dflash_fuse_sampled_prepare: StrictBool = False
+    dflash_timing_trace: StrictBool = False
     # Opt-in online activation packing for the 310P3 large-prefill QKVZ projection.
     prefill_qkvz_nz: bool = False
     prefill_qkvz_pad_row: bool = False
