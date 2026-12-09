@@ -24,7 +24,7 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from tests.ut.base import TestBase
-from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
+from vllm_ascend._310p.model_runner_310p import _DEVICE_DRAFT_PLACEHOLDER, _ResidentDraftBatch, NPUModelRunner310
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 
@@ -182,6 +182,46 @@ def test_replay_align_uses_the_host_sample_snapshot_for_accepted_counts() -> Non
     runner.num_accepted_tokens_event.synchronize.assert_called_once()
     runner.cache_config.mamba_cache_mode = "none"
     assert not runner._publish_accepted_tokens_from_host(sampled)
+
+
+def test_dflash_device_drafts_survive_reordering_truncation_and_defer() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._keep_dflash_drafts_on_device = True
+    runner.num_spec_tokens = 3
+    runner.device = torch.device("cpu")
+    runner.pin_memory = False
+    runner._dflash_trace_limit = 0
+    runner._dflash_trace_step = 0
+    runner.input_batch = SimpleNamespace(
+        req_id_to_index={"c": 0, "a": 1},
+        spec_token_ids=[[-3, -3, -3], [-3]],
+        num_tokens_no_spec=[0, 0],
+        token_ids_cpu=np.zeros((2, 8), dtype=np.int32),
+    )
+    runner.input_ids = SimpleNamespace(gpu=torch.tensor([22, -3, -3, -3, 10, -3], dtype=torch.int32))
+    token_ids = torch.tensor([[11, 12, 13], [17, 18, 19], [23, 24, 25]], dtype=torch.int32)
+    batch = _ResidentDraftBatch(token_ids, ["a", "b", "c"])
+    runner._resident_dflash_drafts = {req: (batch, row) for row, req in enumerate(batch.req_ids)}
+    runner._consumed_dflash_drafts = {}
+    runner._drafts_pending_readback = batch
+    runner.draft_token_ids_event = MagicMock()
+    runner.draft_token_ids_cpu = token_ids.clone()
+    runner.drafter = SimpleNamespace(validate_draft_token_ids=MagicMock())
+
+    marker = _DEVICE_DRAFT_PLACEHOLDER
+    reserved = runner.take_draft_token_ids()
+    assert reserved.draft_token_ids == [[marker] * 3] * 3
+    runner.draft_token_ids_event.synchronize.assert_not_called()
+    runner._stage_resident_dflash_drafts(
+        SimpleNamespace(scheduled_spec_decode_tokens={"c": [marker] * 3, "a": [marker]}), np.array([4, 6])
+    )
+    torch.testing.assert_close(runner.input_ids.gpu, torch.tensor([22, 23, 24, 25, 10, 11], dtype=torch.int32))
+    assert list(runner._resident_dflash_drafts) == ["b"]
+    runner._read_back_consumed_dflash_drafts()
+    assert runner.input_batch.spec_token_ids == [[23, 24, 25], [11]]
+    runner.draft_token_ids_event.synchronize.assert_called_once()
+    runner.drafter.validate_draft_token_ids.assert_called_once_with(token_ids.tolist())
+    assert runner._resident_dflash_drafts["b"][0].host_ids[1] == [17, 18, 19]
 
 
 def test_310p_runner_does_not_advertise_standardized_shared_kv_backing() -> None:

@@ -84,6 +84,157 @@ def greedy_inputs(batch, k, seed):
     return draft, target, (emitted, (matches + 1).int(), (k - matches).int(), next_ids)
 
 
+def device_draft_ids_case(batch, k, device, args, report):
+    """Exercise the production deferred-readback and next-target ID staging."""
+    import numpy as np
+
+    from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
+
+    width = k + 1
+    runner = object.__new__(NPUModelRunner310)
+    runner.device = device
+    runner.pin_memory = True
+    runner.num_spec_tokens = k
+    runner.max_num_reqs = batch
+    runner._dflash_draft_scatter = None
+    runner.use_async_scheduling = False
+    runner._draft_token_ids = torch.empty((batch, k), dtype=torch.int64, device=device)
+    runner._draft_token_req_ids = None
+    runner._dflash_target_graph = object()
+    runner._keep_dflash_drafts_on_device = True
+    runner._uniform_dflash_sample = True
+    runner._drafts_pending_readback = None
+    runner._resident_dflash_drafts = {}
+    runner._consumed_dflash_drafts = {}
+    runner._dflash_trace_limit = runner._dflash_trace_step = 0
+    runner.draft_token_ids_event = torch.npu.Event()
+    runner.draft_token_ids_copy_stream = torch.npu.Stream()
+    runner.draft_token_ids_cpu = torch.empty((batch, k), dtype=torch.int64, pin_memory=True)
+    runner.drafter = SimpleNamespace(
+        device_handoff_enabled=True, validate_draft_token_ids=lambda rows: None,
+    )
+    req_ids = [str(row) for row in range(batch)]
+    reversed_ids = req_ids[::-1]
+    runner.input_batch = SimpleNamespace(
+        num_reqs=batch,
+        req_ids=req_ids,
+        req_id_to_index={req_id: row for row, req_id in enumerate(reversed_ids)},
+        spec_token_ids=[[] for _ in req_ids],
+        num_tokens_no_spec=[1] * batch,
+        token_ids_cpu=np.zeros((batch, width), dtype=np.int32),
+    )
+    runner.input_ids = SimpleNamespace(gpu=torch.zeros(batch * width, dtype=torch.int32, device=device))
+    end = np.arange(1, batch + 1) * width
+    scheduler_output = SimpleNamespace(has_structured_output_requests=False)
+    source = torch.arange(batch * k, dtype=torch.int64, device=device).view(batch, k)
+    producer = torch.npu.NPUGraph()
+    runner._draft_token_ids.copy_(source + 9)
+    torch.npu.synchronize()
+    with torch.npu.graph(producer):
+        runner._draft_token_ids.copy_(source + 9)
+
+    def host_roundtrip():
+        producer.replay()
+        runner._keep_dflash_drafts_on_device = False
+        runner._copy_draft_token_ids_to_cpu(scheduler_output)
+        reply = runner.take_draft_token_ids()
+        packed = torch.zeros((batch, width), dtype=torch.int32, pin_memory=True)
+        packed[:, 1:] = torch.tensor(reply.draft_token_ids[::-1], dtype=torch.int32)
+        runner.input_ids.gpu.copy_(packed.flatten(), non_blocking=True)
+
+    def ordered_device_ids():
+        producer.replay()
+        runner._keep_dflash_drafts_on_device = True
+        runner._copy_draft_token_ids_to_cpu(scheduler_output)
+        reply = runner.take_draft_token_ids()
+        scheduled = SimpleNamespace(scheduled_spec_decode_tokens=dict(zip(reply.req_ids, reply.draft_token_ids)))
+        runner._stage_resident_dflash_drafts(scheduled, end)
+        # Eligible uniform greedy sampling consumes the staged device IDs.
+        runner._read_back_consumed_dflash_drafts(restore_cpu_mirror=False)
+
+    for _ in range(2):
+        source.add_(31)
+        expected = (source.cpu().flip((0,)) + 9).to(torch.int32)
+        for forward in (host_roundtrip, ordered_device_ids):
+            runner.input_ids.gpu.zero_()
+            forward()
+            assert_tensors((runner.input_ids.gpu.view(batch, width)[:, 1:],), (expected,))
+    report["host_roundtrip_reordered"] = measure(host_roundtrip, args.repeats)
+    report["device_ids_reordered"] = measure(ordered_device_ids, args.repeats)
+    runner.input_batch.req_id_to_index = {req_id: row for row, req_id in enumerate(req_ids)}
+    ordered_device_ids()
+    assert_tensors((runner.input_ids.gpu.view(batch, width)[:, 1:],), ((source.cpu() + 9).to(torch.int32),))
+    report["device_ids_stable_order"] = measure(ordered_device_ids, args.repeats)
+    report["dynamic_replay_bitwise"] = True
+
+
+def target_replay_case(batch, k, device, args, report):
+    """Exercise the real ACLGraphWrapper route on a single-stream decode proxy."""
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
+
+    from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
+    from vllm_ascend.compilation import acl_graph
+    from vllm_ascend.compilation.acl_graph import ACLGraphEntry, ACLGraphWrapper
+    from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+
+    width = k + 1
+    slots = torch.arange(batch * width, dtype=torch.int32, device=device)
+    descriptor = BatchDescriptor(num_tokens=slots.numel(), uniform=True)
+    positions = torch.empty_like(slots)
+    result = torch.empty_like(slots)
+    # Static attention metadata is produced on the same stream as the graph.
+    producer = torch.npu.NPUGraph()
+    target = UpdatableGraph()
+    positions.copy_(slots + 3)
+    result.copy_(positions * 2)
+    torch.npu.synchronize()
+    with torch.npu.graph(producer):
+        positions.copy_(slots + 3)
+    with torch.npu.graph(target):
+        result.copy_(positions * 2)
+
+    wrapper = object.__new__(ACLGraphWrapper)
+    wrapper.runtime_mode = CUDAGraphMode.FULL
+    wrapper.attn_backend = AscendAttentionBackend310
+    wrapper.is_debugging_mode = False
+    wrapper.enable_enpu = False
+    wrapper.use_eagle = False
+    wrapper.set_update_stream(torch.npu.Stream())
+    wrapper.concrete_aclgraph_entries = {
+        descriptor: ACLGraphEntry(batch_descriptor=descriptor, aclgraph=target, output=result)
+    }
+    context = SimpleNamespace(
+        batch_descriptor=descriptor, cudagraph_runtime_mode=CUDAGraphMode.FULL, attn_metadata=None
+    )
+
+    def baseline():
+        producer.replay()
+        current = torch.npu.current_stream()
+        current.synchronize()
+        current.wait_stream(wrapper.update_stream)
+        return wrapper()
+
+    def device_ordered():
+        producer.replay()
+        return wrapper(_replay_device_metadata=True)
+
+    with (
+        patch.object(acl_graph, "get_forward_context", return_value=context),
+        patch.object(acl_graph, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False)),
+    ):
+        assert wrapper.can_replay_device_metadata(descriptor)
+        for _ in range(3):
+            slots.add_(11)
+            expected = (slots.cpu() + 3) * 2
+            assert_tensors((baseline(),), (expected,))
+            result.fill_(-1)
+            assert_tensors((device_ordered(),), (expected,))
+        report["host_barriers"] = measure(baseline, args.repeats)
+        report["same_stream_replay"] = measure(device_ordered, args.repeats)
+        report["dynamic_replay_bitwise"] = True
+
+
 def target_sampler_case(batch, k, device, args, report):
     """Compare the full uniform target sampler with the 310P legacy sampler."""
     from vllm.v1.sample.logits_processor import LogitsProcessors
@@ -486,7 +637,11 @@ def draft_return_case(batch, k, device, args, report):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("greedy", "metadata", "mask", "draft_return", "target_sampler"), required=True)
+    parser.add_argument(
+        "--suite",
+        choices=("greedy", "metadata", "mask", "draft_return", "target_sampler", "target_replay", "device_draft_ids"),
+        required=True,
+    )
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--batch", type=int, choices=(1, 16, 48), default=48)
     parser.add_argument("--k", type=int, choices=(5, 7), default=5)
@@ -515,6 +670,8 @@ def main():
         cases = {
             "greedy": greedy_case,
             "target_sampler": target_sampler_case,
+            "target_replay": target_replay_case,
+            "device_draft_ids": device_draft_ids_case,
             "metadata": metadata_case,
             "mask": mask_case,
             "draft_return": draft_return_case,

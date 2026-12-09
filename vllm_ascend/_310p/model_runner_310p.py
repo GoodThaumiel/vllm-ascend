@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
 
@@ -84,6 +85,15 @@ from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
 _NGRAM_GRAPH_UNIFORM_DECODE_QUERY_LEN = 1
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
+_DEVICE_DRAFT_PLACEHOLDER = -3
+
+
+@dataclass
+class _ResidentDraftBatch:
+    token_ids: torch.Tensor
+    req_ids: list[str]
+    host_ids: list[list[int]] | None = None
+
 
 
 def _replay_checkpoint_copy_spec(state, block_ids, block_index, _accepted):
@@ -111,6 +121,7 @@ class NPUModelRunner310(NPUModelRunner):
     supports_standardized_shared_kv_backing = False
     uniform_decode_query_len: int
     _spec_dummy_capture: bool = False
+    _keep_dflash_drafts_on_device: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -127,6 +138,14 @@ class NPUModelRunner310(NPUModelRunner):
         self._dflash_greedy_lanes: torch.Tensor | None = None
         self._dflash_spec_indices: tuple[torch.Tensor, ...] | None = None
         self._accepted_tokens_ready_on_host = False
+        self._dflash_draft_scatter: torch.Tensor | None = None
+        self._keep_dflash_drafts_on_device = bool(
+            (self.vllm_config.additional_config or {}).get("dflash_device_draft_ids", False)
+        )
+        self._uniform_dflash_sample = False
+        self._drafts_pending_readback: _ResidentDraftBatch | None = None
+        self._resident_dflash_drafts: dict[str, tuple[_ResidentDraftBatch, int]] = {}
+        self._consumed_dflash_drafts: dict[str, tuple[_ResidentDraftBatch, int, int]] = {}
         spec = self.speculative_config
         grouped_library = None
         if (
@@ -218,6 +237,13 @@ class NPUModelRunner310(NPUModelRunner):
             logger.info_once("Ngram speculative decoding uses uniform_decode_query_len=1 for graph capture.")
 
     def _update_states(self, scheduler_output: SchedulerOutput):
+        if self._keep_dflash_drafts_on_device:
+            for req_id in (
+                scheduler_output.finished_req_ids
+                | (scheduler_output.preempted_req_ids or set())
+                | scheduler_output.scheduled_cached_reqs.resumed_req_ids
+            ):
+                self._resident_dflash_drafts.pop(req_id, None)
         deferred = super()._update_states(scheduler_output)
         if scheduler_output.finished_req_ids:
             # condense() rewrites block_table.np (move_row). Drain the previous
@@ -865,6 +891,7 @@ class NPUModelRunner310(NPUModelRunner):
                 )
 
     def _sample(self, logits, spec_decode_metadata):
+        self._uniform_dflash_sample = False
         trace = getattr(self, "_replayssm_trace", None)
         if trace is None or not trace.record:
             self._trace_dflash("target_sample_begin", logits_rows=logits.shape[0])
@@ -888,11 +915,16 @@ class NPUModelRunner310(NPUModelRunner):
                     self._dflash_greedy_lanes, self.input_batch.vocab_size,
                 )
                 if output is not None:
+                    self._uniform_dflash_sample = True
                     self._trace_dflash("target_sample_uniform_greedy")
+            if self._keep_dflash_drafts_on_device:
+                self._read_back_consumed_dflash_drafts(restore_cpu_mirror=output is None)
             if output is None:
                 output = super()._sample(logits, spec_decode_metadata)
             self._trace_dflash("target_sample_end")
             return output
+        if self._keep_dflash_drafts_on_device:
+            self._read_back_consumed_dflash_drafts()
         raw_logits = logits.detach().cpu().clone()
         output = super()._sample(logits, spec_decode_metadata)
         observed = output.sampled_token_ids.detach().cpu().clone()
@@ -905,7 +937,119 @@ class NPUModelRunner310(NPUModelRunner):
         trace.finish(raw_logits, output.sampled_token_ids, observed)
         return output
 
+    def _copy_draft_token_ids_to_cpu(self, scheduler_output: SchedulerOutput, zeros_only: bool = False) -> None:
+        super()._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=zeros_only)
+        if not self._keep_dflash_drafts_on_device:
+            return
+        for req_id in self._draft_token_req_ids or ():
+            self._resident_dflash_drafts.pop(req_id, None)
+        tokens = self._draft_token_ids
+        descriptor = getattr(self, "_dflash_target_graph", None)
+        if (
+            not self._uniform_dflash_sample
+            or zeros_only
+            or scheduler_output.has_structured_output_requests
+            or getattr(self, "_replayssm_trace", None) is not None
+            or descriptor is None
+            or not getattr(self.drafter, "device_handoff_enabled", False)
+            or not isinstance(tokens, torch.Tensor)
+            or tokens.shape != (self.input_batch.num_reqs, self.num_spec_tokens)
+            or not self._draft_token_req_ids
+        ):
+            return
+
+        if self._drafts_pending_readback is not None:
+            raise RuntimeError("Previous DFlash draft IDs were not validated before the copy buffer was reused")
+        # The graph output buffer can be reused before a deferred row returns
+        # to the runnable batch. Retain a device snapshot keyed by request ID.
+        # The next target can start before host validation. Guard its
+        # embedding indices even if the draft graph produced an error marker.
+        safe_tokens = tokens.to(dtype=torch.int32).clamp_min(0)
+        snapshot = _ResidentDraftBatch(safe_tokens, self._draft_token_req_ids.copy())
+        for row, req_id in enumerate(snapshot.req_ids):
+            self._resident_dflash_drafts[req_id] = snapshot, row
+        self._drafts_pending_readback = snapshot
+
+    def _read_back_consumed_dflash_drafts(self, *, restore_cpu_mirror: bool = True) -> None:
+        snapshot = self._drafts_pending_readback
+        if snapshot is not None:
+            assert self.draft_token_ids_event is not None and self.draft_token_ids_cpu is not None
+            self._trace_dflash("draft_deferred_readback_begin")
+            self.draft_token_ids_event.synchronize()
+            self._trace_dflash("draft_deferred_readback_end")
+            host_ids = self.draft_token_ids_cpu[: len(snapshot.req_ids), : self.num_spec_tokens].tolist()
+            self.drafter.validate_draft_token_ids(host_ids)
+            snapshot.host_ids = host_ids
+            self._drafts_pending_readback = None
+        if not restore_cpu_mirror:
+            self._consumed_dflash_drafts.clear()
+            return
+        # The next forward already has the actual IDs. Keep the CPU mirror
+        # consistent for sampling processors and tracing when that batch mixes
+        # requests which use the legacy path.
+        for req_id, (batch, old_row, count) in self._consumed_dflash_drafts.items():
+            assert batch.host_ids is not None
+            row = self.input_batch.req_id_to_index[req_id]
+            tokens = batch.host_ids[old_row][:count]
+            self.input_batch.spec_token_ids[row][:] = tokens
+            start = self.input_batch.num_tokens_no_spec[row]
+            self.input_batch.token_ids_cpu[row, start : start + count] = tokens
+        self._consumed_dflash_drafts.clear()
+
+    def _stage_resident_dflash_drafts(self, scheduler_output: SchedulerOutput, cu_num_tokens: np.ndarray) -> None:
+        copies: dict[int, tuple[torch.Tensor, list[int], list[int]]] = {}
+        for req_id, scheduled in scheduler_output.scheduled_spec_decode_tokens.items():
+            if not scheduled or scheduled[0] != _DEVICE_DRAFT_PLACEHOLDER:
+                continue
+            count = len(scheduled)
+            if (
+                scheduled.count(_DEVICE_DRAFT_PLACEHOLDER) != count
+                or count > self.num_spec_tokens
+                or req_id not in self._resident_dflash_drafts
+            ):
+                raise RuntimeError(f"DFlash device draft IDs missing or invalid for request {req_id}")
+            batch, old_row = self._resident_dflash_drafts.pop(req_id)
+            self._consumed_dflash_drafts[req_id] = batch, old_row, count
+            row = self.input_batch.req_id_to_index[req_id]
+            end = int(cu_num_tokens[row])
+            _, sources, destinations = copies.setdefault(id(batch), (batch.token_ids, [], []))
+            destinations.extend(range(end - count, end))
+            start = old_row * self.num_spec_tokens
+            sources.extend(range(start, start + count))
+
+        # Stable batches can reuse the positional scatter index and consume
+        # the entire device tensor without indexing individual source rows.
+        if len(copies) == 1:
+            tokens, sources, destinations = next(iter(copies.values()))
+            k = self.num_spec_tokens
+            width = k + 1
+            rows = tokens.shape[0]
+            if (
+                sources == list(range(rows * k))
+                and destinations == [row * width + lane for row in range(rows) for lane in range(1, width)]
+            ):
+                if self._dflash_draft_scatter is None:
+                    self._dflash_draft_scatter = torch.arange(
+                        self.max_num_reqs * width, dtype=torch.int64, device=self.device
+                    ).view(-1, width)[:, 1:].contiguous().flatten()
+                self.input_ids.gpu.scatter_(0, self._dflash_draft_scatter[: rows * k], tokens.flatten())
+                return
+
+        for tokens, sources, destinations in copies.values():
+            indices = torch.tensor(
+                (sources, destinations), dtype=torch.int64, pin_memory=self.pin_memory
+            ).to(self.device, non_blocking=True)
+            values = tokens.flatten().index_select(0, indices[0])
+            self.input_ids.gpu.scatter_(0, indices[1], values)
+
     def take_draft_token_ids(self):
+        snapshot = self._drafts_pending_readback if self._keep_dflash_drafts_on_device else None
+        if snapshot is not None:
+            self._trace_dflash("draft_device_slots_published", rows=len(snapshot.req_ids))
+            return DraftTokenIds(
+                snapshot.req_ids,
+                [[_DEVICE_DRAFT_PLACEHOLDER] * self.num_spec_tokens for _ in snapshot.req_ids],
+            )
         drafts = super().take_draft_token_ids()
         trace = getattr(self, "_replayssm_trace", None)
         if trace is None or trace.request_id is None:
@@ -1329,6 +1473,8 @@ class NPUModelRunner310(NPUModelRunner):
         if self.input_batch.prev_sampled_token_ids is None:
             # Normal scheduling case
             self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
+            if self._keep_dflash_drafts_on_device:
+                self._stage_resident_dflash_drafts(scheduler_output, cu_num_tokens)
             if self.enable_prompt_embeds:
                 self.inputs_embeds.copy_to_gpu(total_num_scheduled_tokens)
                 self.is_token_ids.copy_to_gpu(total_num_scheduled_tokens)

@@ -110,7 +110,7 @@ ReplaySSM align 复用已回传的采样结果写入 accepted count，省去单�
 
 用阶段 trace 核对 `target_sample_uniform_greedy` 和 `target_device_metadata_replay`。
 先对照验证输出 token、接受长度、请求补入和 prefix align 的状态更新，再关闭 trace，
-比较 Target→Draft、Draft→Target 两段以及 TPOT。第二段仍由同步 MRv1 调度器读取 draft IDs。
+比较 Target→Draft、Draft→Target 两段以及 TPOT。此 A/B 两边均由同步 MRv1 调度器读取 draft IDs。
 
 可单独测完整词表的采样路径：
 
@@ -123,6 +123,25 @@ python3 -m experimental.dflash_310p_ascendc.bench_graph_gaps \
 该探针与原 310P 拒绝采样逐位对比，覆盖每个首次拒绝位置、全部接受及 logits 并列。
 `--graph` 同时测固定形状计算入图的上限，当前服务使用同一设备张量计算的 eager 路径，
 避免再复制或常驻一份完整词表 logits。
+
+### Draft IDs 回传等待的独立 A/B
+
+在已经打开 `dflash_target_handoff` 的一侧，再单独增加
+`"dflash_device_draft_ids":true`。同步 MRv1 scheduler 先取得每条请求的候选槽位，
+真实候选按 request ID 保留在设备上。下一轮 target 输入按新的 batch 行与截断长度
+填入这些 ID。同批顺序稳定时复用设备 scatter 索引。回传与状态验证保留，等待移到
+下一轮 target 已经提交之后，CPU 采样处理随后也能看到真实 IDs。
+
+这条路径适用于无结构化输出的固定 K greedy 完整 draft 图。先验证重排、可用候选
+截断、排队后重新入批和抢占，再比较 `draft_device_slots_published`、
+`target_forward_enqueued`、`draft_deferred_readback_begin/end` 的先后及关键路径。
+这项开关默认关闭，单卡代理的时延包含设备打包开销，是否能通过调度重叠回收需在
+TP2 服务判断。
+
+```bash
+python3 -m experimental.dflash_310p_ascendc.bench_graph_gaps \
+  --suite device_draft_ids --batch 48 --k 5 --repeats 25 --output /tmp/dflash2-device-draft-ids.json
+```
 
 ## 4. 110 单卡验证记录
 
@@ -138,6 +157,10 @@ torch_npu 2.10.0.post7，vLLM-Ascend 0.30.0，代码基于 `980f6c5` 加本次�
 | 模拟卷积、LM head、TopK、边打分与 selector，B16 K1–7 | 每档换输入重放逐位一致，p50 0.161–0.221 ms |
 | KV 写入、mask 更新和 SplitFuse 同图，B2 K7 | causal SWA 和 noncausal full 各两组，含 `-1` 拒绝槽，均通过 CPU 混合容差。最大绝对误差 0.00390625 |
 | 生产捕获入口，B2 K1–7 | 使用模拟权重、原生 KV 写入和 SplitFuse，改变接受长度和 positions，并清空 KV 后重放。输出、attention 和 prepare metadata 与 eager 逐位一致，p50 0.537–0.597 ms |
+| Target 拒绝采样，B48/K5，FP16 vocab=248320 | 原生 → 固定形状 eager → graph p50 为 13.917 → 1.144 → 1.018 ms。eager 与原生逐位一致，换输入重放也一致 |
+| Target 拒绝采样，B16/K7，相同词表 | 9.430 → 0.732 → 0.518 ms，逐位一致 |
+| Target 同流回放代理，B48/K5 | 两次 Host 等待 → 同流提交，p50 0.475 → 0.156 ms。改变输入后逐位一致 |
+| Draft ID 交接代理，B48/K5 | 原有 Host 往返 0.824 ms，设备交接在行顺序稳定时 1.182 ms、改变行顺序时 1.567 ms。两条设备路径逐位一致。该代理在下一轮采样前同步验收，未模拟两段真实模型的重叠 |
 
 旧方案在 ACLGraph 捕获时走 `npu_format_cast → aclop Identity` 失败。新方案把已经按物理
 NZ 顺序排列的 FP16 数据，以对齐 DMA 写入固定地址。新 writer 首轮拒绝了连续 NCHW 源，
