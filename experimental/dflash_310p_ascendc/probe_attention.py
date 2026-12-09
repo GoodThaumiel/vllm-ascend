@@ -16,6 +16,9 @@ def run(args, report):
 
     device = torch.device("npu", args.device)
     torch.npu.set_device(args.device)
+    torch.npu.set_compile_mode(jit_compile=False)
+    if args.draft_graph_library is not None:
+        torch.ops.load_library(str(args.draft_graph_library.resolve(strict=True)))
     page_size, pages_per_row, rows = 128, 2, 2
     width, heads, kv_heads, head_dim = args.k + 1, 16, 4, 128
     pages = pages_per_row * rows
@@ -32,6 +35,14 @@ def run(args, report):
         return torch_npu.npu_format_cast(packed, ACL_FORMAT_FRACTAL_NZ)
 
     key_cache, value_cache = pack_cache(keys), pack_cache(values)
+    # Update two disjoint slots and leave the rejected lane untouched.
+    slots_cpu = torch.tensor([5, 2 * page_size + 7, -1], dtype=torch.int32)
+    slots = slots_cpu.to(device)
+    update_k, update_v = (
+        torch.randn(3, kv_heads, head_dim, generator=generator).half().to(device) for _ in range(2)
+    )
+    device_seq_lens = torch.empty(rows, dtype=torch.int32, device=device)
+    device_tables = [torch.empty((rows, pages_per_row), dtype=torch.int32, device=device) for _ in range(2)]
     query = query_cpu.to(device)
 
     def expected(lengths, block_ids, causal, window):
@@ -78,6 +89,12 @@ def run(args, report):
     outputs = {name: torch.empty_like(query) for name in layers}
 
     def forward():
+        if args.draft_graph_library is not None:
+            torch_npu._npu_reshape_and_cache(
+                key=update_k, value=update_v, key_cache=key_cache, value_cache=value_cache, slot_indices=slots
+            )
+            for metadata, table in zip(buffers, device_tables):
+                metadata.refresh_graph(device_seq_lens, table)
         for name, index in zip(layers, layer_to_index):
             buffers[index].forward(
                 query,
@@ -93,8 +110,17 @@ def run(args, report):
     for lengths, block_ids in (([width + 4, 139], [[0, 1], [2, 3]]), ([142, 44], [[3, 2], [1, 0]])):
         tables = [block_ids, block_ids[::-1]]
         assert len(group_ids) == len(tables)
-        for metadata, table in zip(buffers, tables):
-            metadata.refresh(torch.tensor(lengths, dtype=torch.int32), torch.tensor(table, dtype=torch.int32))
+        if args.draft_graph_library is not None:
+            device_seq_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
+            for dest, table in zip(device_tables, tables):
+                dest.copy_(torch.tensor(table, dtype=torch.int32))
+            update_k.add_(1)
+            update_v.sub_(1)
+            for tensor, source in ((keys, update_k), (values, update_v)):
+                tensor.flatten(0, 1).index_copy_(0, slots_cpu[:2].long(), source[:2].cpu())
+        else:
+            for metadata, table in zip(buffers, tables):
+                metadata.refresh(torch.tensor(lengths, dtype=torch.int32), torch.tensor(table, dtype=torch.int32))
         if args.stage == "graph":
             if graph is None:
                 forward()
@@ -127,6 +153,7 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--k", type=int, choices=range(1, 8), default=7)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--draft-graph-library", type=Path, help="Capture KV stores and NZ mask refresh with SplitFuse")
     args = parser.parse_args()
     report = {"stage": args.stage, "device": args.device, "k": args.k, "cases": []}
     try:

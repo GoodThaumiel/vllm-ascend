@@ -2080,6 +2080,38 @@ class NPUModelRunner(GPUModelRunner):
             common_attn_metadata = spec_decode_common_attn_metadata
             sampled_token_ids = valid_sampled_token_ids
 
+            can_propose_full = getattr(self.drafter, "can_propose_full_draft", None)
+            if can_propose_full is not None and can_propose_full(target_model_batch_desc) and not draft_context_only:
+                k = self.num_spec_tokens
+                rows = common_attn_metadata.num_reqs
+                count = rows * (k + 1)
+                if (
+                    not isinstance(sampled_token_ids, torch.Tensor)
+                    or sampled_token_ids.shape != (rows, k + 1)
+                    or self.num_discarded_requests
+                    or spec_decode_metadata is None
+                    or any(n != k for n in spec_decode_metadata.num_draft_tokens)
+                ):
+                    raise RuntimeError("310P DFlash draft FULL requires complete, uniformly sampled rows")
+                context_hidden = (
+                    torch.cat([h[:count] for h in aux_hidden_states], dim=-1)
+                    if self.use_aux_hidden_state_outputs
+                    else hidden_states[:count]
+                )
+                return self.drafter._propose(
+                    num_speculative_tokens=k,
+                    target_token_ids=self.input_ids.gpu[:count],
+                    target_positions=self._get_positions(count),
+                    target_hidden_states=context_hidden,
+                    next_token_ids=None,
+                    token_indices_to_sample=None,
+                    common_attn_metadata=common_attn_metadata,
+                    target_model_batch_desc=target_model_batch_desc,
+                    sampling_metadata=sampling_metadata,
+                    scheduler_output=scheduler_output,
+                    sampled_token_ids_gpu=sampled_token_ids,
+                )
+
             if self.vllm_config.speculative_config.disable_padded_drafter_batch:
                 # When padded-batch is disabled, the sampled_token_ids should be
                 # the cpu-side list[list[int]] of valid sampled tokens for each
@@ -2277,6 +2309,9 @@ class NPUModelRunner(GPUModelRunner):
         out = super().take_draft_token_ids()
         if out is None:
             return None
+        validate_drafts = getattr(self.drafter, "validate_draft_token_ids", None)
+        if validate_drafts is not None:
+            validate_drafts(out.draft_token_ids)
         dynamic_spec = getattr(self.drafter, "dynamic_spec", None)
         if dynamic_spec is None:
             return out
@@ -2939,7 +2974,9 @@ class NPUModelRunner(GPUModelRunner):
 
         output_spec_token_ids = None
         use_padded_batch = False
-        early_pp_padded_drafter = False
+        early_padded_drafter = False
+        sampled_tokens_host = None
+        sampled_tokens_event = None
         if self.speculative_config:
             use_padded_batch = (
                 self.speculative_config.use_eagle()
@@ -2947,16 +2984,41 @@ class NPUModelRunner(GPUModelRunner):
                 or self.speculative_config.uses_extract_hidden_states()
                 or self.speculative_config.use_ngram_gpu()
             ) and not self.speculative_config.disable_padded_drafter_batch
-            early_pp_padded_drafter = (
-                use_pp_spec_decode
-                and not self.use_async_scheduling
-                and use_padded_batch
+            early_device_draft = (
+                getattr(self.drafter, "device_handoff_enabled", False)
+                and getattr(self, "_dflash_target_graph", None) == batch_desc
+                and batch_desc is not None
+                and input_fits_in_drafter
+                and grammar_output is None
+                and spec_decode_metadata is not None
+                and self.num_discarded_requests == 0
+                and self.input_batch.sampling_metadata.all_greedy
+                and sampler_output.logprobs_tensors is None
             )
-            if early_pp_padded_drafter:
+            early_padded_drafter = (
+                (use_pp_spec_decode or early_device_draft) and not self.use_async_scheduling and use_padded_batch
+            )
+            if early_padded_drafter:
+                if early_device_draft:
+                    sampled = sampler_output.sampled_token_ids
+                    sampled_tokens_host = torch.empty(sampled.shape, dtype=sampled.dtype, pin_memory=True)
+                    output_stream = self.draft_token_ids_copy_stream
+                    assert output_stream is not None
+                    output_stream.wait_stream(torch.npu.current_stream())
+                    with torch.npu.stream(output_stream):
+                        sampled_tokens_host.copy_(sampled, non_blocking=True)
+                        sampled_tokens_event = torch.npu.Event()
+                        sampled_tokens_event.record()
                 self._draft_token_ids = None
                 self._draft_token_req_ids = None
                 with record_function_or_nullcontext("draft_token"):
                     propose_draft_token_ids(sampler_output.sampled_token_ids)
+
+        bookkeeping_output = sampler_output
+        if sampled_tokens_event is not None:
+            sampled_tokens_event.synchronize()
+            assert sampled_tokens_host is not None
+            bookkeeping_output = SamplerOutput(sampled_tokens_host, None)
 
         (
             num_nans_in_logits,
@@ -2969,7 +3031,7 @@ class NPUModelRunner(GPUModelRunner):
             invalid_req_indices,
         ) = self._bookkeeping_sync(
             scheduler_output,
-            sampler_output,
+            bookkeeping_output,
             logits,
             hidden_states,
             scheduler_output.total_num_scheduled_tokens,
@@ -2978,10 +3040,10 @@ class NPUModelRunner(GPUModelRunner):
 
         with record_function_or_nullcontext("draft_token"):
             if self.speculative_config:
-                if not early_pp_padded_drafter:
+                if not early_padded_drafter:
                     self._draft_token_ids = None
                     self._draft_token_req_ids = None
-                if use_padded_batch and not early_pp_padded_drafter:
+                if use_padded_batch and not early_padded_drafter:
                     # EAGLE speculative decoding can use the GPU sampled tokens
                     # as inputs, and does not need to wait for bookkeeping to finish.
                     propose_draft_token_ids(sampler_output.sampled_token_ids)

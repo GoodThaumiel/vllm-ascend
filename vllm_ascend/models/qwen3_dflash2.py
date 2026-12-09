@@ -20,6 +20,8 @@ from vllm.model_executor.models.qwen3_dflash import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 
+from vllm_ascend._310p.dflash_config import DFLASH_MRV1_LOADING
+from vllm_ascend._310p.dflash_handoff import grouped_draft_conv, score_selector_edges
 from vllm_ascend.models.qwen3_dspark import align_draft_weights
 from vllm_ascend.utils import get_rotation_path
 
@@ -61,6 +63,7 @@ class DFlashGroupedConv(nn.Module):
         if hidden_size % group_size:
             raise ValueError(f"conv_group_size={group_size} must divide hidden_size={hidden_size}.")
         self.block_size = block_size
+        self.fixed_310p = DFLASH_MRV1_LOADING.get()
         self.taps = taps
         self.group_size = group_size
         self.num_groups = hidden_size // group_size
@@ -79,6 +82,8 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
+        if self.fixed_310p:
+            return grouped_draft_conv(hidden_states, delta, self.base_kernel[side], self.block_size)
         return _grouped_conv(
             hidden_states,
             delta,
@@ -188,6 +193,7 @@ class CandidateSelector(nn.Module):
     ) -> None:
         super().__init__()
         self.top_k = top_k
+        self.fixed_310p = DFLASH_MRV1_LOADING.get()
         self.predecessor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False)
         self.successor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False)
         self.hidden_projection = ReplicatedLinear(
@@ -215,6 +221,11 @@ class CandidateSelector(nn.Module):
         torch._check(hidden_states.shape[1] == candidate_ids.shape[1])
         hidden = self.hidden_projection(hidden_states.flatten(0, 1))
         hidden = hidden.view(*hidden_states.shape[:-1], -1)
+        if self.fixed_310p:
+            return score_selector_edges(
+                self.predecessor_codebook, self.successor_codebook,
+                candidate_ids, unary_logits, hidden, anchor_token_ids,
+            )
         return _score_edges(
             self.predecessor_codebook,
             self.successor_codebook,
@@ -294,7 +305,12 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         logits = self.lm_head.quant_method.apply(self.lm_head, hidden_states, bias=None)
         num_pad = self.lm_head.shard_indices.num_org_vocab_padding
         if num_pad > 0:
-            logits[..., -num_pad:] = -float("inf")
+            if selector.fixed_310p:
+                if logits.shape[-1] - num_pad < selector.top_k:
+                    raise ValueError("310P DFlash2 requires at least selector_top_k real tokens per TP shard")
+                logits = logits[..., :-num_pad].contiguous()
+            else:
+                logits[..., -num_pad:] = -float("inf")
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 

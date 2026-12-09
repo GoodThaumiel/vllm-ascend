@@ -60,12 +60,12 @@ def get_spec_decode_method(method, vllm_config, device, runner):
             return AscendMultiKVCacheGroupMTPProposer(vllm_config, device, runner)
         return AscendEagleProposer(vllm_config, device, runner)
     elif method == "dflash":
-        if is_dflash2_draft(vllm_config.speculative_config):
-            return AscendDflash2Proposer(vllm_config, device, runner)
         if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
             from vllm_ascend._310p.spec_decode.dflash_proposer_310 import AscendDFlashProposer310
 
             return AscendDFlashProposer310(vllm_config, device, runner)
+        if is_dflash2_draft(vllm_config.speculative_config):
+            return AscendDflash2Proposer(vllm_config, device, runner)
         return AscendDflashProposer(vllm_config, device, runner)
     elif method == "draft_model":
         return AscendDraftModelProposer(vllm_config, device, runner)

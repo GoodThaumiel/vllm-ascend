@@ -45,35 +45,30 @@ def precompute_and_store_context_kv(
     all_k = all_kv[0]  # [L, num_ctx, nkv, hd], contiguous
     all_v = all_kv[1]  # [L, num_ctx, nkv, hd], contiguous
 
-    # --- Per-layer RMSNorm K (3D: [num_ctx, nkv, hd] per layer) ---
-    all_k_normed = torch.empty_like(all_k)
-    for i in range(L):
-        k_norm_layer = self.layers[i].self_attn.k_norm
-        all_k_normed[i] = k_norm_layer(all_k[i])
-
-    # --- Fused RoPE across all layers ---
-    # View as [L * num_ctx, kv] so RoPE sees one big batch (no copy).
-    # In-place RoPE: pass K as the "query" arg with key=None.
+    # Per-layer K normalization and RoPE avoid strided slice assignment while
+    # recording a 310P draft graph.
     rotary = self.layers[0].self_attn.rotary_emb
     if getattr(rotary, "dflash_310p", False):
-        # Apply draft frequencies per layer. Query graph tables are independent
-        # of the potentially much larger context extent.
+        rotated = []
         for i in range(L):
-            key = all_k_normed[i].view(num_ctx, kv)
+            key = self.layers[i].self_attn.k_norm(all_k[i]).view(num_ctx, kv)
             key_rot, _ = rotary(context_positions, key, key)
-            all_k_normed[i].copy_(key_rot.view_as(all_k_normed[i]))
-        all_k_flat = all_k_normed.view(L * num_ctx, kv)
+            rotated.append(key_rot.view(num_ctx, nkv, hd))
+        all_k_final = torch.stack(rotated)
     else:
+        all_k_normed = torch.empty_like(all_k)
+        for i in range(L):
+            all_k_normed[i] = self.layers[i].self_attn.k_norm(all_k[i])
         all_k_flat = all_k_normed.view(L * num_ctx, kv)
         positions_repeated = context_positions.repeat(L)
         tmpv = all_k_flat.clone()
         rotary(positions_repeated, all_k_flat, tmpv)
+        all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
 
     if context_slot_mapping is None:
         return
 
     # --- Per-layer cache insert ---
-    all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
     per_layer = isinstance(context_slot_mapping, (list, tuple))
     for i in range(L):
         slot_mapping = context_slot_mapping[i] if per_layer else context_slot_mapping

@@ -66,7 +66,6 @@ def _patched_get_v1_model_runner_unsupported_features(self) -> list[str]:
         and spec.method == "dflash"
         and 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS
         and self.parallel_config.tensor_parallel_size == 2
-        and not self._is_dflash2_draft()
         and get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY)
     ):
         unsupported.remove(mixed_dflash)

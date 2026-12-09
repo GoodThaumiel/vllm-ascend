@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed-K MRv1 DFlash for 310P. Decode graphs own draft forward only."""
+"""Fixed-K MRv1 DFlash and DFlash2 for 310P."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,14 +25,17 @@ from vllm_ascend._310p.dflash_config import (
     usable_decode_sizes,
     validate_packed_context,
 )
+from vllm_ascend._310p.dflash_handoff import accepted_draft_anchor, compact_draft_pages, greedy_selector_tokens
 from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 from vllm_ascend.ascend_forward_context import set_ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendMetadata
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+from vllm_ascend.spec_decode.dflash2_proposer import is_dflash2_draft
 from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
 
 QUERY_FIELDS = 6
 REQUEST_INFO = 5
+INVALID_DRAFT_TOKEN = -2
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,18 @@ class DraftKVGroup:
     null_pages: int
     window: int | None
     causal: bool
+
+
+@dataclass
+class FullDraftInputs:
+    offsets: torch.Tensor
+    positions: torch.Tensor
+    sampled: torch.Tensor
+    tables: torch.Tensor
+    page_columns: torch.Tensor
+    hidden: torch.Tensor
+    query: torch.Tensor
+    context: torch.Tensor
 
 
 class DFlashRotary310(nn.Module):
@@ -118,10 +133,31 @@ class AscendDFlashProposer310(AscendDflashProposer):
         ):
             raise ValueError("310P DFlash L2 requires text FP16, K=1–7, greedy, TP2 and MRv1; see LEVEL2.md")
         self.query_width = self.num_speculative_tokens + 1
+        self.use_dflash2_selector = is_dflash2_draft(spec)
+        self.device_handoff_enabled = self.use_dflash2_selector or (
+            vllm_config.additional_config or {}
+        ).get("dflash_device_handoff", False)
+        if self.use_dflash2_selector:
+            self.selector_top_k = int(spec.draft_model_config.hf_config.dflash_config["selector_top_k"])
+        self._full_draft_buffers: dict[int, FullDraftInputs] = {}
+        self._full_draft_hidden = None
+        self._capture_full_draft = False
         self._groups: tuple[DraftKVGroup, ...] = ()
         self._batch_buffers = {}
         self._rope = None
         self._draft_route_logged = set()
+        self._selector_route_logged = set()
+
+    def can_propose_full_draft(self, batch_desc):
+        return (
+            self.device_handoff_enabled
+            and batch_desc is not None
+            and getattr(self.runner, "_dflash_target_graph", None) == batch_desc
+        )
+
+    def validate_draft_token_ids(self, drafts):
+        if self.device_handoff_enabled and any(ids and ids[0] == INVALID_DRAFT_TOKEN for ids in drafts):
+            raise RuntimeError("310P DFlash draft graph rejected invalid KV metadata")
 
     def _get_model(self):
         token = DFLASH_MRV1_LOADING.set(True)
@@ -129,6 +165,13 @@ class AscendDFlashProposer310(AscendDflashProposer):
             return super()._get_model()
         finally:
             DFLASH_MRV1_LOADING.reset(token)
+
+    def _maybe_share_lm_head(self, model):
+        if self.use_dflash2_selector:
+            if getattr(self.model, "draft_id_to_target_id", None) is not None:
+                raise ValueError("310P DFlash2 requires the full target vocabulary")
+            self.model.has_own_lm_head = False
+        super()._maybe_share_lm_head(model)
 
     def load_model(self, model):
         super().load_model(model)
@@ -188,6 +231,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
                     f"310P DFlash FULL_DECODE_ONLY needs a usable capture size divisible by {self.query_width}"
                 )
             logger.info("310P DFlash exact capture token sizes: %s", sorted(sizes))
+            if self.device_handoff_enabled:
+                hidden_size = core.fc.input_size if core.use_aux_hidden_state else self.hidden_size
+                self._full_draft_hidden = torch.zeros((max(sizes), hidden_size), dtype=self.dtype, device=self.device)
         if not operators_registered("dflash_310p", "prepare_"):
             root = Path(__file__).resolve().parents[3]
             library = load_operator_library(
@@ -198,6 +244,8 @@ class AscendDFlashProposer310(AscendDflashProposer):
             )
             if library is None:
                 raise FileNotFoundError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
+        if self.device_handoff_enabled and self.use_cuda_graph and not operators_registered("dflash_310p", "mask_copy_"):
+            raise RuntimeError("Rebuild the 310P DFlash operator bundle with the graph mask writer")
         self._context_capacity = (self.max_num_tokens + 7) // 8 * 8
         self._positions_in = torch.empty(self._context_capacity, dtype=torch.int32, device=self.device)
         self._context_out = torch.empty(
@@ -241,6 +289,79 @@ class AscendDFlashProposer310(AscendDflashProposer):
             )
             self._batch_buffers[rows] = caches, metadata_by_layer, rope_tables
         return self._batch_buffers[rows]
+
+    def _full_inputs(self, rows):
+        if rows not in self._full_draft_buffers:
+            count = rows * self.query_width
+            aligned = (count + 7) // 8 * 8
+            table_width = max(group.table_width for group in self._groups)
+            assert self._full_draft_hidden is not None
+            options = dict(dtype=torch.int32, device=self.device)
+            self._full_draft_buffers[rows] = FullDraftInputs(
+                offsets=torch.arange(rows + 1, **options) * self.query_width,
+                positions=torch.zeros(aligned, **options),
+                sampled=torch.full((rows, self.query_width), -1, **options),
+                tables=torch.empty((len(self._groups), rows, table_width), **options),
+                page_columns=torch.arange(table_width, **options),
+                hidden=self._full_draft_hidden[:count],
+                query=torch.empty((len(self._groups), rows, QUERY_FIELDS, DFLASH_QUERY_DMA_LANES), **options),
+                context=torch.empty((len(self._groups), 2, aligned), **options),
+            )
+        return self._full_draft_buffers[rows]
+
+    def _upload_full_tables(self, inputs, tables):
+        width = inputs.tables.shape[-1]
+        host = torch.stack([torch.nn.functional.pad(table, (0, width - table.shape[1]), value=-1) for table in tables])
+        inputs.tables.copy_(host.pin_memory(), non_blocking=True)
+
+    def _prepare_full_draft(self, num_input_tokens):
+        rows = num_input_tokens // self.query_width
+        inputs = self._full_inputs(rows)
+        anchors, rejected = accepted_draft_anchor(inputs.sampled, self.runner.input_batch.vocab_size)
+        zero = torch.zeros_like(anchors)
+        requests = torch.stack((
+            inputs.offsets[:-1], inputs.offsets[1:], rejected, anchors, zero, zero, zero, zero,
+        ), dim=1)
+        torch.ops.dflash_310p.prepare_(
+            requests, inputs.positions, inputs.tables, self._group_info, inputs.query, inputs.context,
+            self.num_speculative_tokens, self.max_model_len, self.parallel_drafting_token_id, False,
+        )
+        self.input_ids[:num_input_tokens].copy_(pack_query_lanes(inputs.query[0, :, 0], self.query_width))
+        self.positions[:num_input_tokens].copy_(pack_query_lanes(inputs.query[0, :, 1], self.query_width))
+
+        caches, _, rope_tables = self._buffers(rows)
+        invalid = (inputs.query[:, :, REQUEST_INFO, 3] != 0).any(dim=0)
+        packed_groups = []
+        for index, (group, metadata) in enumerate(zip(self._groups, caches)):
+            lengths = inputs.query[index, :, REQUEST_INFO, 2].contiguous()
+            table = inputs.tables[index, :, :group.table_width]
+            lengths, table, bad_page = compact_draft_pages(
+                lengths, table, inputs.page_columns[:group.table_width], self.query_width,
+                group.page_size, group.window, group.null_pages, group.page_count,
+            )
+            invalid = invalid | bad_page
+            packed_groups.append((metadata, lengths, table))
+
+        # Null pages are readable. Guard every store and use a safe null query
+        # length on malformed rows, then report the error with the draft IDs.
+        invalid_lanes = invalid[:, None].expand(-1, self.query_width).reshape(-1)
+        for index, (metadata, lengths, table) in enumerate(packed_groups):
+            slots = pack_query_lanes(inputs.query[index, :, 2], self.query_width)
+            metadata.slot_mapping.copy_(torch.where(invalid_lanes, -1, slots))
+            metadata.dflash_splitfuse.refresh_graph(
+                torch.where(invalid, self.query_width, lengths),
+                torch.where(invalid[:, None], 0, table),
+            )
+        context_slots = [
+            torch.where(invalid_lanes, -1, inputs.context[index, 1, :num_input_tokens])
+            for index in self._layer_group_indices
+        ]
+        context = self.model.combine_hidden_states(inputs.hidden)
+        self.model.precompute_and_store_context_kv(context, inputs.context[0, 0, :num_input_tokens], context_slots)
+        for target, source in zip(rope_tables, self._rope.tables(self.positions[:num_input_tokens], self.dtype)):
+            target.copy_(source)
+        self._rope.query_tables = rope_tables
+        return invalid
 
     def _host_tables(self, rows):
         tables = []
@@ -375,13 +496,32 @@ class AscendDFlashProposer310(AscendDflashProposer):
         )
 
     def _run_merged_draft(self, num_input_tokens):
-        return self.model(
+        invalid = self._prepare_full_draft(num_input_tokens) if self._capture_full_draft else None
+        hidden = self.model(
             input_ids=self.input_ids[:num_input_tokens],
             positions=self.positions[:num_input_tokens],
             inputs_embeds=None,
         )
+        if not self.device_handoff_enabled:
+            return hidden
+        # The input kernel uses from_anchor=False, so every live request samples
+        # lanes 1..K. Keep this gather and the LM head in the backbone graph.
+        rows = num_input_tokens // self.query_width
+        sampled_hidden = hidden.reshape(rows, self.query_width, -1)[:, 1:].contiguous()
+        if not self.use_dflash2_selector:
+            tokens, _ = self.compute_draft_token_ids(sampled_hidden.flatten(0, 1), None)
+            tokens = tokens.reshape(rows, self.num_speculative_tokens)
+        else:
+            candidates, unary = self.model.compute_candidates(sampled_hidden.flatten(0, 1))
+            candidates = candidates.view(rows, self.num_speculative_tokens, self.selector_top_k)
+            anchors = self.input_ids[:num_input_tokens].view(rows, self.query_width)[:, 0].contiguous()
+            scores = self.model.model.candidate_selector.forward(
+                candidates, unary.view_as(candidates), sampled_hidden, anchors,
+            )
+            tokens = greedy_selector_tokens(candidates, scores)
+        return tokens if invalid is None else torch.where(invalid[:, None], INVALID_DRAFT_TOKEN, tokens)
 
-    def _forward(self, rows, mode, descriptor=None, *, is_profile=False):
+    def _forward(self, rows, mode, descriptor=None, *, is_profile=False, full_draft=False):
         metadata, rope_tables = (None, None)
         if self._groups:
             _, metadata, rope_tables = self._buffers(rows)
@@ -396,10 +536,12 @@ class AscendDFlashProposer310(AscendDflashProposer):
             in_profile_run=is_profile,
             skip_compiled=True,
         ):
-            self._rope.query_tables = rope_tables
+            self._rope.query_tables = None if full_draft else rope_tables
+            self._capture_full_draft = full_draft
             try:
                 return self._runnable(rows * self.query_width)
             finally:
+                self._capture_full_draft = False
                 self._rope.query_tables = None
 
     def _propose(
@@ -433,43 +575,66 @@ class AscendDFlashProposer310(AscendDflashProposer):
         rows = common_attn_metadata.num_reqs
         count = target_token_ids.numel()
         self.runner._trace_dflash("draft_begin", rows=rows, context_tokens=count)
-        # Do not update graph-retained storage until the previous replay has completed.
-        if self.use_cuda_graph:
-            self.runner._trace_dflash("draft_prior_stream_wait_begin")
-            torch.npu.current_stream().synchronize()
-            self.runner._trace_dflash("draft_prior_stream_wait_end")
-        tables = self._host_tables(rows)
-        prepared = self._prepare(
-            common_attn_metadata, target_positions, next_token_ids, num_rejected_tokens_gpu, tables
-        )
-        context_positions = self._context_out[0, 0, :count]
-        context_slots = [self._context_out[index, 1, :count] for index in self._layer_group_indices]
-        self.runner._trace_dflash("draft_context_kv_begin")
-        self._store_context(target_hidden_states, context_positions, context_slots)
-        self.runner._trace_dflash("draft_context_kv_enqueued")
-        self.runner._trace_dflash("draft_stage_begin")
-        self._stage(prepared, tables)
-        self.runner._trace_dflash("draft_stage_enqueued")
         descriptor = getattr(self.runner, "_dflash_target_graph", None)
         mode = CUDAGraphMode.FULL if descriptor is not None else CUDAGraphMode.NONE
-        if mode == CUDAGraphMode.FULL:
-            if (
-                descriptor != target_model_batch_desc
-                or descriptor.num_tokens != rows * self.query_width
-                or not isinstance(self._runnable, ACLGraphWrapper)
-                or descriptor not in self._runnable.concrete_aclgraph_entries
-            ):
-                raise RuntimeError(f"Missing matching 310P DFlash draft graph for {descriptor}")
+        if mode == CUDAGraphMode.FULL and (
+            descriptor != target_model_batch_desc
+            or descriptor.num_tokens != rows * self.query_width
+            or not isinstance(self._runnable, ACLGraphWrapper)
+            or descriptor not in self._runnable.concrete_aclgraph_entries
+        ):
+            raise RuntimeError(f"Missing matching 310P DFlash draft graph for {descriptor}")
+        full_draft = mode == CUDAGraphMode.FULL and self.device_handoff_enabled
+        if full_draft and "sampled_token_ids_gpu" not in kwargs:
+            raise RuntimeError("310P DFlash full draft graph requires uniform padded sampled token IDs")
+        tables = self._host_tables(rows)
+        prepared = None
+        if full_draft:
+            if count != rows * self.query_width:
+                raise RuntimeError("Full 310P DFlash draft graph expects uniform target decode")
+            inputs = self._full_inputs(rows)
+            positions = target_positions[0] if target_positions.ndim == 2 else target_positions
+            inputs.positions[:count].copy_(positions)
+            inputs.hidden.copy_(target_hidden_states)
+            inputs.sampled.copy_(kwargs["sampled_token_ids_gpu"])
+            self._upload_full_tables(inputs, tables)
+        else:
+            if self.use_cuda_graph:
+                self.runner._trace_dflash("draft_prior_stream_wait_begin")
+                torch.npu.current_stream().synchronize()
+                self.runner._trace_dflash("draft_prior_stream_wait_end")
+            prepared = self._prepare(
+                common_attn_metadata, target_positions, next_token_ids, num_rejected_tokens_gpu, tables
+            )
+            context_positions = self._context_out[0, 0, :count]
+            context_slots = [self._context_out[index, 1, :count] for index in self._layer_group_indices]
+            self.runner._trace_dflash("draft_context_kv_begin")
+            self._store_context(target_hidden_states, context_positions, context_slots)
+            self.runner._trace_dflash("draft_context_kv_enqueued")
+            self.runner._trace_dflash("draft_stage_begin")
+            self._stage(prepared, tables)
+            self.runner._trace_dflash("draft_stage_enqueued")
         self.runner._trace_dflash("draft_forward_begin", mode=mode.name, tokens=rows * self.query_width)
-        hidden = self._forward(rows, mode, descriptor)
+        hidden = self._forward(rows, mode, descriptor, full_draft=full_draft)
         self.runner._trace_dflash("draft_forward_enqueued")
         if mode == CUDAGraphMode.FULL and rows not in self._draft_route_logged:
             self._draft_route_logged.add(rows)
             logger.info(
-                "310P DFlash graph replay component=draft rank=%d tokens=%d",
+                "310P DFlash graph replay component=draft rank=%d tokens=%d full_draft=%s",
                 get_tensor_model_parallel_rank(),
                 rows * self.query_width,
+                full_draft,
             )
+        if self.device_handoff_enabled:
+            if mode == CUDAGraphMode.FULL and self.use_dflash2_selector and rows not in self._selector_route_logged:
+                self._selector_route_logged.add(rows)
+                logger.info(
+                    "310P DFlash2 graph replay component=selector rank=%d tokens=%d",
+                    get_tensor_model_parallel_rank(),
+                    rows * self.query_width,
+                )
+            return hidden
+        assert prepared is not None
         indices = pack_query_lanes(prepared[0, :, 3], self.num_speculative_tokens).to(self.device)
         self.runner._trace_dflash("draft_sample_begin")
         draft_ids, _ = self.compute_draft_token_ids(hidden.index_select(0, indices), None)
@@ -496,7 +661,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
             tables = []
             for index, group in enumerate(self._groups):
                 first_pages = torch.arange(group.null_pages, group.null_pages + rows, dtype=torch.int32)
-                if group.page_count < group.null_pages + rows or group.page_size < self.query_width:
+                if group.page_count < group.null_pages + rows or group.page_size < self.query_width + int(self.device_handoff_enabled):
                     raise ValueError("310P DFlash graph dummy rows do not fit in allocated draft cache")
                 table = torch.zeros((rows, group.table_width), dtype=torch.int32)
                 table[:, 0] = first_pages
@@ -512,8 +677,20 @@ class AscendDFlashProposer310(AscendDflashProposer):
                     self._dflash_hidden_states[:count],
                     self._context_positions_buffer[:count],
                 )
-        hidden_states = self._forward(rows, aclgraph_runtime_mode, batch_descriptor, is_profile=is_profile)
-        dummy_compute_logits(hidden_states)
+        full_draft = self.device_handoff_enabled and aclgraph_runtime_mode == CUDAGraphMode.FULL
+        if full_draft:
+            inputs = self._full_inputs(rows)
+            inputs.positions[:rows * self.query_width].copy_(query_lanes.repeat(rows))
+            inputs.sampled.fill_(-1)
+            inputs.sampled[:, 0].zero_()
+            # The accepted context lane occupies slot zero within each page.
+            # Query positions start at one and remain inside the same page.
+            self._upload_full_tables(inputs, tables)
+        hidden_states = self._forward(
+            rows, aclgraph_runtime_mode, batch_descriptor, is_profile=is_profile, full_draft=full_draft
+        )
+        if not self.device_handoff_enabled:
+            dummy_compute_logits(hidden_states)
         if aclgraph_runtime_mode == CUDAGraphMode.FULL:
             logger.info(
                 "310P DFlash graph ready component=draft rank=%d tokens=%d",

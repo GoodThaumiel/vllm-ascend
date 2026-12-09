@@ -2,12 +2,14 @@
 #include <ATen/ATen.h>
 #include <acl/acl.h>
 #include <torch/library.h>
+#include <torch_npu/csrc/aten/CustomFunctions.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <limits>
 
 #include "../layout.h"
+#include "aclrtlaunch_dflash_310p_mask_copy.h"
 #include "aclrtlaunch_dflash_310p_prepare.h"
 
 namespace dflash310 {
@@ -60,18 +62,51 @@ void prepare(const at::Tensor& requests, const at::Tensor& positions, const at::
   TORCH_CHECK(result == ACL_SUCCESS, "310P DFlash prepare launch failed: ", result);
 }
 
+void check_mask_copy(const at::Tensor& src, const at::Tensor& dst, int64_t cores) {
+  TORCH_CHECK(src.device() == dst.device() && src.scalar_type() == at::kHalf &&
+                  dst.scalar_type() == at::kHalf && src.sizes() == dst.sizes() &&
+                  src.is_contiguous() && dst.is_contiguous() && src.dim() == 4 &&
+                  src.size(0) == 1 && src.size(3) == 16 && src.size(2) % 16 == 0 &&
+                  src.numel() > 0 && src.numel() <= std::numeric_limits<int32_t>::max() &&
+                  cores > 0 && cores <= 8,
+              "Expected contiguous FP16 masks [1, columns/16, padded_queries, 16]");
+}
+
+void mask_copy(const at::Tensor& src, const at::Tensor& dst, int64_t cores) {
+  check_mask_copy(src, dst, cores);
+  using at_npu::native::custom_ops::get_npu_format;
+  TORCH_CHECK(src.device().type() == c10::DeviceType::PrivateUse1 && !src.is_alias_of(dst) &&
+                  src.storage_offset() == 0 && dst.storage_offset() == 0 &&
+                  (get_npu_format(src) == ACL_FORMAT_ND || get_npu_format(src) == ACL_FORMAT_NCHW) &&
+                  get_npu_format(dst) == ACL_FORMAT_FRACTAL_NZ &&
+                  reinterpret_cast<uintptr_t>(src.data_ptr()) % 32 == 0 &&
+                  reinterpret_cast<uintptr_t>(dst.data_ptr()) % 32 == 0,
+              "Expected disjoint, aligned ND input and FRACTAL_NZ destination. Formats: ",
+              get_npu_format(src), ", ", get_npu_format(dst));
+  // Each logically [padded_queries, 16] matrix occupies exactly one N tile.
+  // Its NZ bytes are in the same order as those of the prepacked ND matrix.
+  const c10_npu::OptionalNPUGuard guard(src.device());
+  const auto result = aclrtlaunch_dflash_310p_mask_copy(
+      static_cast<uint32_t>(cores), c10_npu::getCurrentNPUStream().stream(),
+      src.data_ptr(), dst.data_ptr(), static_cast<uint32_t>(src.numel() / 16));
+  TORCH_CHECK(result == ACL_SUCCESS, "DFlash mask copy launch failed: ", result);
+}
+
 }  // namespace
 }  // namespace dflash310
 
 TORCH_LIBRARY(dflash_310p, m) {
+  m.def("mask_copy_(Tensor src, Tensor(a!) dst, int cores) -> ()");
   m.def("prepare_(Tensor requests, Tensor positions, Tensor block_tables, Tensor group_info, "
         "Tensor(a!) query, Tensor(b!) context, int spec, int max_model_len, int mask_id, bool from_anchor) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(dflash_310p, PrivateUse1, m) {
+  m.impl("mask_copy_", &dflash310::mask_copy);
   m.impl("prepare_", &dflash310::prepare);
 }
 
 TORCH_LIBRARY_IMPL(dflash_310p, Meta, m) {
+  m.impl("mask_copy_", &dflash310::check_mask_copy);
   m.impl("prepare_", &dflash310::check_layout);
 }

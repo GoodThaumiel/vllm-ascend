@@ -26,7 +26,7 @@ if(NOT ASCENDC_CMAKE_DIR)
 endif()
 include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
 
-ascendc_library(dflash_310p_kernel SHARED kernels/prepare.cpp)
+ascendc_library(dflash_310p_kernel SHARED kernels/prepare.cpp kernels/mask_copy.cpp)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(

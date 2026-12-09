@@ -1,0 +1,112 @@
+# 310P DFlash2 MRv1 整段 Draft 图
+
+## 运行范围
+
+Qwen3.6-35B-A3B W8A8、匹配的 DFlash2 checkpoint、Ascend310P3 TP2、CANN 9.2.1。
+DFlash2 checkpoint 的架构应为 `DFlash2DraftModel`，与普通 DFlash 权重分别验收。
+K=1–7 使用按 `K+1` 配置的精确 decode 图档。ReplaySSM 与 prefix cache 的服务组合沿用
+K=5、`--mamba-cache-mode align`。其余 K 的验证使用 Mamba `none`。
+3.6k/400 压测始终使用同一请求文件、相同显存预算和固定 seed。
+
+均匀 decode 的 draft 图从设备采样结果开始，包含 accepted count 与 anchor、prepare、
+逐组 block table 裁剪、NZ mask、context 投影和 KV 写入、query RoPE、DFlash2 backbone、
+LM head、跨 TP 候选聚合、selector 和最终 draft IDs。图外边界是 target 采样结果和调度器
+拥有的 page table 上传。Prefill、mixed batch、超出 draft 长度和 context-only 路径沿用
+各自的 eager 入口。MRv1 CPU 调度仍读取 draft IDs 并负责请求与 cache 生命周期。
+
+## 1. 构建和单卡核验
+
+在已安装 0.30.0 的 310P 镜像内使用一个新的构建目录。CANN 9.2.1 的 CMake 内核
+preprocess 可能在复用构建目录时重新链接已处理过的对象并报 `unknown file type`。
+
+```bash
+cd /vllm-workspace/vllm-ascend
+cann=/usr/local/Ascend/cann-9.2.1
+set +o pipefail
+source "$cann/set_env.sh"
+set -o pipefail
+op=experimental/dflash_310p_ascendc
+cmake -S "$op" -B "$op/build-dflash2" -DASCEND_CANN_PACKAGE_PATH="$cann"
+cmake --build "$op/build-dflash2" -j 2
+lib="$PWD/$op/build-dflash2/libdflash_310p_torch.so"
+ldd "$lib" | grep libdflash_310p_kernel
+python3 -m unittest tests.ut.replayssm.test_dflash_310p_handoff \
+  tests.ut.replayssm.test_dflash_310p_mask tests.ut.replayssm.test_dflash_310p_service_contract
+python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
+  --library "$lib" --suite selector --batch 16 --k 1 2 3 4 5 6 7 --output /tmp/dflash2-selector.json
+python3 -m experimental.dflash_310p_ascendc.probe_full_draft \
+  --library "$lib" --suite mask --batch 48 --k 5 --output /tmp/dflash2-mask-b48-k5.json
+python3 -m experimental.dflash_310p_ascendc.probe_attention \
+  --draft-graph-library "$lib" --stage graph --k 7 --output /tmp/dflash2-attn-k7.json
+```
+
+将本次 DFlash binding 和 CANN 生成的配套 kernel 放入镜像的算子目录。已有源码和 ReplaySSM
+库需来自本次服务所用的分支。重启服务进程后才会重新装载 .so。
+
+```bash
+operator_dir="$PWD/vllm_ascend/_310p/_operator_libs"
+kernel=$(find "$op/build-dflash2" -maxdepth 2 -name libdflash_310p_kernel.so -type f -print -quit)
+test -n "$kernel"
+install -D "$kernel" "$operator_dir/lib/libdflash_310p_kernel.so"
+install -m 755 "$lib" "$operator_dir/libdflash_310p_torch.so"
+ldd "$operator_dir/libdflash_310p_torch.so" | grep libdflash_310p_kernel
+```
+
+## 2. TP2 服务
+
+使用已验证的环境和本地权重路径。首次只 capture 小档验证，随后为固定并发或动态补入
+选择所需档位。未 capture 的实际 batch size 可走 eager，统计时按两个 rank 的 replay
+日志识别实际图命中。
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=0
+export TARGET=/data/models/Qwen3.6-35B-A3B-w8a8
+export DRAFT=/path/to/matching-Qwen3.6-35B-A3B-DFlash2
+k=${K:-5}
+width=$((k + 1))
+graph_sizes=${GRAPH_SIZES:-"$width,$((2 * width)),$((4 * width)),$((8 * width)),$((16 * width)),$((32 * width)),$((48 * width)),$((64 * width))"}
+spec=$(python3 -c 'import json,sys; print(json.dumps(dict(method="dflash",model=sys.argv[1],num_speculative_tokens=int(sys.argv[2]),draft_tensor_parallel_size=2,draft_sample_method="greedy")))' "$DRAFT" "$k")
+comp=$(python3 -c 'import json,sys; print(json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY",cudagraph_capture_sizes=[int(n) for n in sys.argv[1].split(",")])))' "$graph_sizes")
+cache_args=(--no-enable-prefix-caching --mamba-cache-mode none)
+if [[ "$k" == 5 && "${PREFIX_CACHE:-1}" == 1 ]]; then
+  cache_args=(--enable-prefix-caching --mamba-cache-mode align --enable-prompt-tokens-details)
+fi
+vllm serve "$TARGET" --host 127.0.0.1 --port 18083 --served-model-name dflash310 \
+  --tensor-parallel-size 2 --dtype float16 --quantization ascend \
+  --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
+  --max-model-len "${MAX_LEN:-4096}" --max-num-batched-tokens "${MNBT:-8192}" \
+  --max-num-seqs "${MAX_SEQS:-64}" --gpu-memory-utilization 0.85 --no-async-scheduling \
+  --enable-chunked-prefill --language-model-only --seed 42 \
+  --speculative-config "$spec" --compilation-config "$comp" \
+  --additional-config '{"replayssm_sd":true}' --replayssm-buffer-len 16 "${cache_args[@]}"
+```
+
+1. 检查两 rank 的 `component=target`、`component=draft ... full_draft=True` 和
+   `310P DFlash2 graph replay component=selector`。先跑 K5 C1、C10，再做 K1–7 smoke。
+2. 对同一批固定历史比对 eager 与 graph 的 draft IDs、首处分歧、accepted counts，以及
+   ReplaySSM checkpoint/ring。用 K5 做 prefix warmup、混合补入、槽回收和 ring 跨尾。
+3. 使用 3.6k/400 请求抓 target→draft 与 draft→target 时间线。在诊断轮设置
+   `VLLM_ASCEND_310P_DFLASH_STAGE_TRACE=32`，正式测速设为 0。记录真实 running、TPOT、
+   吞吐、接受长度、KV cache 利用率和各 rank 的图命中。
+4. 如需单独测图间交接收益，使用同一个普通 DFlash checkpoint 做对照，切换
+   `--additional-config '{"replayssm_sd":true,"dflash_device_handoff":true}'` 中的
+   `dflash_device_handoff`。DFlash2 对照采用同一 checkpoint 的 eager 路径。
+
+## 3. 110 单卡验证记录
+
+Ascend310P3 物理 1 号卡映射为容器 `npu:0`，CANN 9.2.1，torch 2.10.0+cpu，
+torch_npu 2.10.0.post7，vLLM-Ascend 0.30.0，代码基于 `980f6c5` 加本次提交。
+使用模拟权重和固定形状，采样次数 10，ReplaySSM ring、TP 和真实服务并发未参与本节。
+
+| 验证 | 结果 |
+|---|---|
+| CPU 参考和 310P 路径合约 | 18 项通过 |
+| NZ mask，B3 K1/5/7 | eager 和换输入 replay 与原有格式转换逐位一致。K5 p50 0.283 ms |
+| 裁剪、mask 生成和 NZ 写入，B48 K5 | 换输入逐位一致，graph p50 0.528 ms。此前 B48/K5 单独 mask refresh eager 探针约 2.800 ms，两轮范围略有差异 |
+| 模拟卷积、LM head、TopK、边打分与 selector，B16 K1–7 | 每档换输入重放逐位一致，p50 0.161–0.221 ms |
+| KV 写入、mask 更新和 SplitFuse 同图，B2 K7 | causal SWA 和 noncausal full 各两组，含 `-1` 拒绝槽，均通过 CPU 混合容差。最大绝对误差 0.00390625 |
+
+旧方案在 ACLGraph 捕获时走 `npu_format_cast → aclop Identity` 失败。新方案把已经按物理
+NZ 顺序排列的 FP16 数据，以对齐 DMA 写入固定地址。新 writer 首轮拒绝了连续 NCHW 源，
+确认其与 ND 使用相同的连续字节顺序后放开两者，复测通过。报告中的时延来自单卡探针。
+TP2 HCCL、两模型整图、真实权重与长跑性能需按服务清单验证。

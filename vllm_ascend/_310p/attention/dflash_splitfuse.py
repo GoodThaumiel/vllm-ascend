@@ -87,6 +87,9 @@ class DFlashSplitFuse310:
         self._query_offsets = torch.arange(query_width, dtype=torch.int32, device=device).view(1, -1, 1)
         mask_nd = torch.zeros((self.num_query_tokens, self._columns.numel()), dtype=torch.float16, device=device)
         self.mask = self._as_nz(mask_nd)
+        self._mask_padding = torch.zeros(
+            ((-self.num_query_tokens) % 16, self._columns.numel()), dtype=torch.float16, device=device
+        )
 
     def _as_nz(self, mask: torch.Tensor) -> torch.Tensor:
         return self._format_cast(self._nd_to_nz(mask).contiguous(), self._nz_format)
@@ -107,6 +110,18 @@ class DFlashSplitFuse310:
             window=self.window,
         )
         self.mask.copy_(self._as_nz(mask))
+
+    def refresh_graph(self, seq_lens: torch.Tensor, block_tables: torch.Tensor) -> None:
+        """Write the same physical NZ mask from inside a fixed-descriptor graph."""
+        self.seq_lens.copy_(seq_lens)
+        self.block_tables.copy_(block_tables)
+        mask = draft_additive_mask(
+            self.seq_lens, self._columns, self._query_offsets, causal=self.causal, window=self.window
+        )
+        if self._mask_padding.shape[0]:
+            mask = torch.cat((mask, self._mask_padding), dim=0)
+        packed = mask.reshape(1, mask.shape[0], -1, 16).permute(0, 2, 1, 3).contiguous()
+        torch.ops.dflash_310p.mask_copy_(packed, self.mask, 7)
 
     def forward(
         self,
