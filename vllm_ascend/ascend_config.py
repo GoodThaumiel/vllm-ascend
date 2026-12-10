@@ -438,6 +438,7 @@ class AscendConfig:
             "decode_probe_replayssm_candidate_pairs": false,
             "prefill_qkvz_nz": false,
             "prefill_qkvz_pad_row": false,
+            "prefill_output_proj_split": false,
             "prefill_attn_q_norm": false,
             "prefill_moe_route_metadata": false,
             "prefill_gdn_flat_cat": false,
@@ -606,6 +607,7 @@ class AscendConfig:
     # Opt-in online activation packing for the 310P3 large-prefill QKVZ projection.
     prefill_qkvz_nz: bool = False
     prefill_qkvz_pad_row: bool = False
+    prefill_output_proj_split: StrictBool = False
     prefill_attn_q_norm: bool = False
     prefill_moe_route_metadata: bool = False
     prefill_gdn_flat_cat: bool = False

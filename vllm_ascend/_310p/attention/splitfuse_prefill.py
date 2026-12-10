@@ -7,12 +7,37 @@ import torch
 
 QUERY_CHUNK = 64
 MAX_SEGMENTS = 192
+# A 4200-token target can use six 768-token manager blocks, each with 12 kernel pages.
+MAX_TABLE_COLUMNS = 72
 
 
 class SplitFuseSchedule(NamedTuple):
     query_lens: torch.Tensor
     context_lens: torch.Tensor
     block_table: torch.Tensor
+
+
+def prefill_schedule_groups(forward_context, draft_layers=()) -> list[dict[str, int]]:
+    """Describe actual target dispatch from shapes only for the optional stage trace."""
+    metadata = forward_context.attn_metadata
+    if not isinstance(metadata, dict):
+        return []
+    groups = {}
+    schedules = getattr(forward_context, "splitfuse_prefill_schedules", {})
+    for name, layer in metadata.items():
+        table = getattr(layer, "block_tables", None)
+        if name in draft_layers or table is None or table.ndim != 2 or not getattr(layer, "num_prefills", 0):
+            continue
+        key = id(layer)
+        if key not in groups:
+            schedule = schedules.get(key)
+            groups[key] = {
+                "layers": 0,
+                "columns": table.shape[1],
+                "segments": schedule.query_lens.numel() if schedule is not None else 0,
+            }
+        groups[key]["layers"] += 1
+    return list(groups.values())
 
 
 def make_query_schedule(
@@ -52,7 +77,7 @@ def get_prefill_schedule(forward_context, attn_metadata, query_lens, context_len
         or context_lens.dtype != torch.int32
         or block_table.ndim != 2
         or block_table.shape[0] < query_lens.numel()
-        or not 1 <= block_table.shape[1] <= 64
+        or not 1 <= block_table.shape[1] <= MAX_TABLE_COLUMNS
         or block_table.dtype != torch.int32
         or block_table.device != context_lens.device
     ):

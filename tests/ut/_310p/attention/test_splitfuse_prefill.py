@@ -53,3 +53,32 @@ class TestSplitFusePrefill(unittest.TestCase):
         scope = SimpleNamespace()
         self.assertIsNone(get_prefill_schedule(scope, metadata, lens, contexts, pages))
         self.assertFalse(hasattr(scope, "splitfuse_prefill_schedules"))
+
+    def test_wide_table_keeps_active_pages_beyond_4096(self):
+        lens = torch.tensor([6, 128], dtype=torch.int32)
+        contexts = torch.tensor([4162, 4160], dtype=torch.int32)
+        metadata = SimpleNamespace(num_actual_tokens=134, seq_lens_list=contexts.tolist())
+        for width in (66, 72, 73):
+            with self.subTest(columns=width):
+                table = torch.arange(2 * width, dtype=torch.int32).reshape(2, width)
+                before = table.clone()
+                schedule = get_prefill_schedule(SimpleNamespace(), metadata, lens, contexts, table)
+                if width == 73:
+                    self.assertIsNone(schedule)
+                else:
+                    self.assertEqual(schedule.query_lens.tolist(), [6, 64, 64])
+                    self.assertEqual(schedule.context_lens.tolist(), [4162, 4096, 4160])
+                    torch.testing.assert_close(schedule.block_table, before[[0, 1, 1]])
+                torch.testing.assert_close(table, before)
+
+    def test_trace_counts_layers_sharing_each_schedule(self):
+        active = SimpleNamespace(num_prefills=2, block_tables=torch.empty(4, 72))
+        fallback = SimpleNamespace(num_prefills=2, block_tables=torch.empty(4, 64))
+        scope = SimpleNamespace(
+            attn_metadata={"a": active, "b": active, "c": fallback, "draft": fallback, "gdn": SimpleNamespace()},
+            splitfuse_prefill_schedules={id(active): SimpleNamespace(query_lens=torch.empty(103))},
+        )
+        self.assertEqual(OPS["prefill_schedule_groups"](scope, {"draft"}), [
+            {"layers": 2, "columns": 72, "segments": 103},
+            {"layers": 1, "columns": 64, "segments": 0},
+        ])

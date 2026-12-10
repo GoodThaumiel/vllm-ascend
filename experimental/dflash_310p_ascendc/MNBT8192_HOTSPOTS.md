@@ -942,10 +942,12 @@ python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
   --pad-row --output "$RESULTS/qkvz-pad-row-dispatch.json"
 ```
 
-`additional_config.prefill_qkvz_pad_row` 是默认关闭的候选开关，
-只对 6144 和 8192 行的既有 FP16 QKVZ 入口生效，投影输出保留原
-逻辑 token 数。它与 `prefill_qkvz_nz` 同时启用时，该两种形状
-优先走补一行，其余形状按原 NZ 开关的范围判定。
+`additional_config.prefill_qkvz_pad_row` 是默认关闭的候选开关。
+既有 6144 和 8192 行的 FP16 QKVZ 投影可以补一行。7552、7600 和
+7616 也可补一行，条件是 TP2 target 同批含 prefill 和投机 verify
+且 GDN metadata 的实际 token 数匹配投影行数。投影输出保留原逻辑
+token 数。同时启用 `prefill_qkvz_nz` 时，满足补行条件的形状优先，
+其余形状按原 NZ 开关判定。8000 行沿用原分派。
 服务 A/B 追加 `--metadata prefill_qkvz_pad_row=0` 或
 `prefill_qkvz_pad_row=1`。需要将两种 QKVZ 选择放进同一代理时，
 第 20 节的候选进程可分别测 `flat_nz`、`flat_pad`。
@@ -954,6 +956,15 @@ python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
 8192 行 7.891→5.954 ms。均输出原有形状、FP16 ND，逐元素一致。
 无 forward context、纯 decode、draft、模拟 capture 和 7168 行
 均未调用补行。分别复跑在线 NZ 的既有三种形状，通过原有检查。
+
+复测混合批投影与 8000 行对照时，使用同一个单 rank FP16 ND/NZ
+linear 入口，无需重编算子库。
+
+```bash
+python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
+  --pad-row --shape 7552 7600 7616 8000 \
+  --output "$RESULTS/qkvz-mixed-pad-row-dispatch.json"
+```
 
 用同一候选三库、同一进程，按
 `--modes flat_nz flat_pad flat_pad flat_nz --warmup 5 --repeats 20`

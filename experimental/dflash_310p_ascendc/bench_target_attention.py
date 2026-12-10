@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import traceback
+from copy import copy
 from functools import partial
 from itertools import accumulate
 from pathlib import Path
@@ -47,15 +48,29 @@ CASES = {
 }
 
 
+# Continuous admission: 60 ongoing K5 verifies precede four chunked prefills.
+# Some decode rows read valid KV pages above column 63.
+for _name, _tail, _extra_prefix in (
+    ("mixed64_k5_7600", 1048, 0),
+    ("mixed64_k5_8192", 1640, 0),
+    ("mixed64_k5_7600_unaligned", 1048, 1),
+):
+    CASES[_name] = (
+        (6,) * 60 + (2064, 2064, 2064, _tail),
+        tuple(3606 + (47 * row) % 580 for row in range(60))
+        + (3600, 3600, 3600, 1536 + _tail + _extra_prefix),
+    )
+
+
 def pack_cache(tensor, device):
     pages, page_size, dim = tensor.shape
     layout = tensor.view(pages, page_size, dim // 16, 16).permute(0, 2, 1, 3).contiguous()
     return torch_npu.npu_format_cast(layout.to(device), ACL_FORMAT_FRACTAL_NZ)
 
 
-def make_case(query_lengths, context_lengths, page, max_len, device):
+def make_case(query_lengths, context_lengths, page, max_len, device, *, shared_prefix=1536):
     generator = torch.Generator().manual_seed(310)
-    prefix = 1536
+    prefix = shared_prefix
     starts = [0, *accumulate(query_lengths)]
     query_cpu = (torch.randn(starts[-1], QUERY_HEADS, HEAD_DIM, generator=generator) * 0.5).half()
 
@@ -169,6 +184,7 @@ def run(args, report):
             if not args.diagnose_reference:
                 raise
             reference_error = str(error)
+        del logical_kv, query_cpu
         case = {
             "case": name,
             "query_lens": lengths,
@@ -268,6 +284,50 @@ def measure_split(chunk, query_lens, seq_lens, table, attention, output, referen
     }
 
 
+def measure_target_attention_layers(impl, metadata, query, context, config, args):
+    """Time ten target attention calls with distinct KV stores and fresh per-forward schedules."""
+    groups = []
+    forwards = []
+    outputs = []
+    for _ in range(args.dispatch_groups):
+        group = copy(metadata)
+        group.block_tables = metadata.block_tables.clone()
+        groups.append(group)
+    for layer in range(10):
+        backend = copy(impl)
+        # Distinct layer storage. Alternating K and V also exercises different outputs.
+        keys, values = (impl.key_cache, impl.value_cache) if layer % 2 == 0 else (impl.value_cache, impl.key_cache)
+        backend.key_cache = torch_npu.npu_format_cast(keys.clone(), ACL_FORMAT_FRACTAL_NZ)
+        backend.value_cache = torch_npu.npu_format_cast(values.clone(), ACL_FORMAT_FRACTAL_NZ)
+        group = groups[layer % len(groups)]
+        out = torch.empty_like(query)
+        outputs.append(out)
+        forwards.append(partial(backend.forward_chunked_prefill_310, query, group, out))
+
+    context.attn_metadata = {f"target_{i}": groups[i % len(groups)] for i in range(len(forwards))}
+
+    def forward():
+        context.splitfuse_prefill_schedules.clear()
+        for attend in forwards:
+            attend()
+
+    config.prefill_splitfuse_query_split = False
+    forward()
+    expected = [out.clone() for out in outputs]
+    native = measure(forward, args.warmup, args.repeats)
+    config.prefill_splitfuse_query_split = True
+    for out in outputs:
+        out.fill_(float("nan"))
+    forward()
+    if len(context.splitfuse_prefill_schedules) != len(groups):
+        raise AssertionError("Expected one schedule per KV group per forward")
+    for layer, (observed, baseline) in enumerate(zip(outputs, expected, strict=True)):
+        if not torch.equal(observed.cpu().view(torch.int16), baseline.cpu().view(torch.int16)):
+            raise AssertionError(f"Target attention layer {layer} differs from its native FP16 output")
+    segmented = measure(forward, args.warmup, args.repeats)
+    return {"layers": len(forwards), "kv_groups": len(groups), "native": native, "segmented": segmented, "exact": True}
+
+
 def measure_dispatch(query, keys, values, query_lens, seq_lens, table, output, reference, args):
     impl = object.__new__(attention_v1.AscendAttentionBackendImpl310)
     impl.support_compressed_mask = True
@@ -327,7 +387,10 @@ def measure_dispatch(query, keys, values, query_lens, seq_lens, table, output, r
         if context.splitfuse_prefill_schedules:
             raise AssertionError("Capture forward built an eager split schedule")
         torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
-    return {"segments": schedule.query_lens.numel(), "native": native, "warm": warm, "cold": cold, "exact": True}
+        result = {"segments": schedule.query_lens.numel(), "native": native, "warm": warm, "cold": cold, "exact": True}
+        if args.dispatch_groups:
+            result["ten_target_layers"] = measure_target_attention_layers(impl, metadata, query, context, config, args)
+    return result
 
 
 def main():
@@ -343,9 +406,15 @@ def main():
     parser.add_argument("--split-query", nargs="+", type=int, choices=(64, 128, 256, 512, 1024))
     parser.add_argument("--split-batch", nargs="+", type=int, choices=(8, 16, 32))
     parser.add_argument("--dispatch", action="store_true", help="Exercise the opt-in 64-token runtime route")
+    parser.add_argument(
+        "--dispatch-groups", type=int, choices=(1, 2, 5, 10),
+        help="Also time ten target attention layers sharing this many KV metadata groups",
+    )
     parser.add_argument("--diagnose-reference", action="store_true", help="Report both accuracy comparisons on failure")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.dispatch_groups and not args.dispatch:
+        parser.error("--dispatch-groups requires --dispatch")
     needs_context = max(max(CASES[name][1]) for name in args.cases)
     if args.max_len < needs_context or args.max_len % args.page or args.warmup < 0 or args.repeats < 1:
         parser.error("require an aligned max length covering every context, nonnegative warmup and positive repeats")

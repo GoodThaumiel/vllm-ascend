@@ -133,3 +133,32 @@ done
 分别为 5.228→5.146、6.299→6.315、6.921→6.952 ms。
 8192 两对的变化方向相反，减少指令发射未带来可复现的时延收益。
 低峰值候选保留原版 A1→L0A 搬运。
+
+## TP2 W8A8 混合批的 FP16 投影分派
+
+选择 `additional_config.prefill_qkvz_pad_row=true` 核对 QKVZ，再用
+`additional_config.prefill_output_proj_split=true` 核对
+GDN 和全注意力的 2048×2048 FP16 输出投影。两个实验可独立开关。
+无需重编算子库。输出投影探针跑原生 RowParallelLinear 并在单 rank
+用相同形状的回调替代 TP 通信，按 A/B/B/A 计时并检查位模式。
+
+```bash
+python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
+  --pad-row --shape 7552 7600 7616 8000 --output "$RESULTS/qkvz-pad.json"
+python3 -m experimental.qkv_matmul_310p_ascendc.probe_output_split \
+  --rows 7552 7600 7616 7680 8000 8192 --output "$RESULTS/output-split.json"
+python3 -m experimental.qkv_matmul_310p_ascendc.probe_output_split \
+  --service-dispatch --rows 7552 7600 7616 7680 7824 7848 8000 8064 8192 \
+  --output "$RESULTS/output-split-dispatch.json"
+```
+
+确认服务命中时，诊断轮设置 `VLLM_ASCEND_310P_DFLASH_STAGE_TRACE`
+为需要记录的 step 数，合并 `"dflash_timing_trace":true` 到已有
+`--additional-config`。按 rank 与 step 配对
+`target_input_begin` 的实际行数、`spec_rows` 和
+`target_forward_enqueued` 的 `prefill_projection_hits`。
+7600/7616 行的混合批在对应模块均为候选时，每 rank 应有
+`qkvz_pad=30`、`gdn_out_split=30`、`attn_out_split=10`。
+7824/7848/8000/8064 行只有两个输出投影计数。profile 中可进一步核对 QKVZ 的
+GEMM 输入行数为 M+1，以及输出投影出现 4096 和 M−4096 的两次 GEMM，
+TP 仍收到一份 M 行结果。正式吞吐轮关闭诊断日志。

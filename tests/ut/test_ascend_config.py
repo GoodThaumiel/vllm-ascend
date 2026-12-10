@@ -1634,6 +1634,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             "decode_probe_moe_router": True,
             "decode_probe_replayssm_cube_history": True,
             "decode_probe_replayssm_candidate_pairs": True,
+            "prefill_output_proj_split": True,
         }
         vc = VllmConfig()
         vc.additional_config = {

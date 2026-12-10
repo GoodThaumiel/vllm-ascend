@@ -137,17 +137,19 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         weight = layer.weight
-        if (
-            bias is None
-            and x.device.type == "npu"
-            and getattr(layer, "prefix", "").endswith(".in_proj_qkvz")
-            and not torch.compiler.is_compiling()
-        ):
-            from vllm_ascend._310p.ops.prefill_qkvz import prepare_qkvz_input
+        if bias is None and x.device.type == "npu" and not torch.compiler.is_compiling():
+            if getattr(layer, "prefix", "").endswith(".in_proj_qkvz"):
+                from vllm_ascend._310p.ops.prefill_qkvz import prepare_qkvz_input
 
-            prepared = prepare_qkvz_input(x, weight)
-            out = torch.ops.vllm.unquantized_gemm(prepared, weight, bias)
-            return out[: x.shape[0]] if prepared.shape != x.shape else out
+                prepared = prepare_qkvz_input(x, weight, tp_size=getattr(layer, "tp_size", None))
+                out = torch.ops.vllm.unquantized_gemm(prepared, weight, bias)
+                return out[: x.shape[0]] if prepared.shape != x.shape else out
+            if isinstance(layer, AscendRowParallelLinear):
+                from vllm_ascend._310p.ops.prefill_output_proj import split_prefill_output_projection
+
+                out = split_prefill_output_projection(layer, x)
+                if out is not None:
+                    return out
         return torch.ops.vllm.unquantized_gemm(x, weight, bias)
 
 

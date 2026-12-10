@@ -1,0 +1,79 @@
+# 310P3 持续补入混批验证
+
+验收同一批 192 条请求从第一条发出到最后一条完成的时长。`1a2f927` 的实测基线约为 335 s，缩短 30% 对应 234.5 s。用户采集的一次混批约 2.7 s，列出的设备任务累计 2416.746 ms。整场、单次 forward 和单算子分别报告。
+
+## 固定服务和请求
+
+使用两张相同的 310P3、CANN 9.2.1、torch_npu 2.10.0.post7、0.30.0、MRv1，沿用原 35B-A3B W8A8 权重和匹配的 DFlash2 drafter、TP2/DTP2、K5、greedy、max-model-len 4200、MNBT 8192、max-num-seqs 64、相同的 `FULL_DECODE_ONLY` capture 档及 KV 字节预算。保留原 prefill 优化、ReplaySSM SD 独立 ring、`--enable-prefix-caching --mamba-cache-mode align` 和 `--replayssm-buffer-len 16`。记录 effective config、镜像、提交及每卡 KV blocks。Python 分派改动可复用基线的 310P 算子库。容器启动示例见[服务清单](LEVEL3_K5_SERVE.md)。
+
+每次启动使用同一条公共前缀请求 warmup，完成后再计时。使用原始 192 条请求和相同发送顺序，保持客户端并发 64，已有请求结束即补入。平均输入约 3600，目标输出 400。若原 335 s 的客户端或 EOS 策略不同，用原客户端重跑两侧，并同时记录实际总输出 token。
+
+| 运行 | 代码与开关 | 目的 |
+|---|---|---|
+| A | `1a2f927`、实测 335 s 的原配置 | 同日重新建立绝对基线 |
+| B | 当前提交、A 的全部原配置，`prefill_output_proj_split=false` | 原开关 `prefill_splitfuse_query_split=true` 放行至 72 列，`prefill_qkvz_pad_row=true` 增加实测混批行数 |
+| C | B 加 `"prefill_output_proj_split": true` | 隔离输出投影收益 |
+
+把配置项合并到原有 `--additional-config`。需要单独归因时，在 B 的独立诊断中分别切换 `prefill_splitfuse_query_split` 和 `prefill_qkvz_pad_row`，记录实际命中行数；关掉旧开关也可能改变此前已支持的形状。比较 B/C 的时候保持其余开关相同。
+
+## 精度和实际分派
+
+1. 在同一设备和输入上复核单 rank 合成对照。Attention 的 `--max-len 4608` 生成 **72 列 × 64** 的物理表，服务仍配置 4200。十层依次调用实际 target 入口，两组合成 metadata，每次 forward 重建 schedule。投影探针覆盖未启用拆分的负例。
+
+   ```bash
+   export RESULTS=/data/dflash-mixed-192
+   mkdir -p "$RESULTS"
+   python3 -m experimental.dflash_310p_ascendc.bench_target_attention \
+     --device 0 --page 64 --max-len 4608 --mask compressed \
+     --cases mixed64_k5_7600 mixed64_k5_8192 --dispatch --dispatch-groups 2 \
+     --warmup 3 --repeats 10 --output "$RESULTS/attention.json"
+   python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
+     --device 0 --pad-row --shape 7552 7600 7616 8000 --output "$RESULTS/qkvz.json"
+   python3 -m experimental.qkv_matmul_310p_ascendc.probe_output_split \
+     --device 0 --service-dispatch --rows 7552 7600 7616 7824 7848 8000 8064 8192 \
+     --output "$RESULTS/output-split.json"
+   ```
+
+2. 先用[已有精度清单](LEVEL3_K5_SERVE.md)跑相同输入的 C1 与长短请求持续补入，比较固定 history 下首个 token/logprob 差异、KV/ring 复用、checkpoint/status 和双 rank 错误。新增投影路径只处理指定 FP16/NZ 权重和真实混批。长 prefill 的 cached prefix 对齐到 64 才启用分段。110 的 +1 偏移样本在原生路径与 CPU 参考之间已有超差，保留回退并单列该用例。
+
+3. 独立诊断运行在原有 JSON 中加 `"dflash_timing_trace": true` 并设置 `VLLM_ASCEND_310P_DFLASH_STAGE_TRACE=1024`。保存服务输出。客户端开始/结束时记录墙钟 epoch ns，并从同一轮日志截取相应区间。服务器与客户端独立时先校时，或改用同一次运行的 `--start-step`/`--stop-step`。
+
+   ```bash
+   python3 -m experimental.dflash_310p_ascendc.summarize_mixed_steps "$RESULTS/serve.log" \
+     --ranks 0 1 --start-epoch-ns "$BEGIN_NS" --stop-epoch-ns "$END_NS" \
+     --output "$RESULTS/step-wall.json"
+   ```
+
+   按 rank 观察混批次数、耗时、query 行分布与 attention 命中组。`phase=target_attention_groups` 中的 `columns` 是实收页表列宽，`segments>0` 表示本次确实使用分段，`layers` 是共用该份 metadata 的层数。查看 `target_forward_enqueued` 的 `prefill_projection_hits`，核对 QKVZ 与输出投影的实际次数。两个 rank 处理同一批，不相加。相邻 `target_input_begin` 之间是 host 上的调度区间，内含该轮的有效设备工作、等待和调度；检查缺记录、运行窗口和最后一轮边界。
+
+完整 marker 的轮次另输出 `host_submission_timeline`，把本 rank 的区间依次分为 target 准备、target 提交、target 提交结束到 draft 提交开始、draft 提交、draft 提交结束到下一次 target 输入。它们可定位哪段 host 区间拉长。要计算 device idle，须再与同轮 NPU 时间线对齐。
+
+## 110 上的预期与反例
+
+| 路径 | 对照 → 候选 | 可用于服务归因的条件 |
+|---|---|---|
+| 十层 target attention，7600 / 8192 行 | 396.0 → 294.4 / 418.0 → 330.9 ms | 合成 TP2 单 rank，60 条 verify + 4 条 prefill，72 列，两个 KV metadata 组，长 query 的前缀对齐 |
+| 单层 GDN QKVZ，7600 行 | 6.96 → 5.44 ms | 仅三个新增的混批行数 7552、7600、7616，匹配 TP2 FP16/NZ GEMM |
+| 单层输出投影，7600 / 7848 行 | 3.84 → 1.97 / 4.65 → 2.33 ms | FP16/NZ 2048×2048，支持的六个混批行数为 7600、7616、7824、7848、8000、8064；拼接后一次原规格 TP reduce |
+| 单层输出投影，7680 / 8192 行 | 强制拆分慢 8.3% / 10.4% | 服务使用原生调用 |
+| WY 尾块裁剪 | 三组相对当前库省 0.6%–2.4% | 本轮沿用当前库 |
+
+上表使用合成权重，投影测试模拟 TP reduce 回调。输出投影和 QKVZ 在部分形状会增加约 30 或 60 MiB 瞬时占用。对已命中层数乘以对应的单层差值，再与同一轮的实收墙钟对照。一帧的算子收益不能直接乘以整个 192 条请求的 decode 轮数。
+
+## 整场性能
+
+正式计时关闭 timing trace 和 stage trace，保持同卡、同数据、同前缀 warmup。优先使用得到 335 s 的原客户端。下列示例固定 400 输出。
+
+```bash
+: "${TARGET:?set tokenizer path}" "${RESULTS:?set results directory}" "${TAG:?set A, B or C}"
+curl -fsS http://127.0.0.1:18083/metrics > "$RESULTS/$TAG.before.prom"
+vllm bench serve --backend vllm --host 127.0.0.1 --port 18083 \
+  --model dflash310 --tokenizer "$TARGET" --endpoint /v1/completions \
+  --dataset-name custom --dataset-path "$RESULTS/prompts.jsonl" --skip-chat-template \
+  --custom-output-len 400 --ignore-eos --temperature 0 --seed 42 \
+  --num-prompts 192 --max-concurrency 64 --percentile-metrics ttft,tpot,itl \
+  --metric-percentiles 50,90,99 --save-result --result-dir "$RESULTS" --result-filename "$TAG.json"
+curl -fsS http://127.0.0.1:18083/metrics > "$RESULTS/$TAG.after.prom"
+```
+
+交付每轮的成功数、实际输出 token、整场秒数、TTFT/TPOT/ITL p50/p90/p99、前缀 token 命中率、各位置投机接受率、running/waiting 曲线、抢占与 KV 用量。至少做一次反序复测。192 条均产出 400 token 时，335 s 对应 229.3 输出 token/s，234.5 s 对应 327.5 输出 token/s。模型、命中率或输出工作量发生变化时，将差异单列。只有在固定输入与预算的诊断完成后再对照 MNBT6144 或 K7，分别记录混批步数、接受长度与纯 decode 轮时。

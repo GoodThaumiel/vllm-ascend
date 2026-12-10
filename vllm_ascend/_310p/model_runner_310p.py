@@ -1381,6 +1381,13 @@ class NPUModelRunner310(NPUModelRunner):
             "inputs_embeds": inputs_embeds,
             **model_kwargs,
         }
+        trace_eager = (
+            self._dflash_timing_trace
+            and 0 < self._dflash_trace_step <= self._dflash_trace_limit
+            and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+        )
+        if trace_eager:
+            forward_context.prefill_projection_hits = {}
         run_model = partial(self.model, **model_inputs)
         trace = getattr(self, "_replayssm_trace", None)
         if trace is not None and trace.record:
@@ -1430,7 +1437,15 @@ class NPUModelRunner310(NPUModelRunner):
                 num_tokens_padded,
             )
 
-        self._trace_dflash("target_forward_enqueued")
+        if trace_eager:
+            from vllm_ascend._310p.attention.splitfuse_prefill import prefill_schedule_groups
+
+            self._trace_dflash("target_forward_enqueued", prefill_projection_hits=forward_context.prefill_projection_hits)
+            draft_model = getattr(getattr(self, "drafter", None), "model", None)
+            get_draft_layers = getattr(draft_model, "get_draft_kv_cache_layer_names", None)
+            groups = prefill_schedule_groups(forward_context, get_draft_layers() if get_draft_layers else ())
+            if groups:
+                self._trace_dflash("target_attention_groups", groups=groups)
         self._trace_dflash_replayssm_sd(forward_context)
         descriptor = getattr(self, "_dflash_target_graph", None)
         if descriptor is not None and descriptor.num_tokens not in self._dflash_reported_replays:
