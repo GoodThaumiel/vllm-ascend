@@ -95,6 +95,9 @@ def device_draft_ids_case(batch, k, device, args, report):
     runner.device = device
     runner.pin_memory = True
     runner.num_spec_tokens = k
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=None, additional_config={"dflash_inline_draft_slots": True}
+    )
     runner.max_num_reqs = batch
     runner._dflash_draft_scatter = None
     runner.use_async_scheduling = False
@@ -142,12 +145,15 @@ def device_draft_ids_case(batch, k, device, args, report):
         packed[:, 1:] = torch.tensor(reply.draft_token_ids[::-1], dtype=torch.int32)
         runner.input_ids.gpu.copy_(packed.flatten(), non_blocking=True)
 
-    def ordered_device_ids():
+    def ordered_device_ids(inline=False):
         producer.replay()
         runner._keep_dflash_drafts_on_device = True
         runner._copy_draft_token_ids_to_cpu(scheduler_output)
-        reply = runner.take_draft_token_ids()
-        scheduled = SimpleNamespace(scheduled_spec_decode_tokens=dict(zip(reply.req_ids, reply.draft_token_ids)))
+        if inline:
+            reply_rows = runner._device_draft_slots_for_output(req_ids)
+        else:
+            reply_rows = runner.take_draft_token_ids().draft_token_ids
+        scheduled = SimpleNamespace(scheduled_spec_decode_tokens=dict(zip(req_ids, reply_rows)))
         runner._stage_resident_dflash_drafts(scheduled, end)
         # Eligible uniform greedy sampling consumes the staged device IDs.
         runner._read_back_consumed_dflash_drafts(restore_cpu_mirror=False)
@@ -155,7 +161,7 @@ def device_draft_ids_case(batch, k, device, args, report):
     for _ in range(2):
         source.add_(31)
         expected = (source.cpu().flip((0,)) + 9).to(torch.int32)
-        for forward in (host_roundtrip, ordered_device_ids):
+        for forward in (host_roundtrip, ordered_device_ids, lambda: ordered_device_ids(inline=True)):
             runner.input_ids.gpu.zero_()
             forward()
             assert_tensors((runner.input_ids.gpu.view(batch, width)[:, 1:],), (expected,))
@@ -165,8 +171,13 @@ def device_draft_ids_case(batch, k, device, args, report):
     ordered_device_ids()
     assert_tensors((runner.input_ids.gpu.view(batch, width)[:, 1:],), ((source.cpu() + 9).to(torch.int32),))
     report["device_ids_stable_order"] = measure(ordered_device_ids, args.repeats)
+    report["inline_device_slots_stable_order"] = measure(lambda: ordered_device_ids(inline=True), args.repeats)
     if args.overlap:
         report["overlap"] = draft_handoff_overlap(runner, source, scheduler_output, end, args.repeats)
+        report["inline_validation"] = {
+            count: inline_validation_overlap(runner, source, scheduler_output, end, args.repeats, count)
+            for count in (32, 192)
+        }
     report["dynamic_replay_bitwise"] = True
 
 
@@ -252,6 +263,95 @@ def draft_handoff_overlap(runner, source, scheduler_output, end, repeats):
             }
         report[str(projections)] = {"draft_proxy_p50_us": draft_us, "cpu_schedule": timings}
     return report
+
+
+def inline_validation_overlap(runner, source, scheduler_output, end, repeats, projections):
+    """Compare the standalone ID wait with the existing sampled-output fence."""
+    batch, k = source.shape
+    device = source.device
+    runner._keep_dflash_drafts_on_device = True
+    runner.input_batch.req_ids = list(runner.input_batch.req_id_to_index)
+    sampled = torch.empty_like(runner.input_ids.gpu)
+    sampled_host = torch.empty(sampled.shape, dtype=sampled.dtype, pin_memory=True)
+    sample_event = torch.npu.Event()
+    copy_stream = runner.draft_token_ids_copy_stream
+    hidden = torch.ones((batch * (k + 1), 1024), device=device, dtype=torch.float16)
+    weight = torch.full((1024, 1024), 2**-10, device=device, dtype=hidden.dtype)
+    projected = torch.empty_like(hidden)
+    torch.mm(hidden, weight, out=projected)
+    torch.npu.synchronize()
+
+    def capture_one(function):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            function()
+        return graph
+
+    def make_drafts(offset):
+        for _ in range(projections):
+            torch.mm(hidden, weight, out=projected)
+        runner._draft_token_ids.copy_(source + offset)
+
+    first = capture_one(lambda: make_drafts(9))
+    next_draft = capture_one(lambda: make_drafts(17))
+    target = capture_one(lambda: sampled.copy_(runner.input_ids.gpu))
+    source_host = source.cpu()
+    draft_us = measure(first.replay, repeats)["sync_wall_p50_us"]
+
+    def run(defer, check=False):
+        runner._defer_inline_draft_validation = defer
+        begin = time.perf_counter_ns()
+        first.replay()
+        runner._copy_draft_token_ids_to_cpu(scheduler_output)
+        slots = runner._device_draft_slots_for_output(runner.input_batch.req_ids)
+        scheduled = SimpleNamespace(scheduled_spec_decode_tokens=dict(zip(runner.input_batch.req_ids, slots)))
+        runner._stage_resident_dflash_drafts(scheduled, end)
+        target.replay()
+        runner._read_back_consumed_dflash_drafts(restore_cpu_mirror=False)
+        copy_stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(copy_stream):
+            sampled_host.copy_(sampled, non_blocking=True)
+            sample_event.record()
+        delay_draft_copy = runner._order_dflash_draft_buffer_reuse()
+        next_draft.replay()
+        enqueued = time.perf_counter_ns()
+        if not delay_draft_copy:
+            runner._copy_draft_token_ids_to_cpu(scheduler_output)
+        sample_event.synchronize()
+        runner._finish_dflash_draft_validation(sampled_copy_ready=True)
+        if delay_draft_copy:
+            if check:
+                assert_tensors((runner.draft_token_ids_cpu,), (source_host + 9,))
+            runner._copy_draft_token_ids_to_cpu(scheduler_output)
+        ready = time.perf_counter_ns()
+        if check:
+            expected = (source_host + 9).int()
+            assert_tensors((sampled_host.view(batch, k + 1)[:, 1:],), (expected,))
+        torch.npu.synchronize()
+        done = time.perf_counter_ns()
+        runner._read_back_consumed_dflash_drafts()
+        if check:
+            assert_tensors((runner.draft_token_ids_cpu,), (source_host + 17,))
+        return (enqueued - begin) / 1e3, (ready - begin) / 1e3, (done - begin) / 1e3
+
+    for defer in (False, True):
+        run(defer, check=True)
+    samples = {False: [], True: []}
+    for i in range(repeats + 3):
+        for defer in (bool(i % 2), not bool(i % 2)):
+            sample = run(defer)
+            if i >= 3:
+                samples[defer].append(sample)
+    runner._defer_inline_draft_validation = False
+    timings = {
+        label: {
+            "next_draft_enqueue_p50_us": statistics.median(x[0] for x in results),
+            "sampled_output_ready_p50_us": statistics.median(x[1] for x in results),
+            "next_draft_done_p50_us": statistics.median(x[2] for x in results),
+        }
+        for label, results in (("standalone_wait", samples[False]), ("shared_sampled_fence", samples[True]))
+    }
+    return {"draft_proxy_p50_us": draft_us, **timings}
 
 
 def context_staging_case(batch, k, device, args, report):
@@ -364,11 +464,13 @@ def block_table_reuse_case(batch, k, device, args, report):
 
 
 def target_replay_case(batch, k, device, args, report):
-    """Exercise the real ACLGraphWrapper route on a single-stream decode proxy."""
+    """Exercise the 310P model runner and graph wrapper with device metadata."""
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import BatchDescriptor
 
+    from vllm_ascend._310p import model_runner_310p
     from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
+    from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
     from vllm_ascend.compilation import acl_graph
     from vllm_ascend.compilation.acl_graph import ACLGraphEntry, ACLGraphWrapper
     from vllm_ascend.compilation.updatable_graph import UpdatableGraph
@@ -378,20 +480,28 @@ def target_replay_case(batch, k, device, args, report):
     descriptor = BatchDescriptor(num_tokens=slots.numel(), uniform=True)
     positions = torch.empty_like(slots)
     result = torch.empty_like(slots)
+    activations = torch.ones((slots.numel(), 1024), dtype=torch.float16, device=device)
+    weight = torch.full((1024, 1024), 2**-10, dtype=torch.float16, device=device)
+    scratch = torch.empty_like(activations)
     # Static attention metadata is produced on the same stream as the graph.
     producer = torch.npu.NPUGraph()
     target = UpdatableGraph()
     positions.copy_(slots + 3)
     result.copy_(positions * 2)
+    if args.overlap:
+        torch.mm(activations, weight, out=scratch)
     torch.npu.synchronize()
     with torch.npu.graph(producer):
+        if args.overlap:
+            for _ in range(32):
+                torch.mm(activations, weight, out=scratch)
         positions.copy_(slots + 3)
     with torch.npu.graph(target):
         result.copy_(positions * 2)
 
     wrapper = object.__new__(ACLGraphWrapper)
     wrapper.runtime_mode = CUDAGraphMode.FULL
-    wrapper.attn_backend = AscendAttentionBackend310
+    wrapper.attn_backend = None
     wrapper.is_debugging_mode = False
     wrapper.enable_enpu = False
     wrapper.use_eagle = False
@@ -400,33 +510,48 @@ def target_replay_case(batch, k, device, args, report):
         descriptor: ACLGraphEntry(batch_descriptor=descriptor, aclgraph=target, output=result)
     }
     context = SimpleNamespace(
-        batch_descriptor=descriptor, cudagraph_runtime_mode=CUDAGraphMode.FULL, attn_metadata=None
+        batch_descriptor=descriptor, cudagraph_runtime_mode=CUDAGraphMode.FULL, attn_metadata=None, capturing=False
     )
+    stages = []
+    runner = object.__new__(NPUModelRunner310)
+    runner.model = wrapper
+    runner.uses_mrope = False
+    runner.attn_backend = AscendAttentionBackend310
+    runner.speculative_config = SimpleNamespace(method="dflash")
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    runner.use_async_scheduling = False
+    runner.enable_enpu = False
+    runner.update_stream = wrapper.update_stream
+    runner._trace_dflash = lambda stage, **_: stages.append(stage)
+    runner._trace_dflash_replayssm_sd = lambda _: None
+    runner._update_full_graph_params_if_needed = lambda *_: None
+    runner._dflash_reported_replays = {descriptor.num_tokens}
 
-    def baseline():
+    def model_forward(device_metadata):
+        stages.clear()
+        runner._dflash_target_handoff = device_metadata
+        wrapper.attn_backend = None
         producer.replay()
-        current = torch.npu.current_stream()
-        current.synchronize()
-        current.wait_stream(wrapper.update_stream)
-        return wrapper()
-
-    def device_ordered():
-        producer.replay()
-        return wrapper(_replay_device_metadata=True)
+        return runner._model_forward(descriptor.num_tokens)
 
     with (
         patch.object(acl_graph, "get_forward_context", return_value=context),
         patch.object(acl_graph, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False)),
+        patch.object(model_runner_310p, "get_forward_context", return_value=context),
     ):
-        assert wrapper.can_replay_device_metadata(descriptor)
         for _ in range(3):
             slots.add_(11)
             expected = (slots.cpu() + 3) * 2
-            assert_tensors((baseline(),), (expected,))
+            assert_tensors((model_forward(False),), (expected,))
+            assert "target_graph_update_wait_begin" in stages
+            assert "target_device_metadata_replay" not in stages
             result.fill_(-1)
-            assert_tensors((device_ordered(),), (expected,))
-        report["host_barriers"] = measure(baseline, args.repeats)
-        report["same_stream_replay"] = measure(device_ordered, args.repeats)
+            assert_tensors((model_forward(True),), (expected,))
+            assert "target_device_metadata_replay" in stages
+            assert "target_graph_update_wait_begin" not in stages
+        report["host_barriers"] = measure(lambda: model_forward(False), args.repeats)
+        report["same_stream_replay"] = measure(lambda: model_forward(True), args.repeats)
+        report["producer_32_matmuls"] = args.overlap
         report["dynamic_replay_bitwise"] = True
 
 
@@ -829,6 +954,165 @@ def draft_return_case(batch, k, device, args, report):
     report["dynamic_replay_bitwise"] = True
 
 
+def target_input_case(batch, k, device, args, report):
+    """Compare MRv1 host staging with a fixed-width Target input kernel."""
+    import numpy as np
+    from vllm.v1.utils import CpuGpuBuffer
+
+    from vllm_ascend._310p.model_runner_310p import _DEVICE_DRAFT_PLACEHOLDER, _ResidentDraftBatch, NPUModelRunner310
+    from vllm_ascend.attention.attention_v1 import AscendAttentionState
+
+    if (batch, k) != (64, 5):
+        raise ValueError("The Target input probe requires B64/K5")
+    width = k + 1
+    tokens = batch * width
+    pages = (640, 64, 128, 64)
+    columns = (8, 72, 40, 72)
+    hosts = [
+        (np.arange(batch * count, dtype=np.int32).reshape(batch, count) + 1)
+        for count in columns
+    ]
+    tables = [torch.from_numpy(table).to(device) for table in hosts]
+    header_host = torch.empty((2, batch), dtype=torch.int32, pin_memory=True)
+    header = torch.empty_like(header_host, device=device)
+    draft_host = torch.arange(batch * k, dtype=torch.int32).view(batch, k) + 71
+    drafts = draft_host.to(device)
+    lanes = np.arange(width, dtype=np.int32)[None, :]
+    rows = np.arange(batch)[:, None]
+    scatter = torch.arange(tokens, device=device).view(batch, width)[:, 1:].flatten().contiguous()
+    canary = -32768
+    arrays = []
+
+    def output(length, dtype):
+        guard = 32 // torch.empty((), dtype=dtype).element_size()
+        full = torch.full((length + 2 * guard,), canary, dtype=dtype, device=device)
+        arrays.append((full, guard))
+        return full[guard:-guard]
+
+    ids = output(tokens, torch.int32)
+    positions = output(tokens, torch.int64)
+    lengths = output(batch, torch.int32)
+    slots = [output(tokens, torch.int32) for _ in pages]
+    result = (ids, positions, lengths, *slots)
+    staging = [torch.empty(t.shape, dtype=t.dtype, pin_memory=True) for t in result]
+
+    def update(offset, invalid=False):
+        # Mix ordinary rows and rows whose six positions cross physical pages.
+        starts = 3520 + np.arange(batch, dtype=np.int32) * 3 + offset
+        for row, page in enumerate(pages):
+            starts[row] = (starts[row] // page + 1) * page - 3
+        header_host[0].copy_(torch.from_numpy(starts))
+        header_host[1].copy_(torch.arange(batch, dtype=torch.int32) + 13 + offset)
+        draft_host.add_(1)
+        if invalid:
+            header_host[0, 0] = -1
+            draft_host[1, 0] = -2
+            hosts[1][2, int(header_host[0, 2]) // pages[1]] = -1
+        drafts.copy_(draft_host)
+        for table, host in zip(tables, hosts):
+            table.copy_(torch.from_numpy(host))
+        header.copy_(header_host, non_blocking=True)
+        torch.npu.synchronize()
+
+    def legacy():
+        start, anchor = header_host.numpy()
+        pos = start[:, None] + lanes
+        np.copyto(staging[0].numpy().reshape(batch, width)[:, 0], anchor)
+        np.copyto(staging[1].numpy(), pos.ravel())
+        np.add(start, width, out=staging[2].numpy())
+        for host, size, dest in zip(hosts, pages, staging[3:]):
+            dest.numpy()[:] = (host[rows, pos // size] * size + pos % size).ravel()
+        for out, src in zip(result, staging):
+            out.copy_(src, non_blocking=True)
+        ids.scatter_(0, scatter, drafts.flatten())
+        return result
+
+    def compute(cores=7):
+        torch.ops.dflash_310p.prepare_target_(header, drafts, tables, pages, ids, positions, lengths, slots, cores)
+        return result
+
+    def device_stage():
+        header.copy_(header_host, non_blocking=True)
+        return compute()
+
+    def check(expected):
+        assert_tensors(result, expected)
+        for full, guard in arrays:
+            assert_tensors((full[:guard], full[-guard:]), (torch.full((guard,), canary, dtype=full.dtype),) * 2)
+
+    staging[0].zero_()
+    update(0)
+    legacy()
+    expected = tuple(t.cpu().clone() for t in result)
+    for cores in (1, 7, 8):
+        compute(cores)
+        check(expected)
+    report["host_inputs"] = measure(legacy, args.repeats)
+    report["one_upload_and_kernel"] = measure(device_stage, args.repeats)
+    report["kernel_only"] = measure(compute, args.repeats)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        compute()
+    update(17)
+    expected = tuple(t.cpu().clone() for t in legacy())
+    graph.replay()
+    check(expected)
+    report["graph_replay"] = measure(graph.replay, args.repeats)
+
+    runner = object.__new__(NPUModelRunner310)
+    runner.device, runner.pin_memory = device, True
+    runner._dflash_prepare_target_inputs = runner._keep_dflash_drafts_on_device = True
+    runner._dflash_target_headers = None
+    runner._dflash_trace_limit = runner._dflash_trace_step = 0
+    runner.dcp_size = 1
+    runner.use_async_scheduling = runner.uses_mrope = runner.enable_prompt_embeds = False
+    runner.num_spec_tokens = k
+    runner.attn_state = AscendAttentionState.SpecDecoding
+    runner.positions, runner.seq_lens = positions, lengths
+    runner.input_ids = SimpleNamespace(gpu=ids, np=staging[0].numpy())
+    runner._make_buffer = lambda *size, dtype: CpuGpuBuffer(*size, dtype=dtype, device=device, pin_memory=True)
+    req_ids = [str(row) for row in range(batch)]
+    runner.input_batch = SimpleNamespace(
+        req_ids=req_ids, num_computed_tokens_cpu=header_host[0].numpy(), prev_sampled_token_ids=None
+    )
+    snapshot = _ResidentDraftBatch(drafts, req_ids.copy())
+    runner._drafts_pending_readback = snapshot
+    runner._resident_dflash_drafts = {req_id: (snapshot, row) for row, req_id in enumerate(req_ids)}
+    runner._consumed_dflash_drafts = {}
+    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={req_id: [_DEVICE_DRAFT_PLACEHOLDER] * k for req_id in req_ids})
+    block_table = SimpleNamespace(block_tables=[
+        SimpleNamespace(block_size=page, get_device_tensor=lambda n, table=table: table[:n],
+                        slot_mapping=SimpleNamespace(gpu=slot))
+        for page, table, slot in zip(pages, tables, slots)
+    ])
+    selected = runner._select_resident_target_inputs(scheduler, np.full(batch, width, np.int32), block_table)
+    assert selected is snapshot
+    runner._prepare_resident_target_inputs(selected, block_table)
+    check(expected)
+    assert not runner._resident_dflash_drafts and len(runner._consumed_dflash_drafts) == batch
+    assert runner._select_resident_target_inputs(scheduler, np.full(batch, width, np.int32), block_table) is None
+    report["runner_adapter_bitwise"] = True
+
+    update(31, invalid=True)
+    start, anchor = header_host.numpy()
+    live = start >= 0
+    pos = np.where(live[:, None], start[:, None] + lanes, 0)
+    values = np.maximum(np.column_stack((anchor, draft_host.numpy())), 0)
+    maps = []
+    for host, page in zip(hosts, pages):
+        physical = host[rows, pos // page]
+        maps.append(np.where(live[:, None] & (physical >= 0), physical * page + pos % page, -1).ravel())
+    graph.replay()
+    check(tuple(torch.from_numpy(v) for v in (
+        np.where(live[:, None], values, 0).ravel(),
+        pos.astype(np.int64).ravel(),
+        np.where(live, start + width, 0),
+        *maps,
+    )))
+    report.update(kv_groups=list(pages), table_widths=list(columns), host_uploads={"baseline": 7, "device": 1},
+                  bitwise_dynamic_bulk=True, padding_and_invalid_bitwise=True, canaries_intact=True)
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -836,17 +1120,17 @@ def main():
         "--suite",
         choices=(
             "greedy", "metadata", "mask", "draft_return", "target_sampler", "target_replay",
-            "device_draft_ids", "block_table_reuse", "context_staging",
+            "device_draft_ids", "block_table_reuse", "context_staging", "target_input",
         ),
         required=True,
     )
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--batch", type=int, choices=(1, 16, 48), default=48)
+    parser.add_argument("--batch", type=int, choices=(1, 16, 48, 64), default=48)
     parser.add_argument("--k", type=int, choices=(5, 7), default=5)
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--vocab-size", type=int, default=248320)
-    parser.add_argument("--overlap", action="store_true", help="Sweep device and CPU overlap in device_draft_ids")
+    parser.add_argument("--overlap", action="store_true", help="Include producer work in handoff and replay probes")
     parser.add_argument("--fixed-only", action="store_true", help="For greedy, skip current sampler timing")
     parser.add_argument("--library", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -862,7 +1146,7 @@ def main():
         "versions": {name: metadata.version(name) for name in ("torch", "torch-npu", "vllm", "vllm-ascend")},
     }
     try:
-        if args.suite in ("metadata", "mask"):
+        if args.suite in ("metadata", "mask", "target_input"):
             if not args.library or not args.library.is_file():
                 raise ValueError("metadata probes require --library pointing to the DFlash prepare binding")
             torch.ops.load_library(str(args.library.resolve()))
@@ -876,6 +1160,7 @@ def main():
             "metadata": metadata_case,
             "mask": mask_case,
             "draft_return": draft_return_case,
+            "target_input": target_input_case,
         }
         cases[args.suite](args.batch, args.k, device, args, report)
         report["status"] = "PASSED"

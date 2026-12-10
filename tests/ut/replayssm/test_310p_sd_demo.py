@@ -228,7 +228,7 @@ class TestReplaySSM310PServe(unittest.TestCase):
             node
             for node in runner_class.body
             if isinstance(node, ast.FunctionDef)
-            and node.name in ("_update_states", "_restore_replayssm_sd_deferred_state")
+            and node.name in ("_update_states", "_restore_replayssm_sd_deferred_state", "_wait_num_accepted_tokens")
         ]
 
         class BaseRunner:
@@ -294,9 +294,14 @@ class TestReplaySSM310PServe(unittest.TestCase):
                     self.assertIs(_trace.active_trace(), native)
                 native.finish(torch.zeros(1, 8), torch.tensor([[4]]), torch.tensor([[4]]))
 
-            config.write_text(json.dumps({"output": str(root / "replay"), "reference": str(root / "native")}))
+            config.write_text(json.dumps({
+                "output": str(root / "replay"),
+                "reference": str(root / "native"),
+                "status_variant": 4,
+            }))
             replay = _trace.ReplaySSM310Trace(str(config), 0)
             replay.begin("replay", [], 0, 1)
+            self.assertEqual(replay.record["status_variant"], 4)
             with self.assertRaisesRegex(ValueError, "input token mismatch"), replay.forward(torch.tensor([9])):
                 self.fail("A mismatched input must be rejected before model forward")
             with replay.forward(torch.tensor([3])):
@@ -338,7 +343,27 @@ class TestReplaySSM310PServe(unittest.TestCase):
         self.assertEqual(_cache.replayssm_sd_ring_len(16, 7), 32)
         self.assertEqual(_cache.replayssm_sd_ring_capacity(config), 96)
 
-    def _check_verify_dispatch(self, lengths, k, method, dispatch):
+    def test_cube_history_probe_uses_full_b64_dflash_k5_only(self):
+        self._check_verify_dispatch([6] * 64, 5, "dflash", (6, 4, 4), cube_history_probe=True)
+        self._check_verify_dispatch([6] * 63, 5, "dflash", (6, 2, 4), cube_history_probe=True)
+        self._check_verify_dispatch([6] * 63 + [5], 5, "dflash", (6, 2, 4), cube_history_probe=True)
+        self._check_verify_dispatch([6] * 64, 5, "dflash", (6, 2, 4), cube_history_probe=True, num_prefills=1)
+        self._check_verify_dispatch([6] * 64, 5, "mtp", (6, 1, 1), cube_history_probe=True)
+
+    def test_candidate_pairs_probe_uses_full_b64_dflash_k5_only(self):
+        self._check_verify_dispatch([6] * 64, 5, "dflash", (6, 5, 4), candidate_pairs_probe=True)
+        self._check_verify_dispatch(
+            [6] * 64, 5, "dflash", (6, 5, 4), cube_history_probe=True, candidate_pairs_probe=True
+        )
+        self._check_verify_dispatch([6] * 63, 5, "dflash", (6, 2, 4), candidate_pairs_probe=True)
+        self._check_verify_dispatch([6] * 63 + [5], 5, "dflash", (6, 2, 4), candidate_pairs_probe=True)
+        self._check_verify_dispatch([5] * 64, 4, "dflash", (6, 1, 2), candidate_pairs_probe=True)
+        self._check_verify_dispatch([8] * 64, 7, "dflash", (8, 2, 2), candidate_pairs_probe=True)
+        self._check_verify_dispatch([6] * 64, 5, "dflash", (6, 2, 4), candidate_pairs_probe=True, num_prefills=1)
+
+    def _check_verify_dispatch(
+        self, lengths, k, method, dispatch, *, cube_history_probe=False, candidate_pairs_probe=False, num_prefills=0
+    ):
         width, verify_variant, compact_variant = dispatch
         rows = len(lengths)
         tokens = sum(lengths)
@@ -351,6 +376,8 @@ class TestReplaySSM310PServe(unittest.TestCase):
         ring_slots = slots.flip(0)
         zero = torch.zeros(rows, dtype=torch.int32)
         meta = SimpleNamespace(
+            num_decodes=0,
+            num_prefills=num_prefills,
             replayssm_sd_block_slots=slots,
             replayssm_sd_ring_slots=ring_slots,
             replayssm_sd_positions=zero,
@@ -377,7 +404,11 @@ class TestReplaySSM310PServe(unittest.TestCase):
         _serve.initialize_replayssm_sd_310p(
             layer,
             SimpleNamespace(
-                additional_config={"replayssm_sd": True},
+                additional_config={
+                    "replayssm_sd": True,
+                    "decode_probe_replayssm_cube_history": cube_history_probe,
+                    "decode_probe_replayssm_candidate_pairs": candidate_pairs_probe,
+                },
                 speculative_config=SimpleNamespace(method=method, num_speculative_tokens=k),
                 scheduler_config=SimpleNamespace(max_num_seqs=rows),
                 compilation_config=SimpleNamespace(max_cudagraph_capture_size=0),

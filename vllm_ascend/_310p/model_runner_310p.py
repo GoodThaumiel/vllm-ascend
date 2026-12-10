@@ -21,15 +21,16 @@ import math
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from time import perf_counter_ns
+from time import perf_counter_ns, time_ns
 from typing import Any, cast
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch_npu
+from vllm import envs
 from vllm.config import CUDAGraphMode
-from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.distributed import get_tensor_model_parallel_rank, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
@@ -45,12 +46,13 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.outputs import DraftTokenIds, SamplerOutput
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_ascend import envs as ascend_envs
 from vllm_ascend._310p.block_table import MultiGroupBlockTable as MultiGroupBlockTable310
 from vllm_ascend._310p.dflash_config import dflash_prefix_align_enabled
+from vllm_ascend._310p.dflash_handoff import uniform_greedy_verify, vocab_parallel_greedy_ids
 from vllm_ascend._310p.dflash_kv_layout import dflash_blocks_per_request, dflash_shared_kv_layout
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_dflash_private_page_bytes, get_310p_shared_cache_slots
@@ -73,6 +75,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.distributed.utils import get_decode_context_model_parallel_world_size
 from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, AscendParallelLMHead, VocabParallelMode
 from vllm_ascend.spec_decode.utils import (
     update_num_computed_tokens_for_batch_change,
 )
@@ -87,6 +90,7 @@ from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 _NGRAM_GRAPH_UNIFORM_DECODE_QUERY_LEN = 1
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
 _DEVICE_DRAFT_PLACEHOLDER = -3
+_FP32_EXACT_INTEGER_LIMIT = 1 << 24
 
 
 @dataclass
@@ -124,6 +128,9 @@ class NPUModelRunner310(NPUModelRunner):
     _spec_dummy_capture: bool = False
     _keep_dflash_drafts_on_device: bool = False
     _dflash_timing_trace: bool = False
+    _dflash_prepare_target_inputs: bool = False
+    _defer_inline_draft_validation: bool = False
+    _dflash_drafts_to_validate: _ResidentDraftBatch | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -147,6 +154,15 @@ class NPUModelRunner310(NPUModelRunner):
         self._keep_dflash_drafts_on_device = bool(
             (self.vllm_config.additional_config or {}).get("dflash_device_draft_ids", False)
         )
+        self._defer_inline_draft_validation = (
+            self._keep_dflash_drafts_on_device
+            and (self.vllm_config.additional_config or {}).get("dflash_inline_draft_slots", False)
+            and self.vllm_config.kv_transfer_config is None
+        )
+        self._dflash_prepare_target_inputs = self._dflash_target_handoff and bool(
+            (self.vllm_config.additional_config or {}).get("dflash_prepare_target_inputs", False)
+        )
+        self._dflash_target_headers = None
         self._uniform_dflash_sample = False
         self._drafts_pending_readback: _ResidentDraftBatch | None = None
         self._resident_dflash_drafts: dict[str, tuple[_ResidentDraftBatch, int]] = {}
@@ -258,7 +274,9 @@ class NPUModelRunner310(NPUModelRunner):
             # slot-mapping kernel (reads block_table.gpu) for stream ordering;
             # 310P uses CPU NumPy for slot_mapping and needs this barrier on
             # layout-change steps only.
+            self._trace_dflash("target_layout_change_wait_begin")
             torch.npu.current_stream().synchronize()
+            self._trace_dflash("target_layout_change_wait_end")
         return deferred
 
     @contextmanager
@@ -614,10 +632,12 @@ class NPUModelRunner310(NPUModelRunner):
             out=positions_np,
         )
         block_table = cast(MultiGroupBlockTable310, self.input_batch.block_table)
-        block_table.compute_slot_mapping(
-            req_indices,
-            positions_np[:total_num_scheduled_tokens],
-        )
+        resident_target = self._select_resident_target_inputs(scheduler_output, num_scheduled_tokens, block_table)
+        if resident_target is None:
+            block_table.compute_slot_mapping(
+                req_indices,
+                positions_np[:total_num_scheduled_tokens],
+            )
 
         if self.use_dcp:
             self.dcp_manager.init_batch_info(
@@ -719,7 +739,10 @@ class NPUModelRunner310(NPUModelRunner):
         if not is_rc_device():
             self.query_start_loc.gpu[num_reqs + 1 :].fill_(-1)
 
-        self._prepare_input_ids(scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens)
+        if resident_target is None:
+            self._prepare_input_ids(scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens)
+        else:
+            self._prepare_resident_target_inputs(resident_target, block_table)
         if self.uses_mrope:
             self._calc_mrope_positions(scheduler_output)
             self.mrope_positions.gpu.copy_(
@@ -744,20 +767,18 @@ class NPUModelRunner310(NPUModelRunner):
         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
         self.num_scheduled_tokens.copy_to_gpu(num_reqs)
         num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        self.positions[:total_num_scheduled_tokens].copy_(
-            self._positions_cpu_buf[:total_num_scheduled_tokens],
-            non_blocking=True,
-        )
-        if need_async_num_computed_update:
-            self.seq_lens[:num_reqs] = self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-            if is_rc_device():
-                tail_len = self.seq_lens.shape[0] - num_reqs
-                if tail_len > 0:
+        if resident_target is None:
+            self.positions[:total_num_scheduled_tokens].copy_(
+                self._positions_cpu_buf[:total_num_scheduled_tokens],
+                non_blocking=True,
+            )
+            if need_async_num_computed_update:
+                self.seq_lens[:num_reqs] = self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+                if is_rc_device() and self.seq_lens.shape[0] > num_reqs:
                     self.seq_lens[num_reqs:].copy_(
                         self.optimistic_seq_lens_cpu[num_reqs:].to(self.device, non_blocking=True),
                     )
-        else:
-            if is_rc_device():
+            elif is_rc_device():
                 self.seq_lens.copy_(
                     self.optimistic_seq_lens_cpu[: self.seq_lens.shape[0]],
                     non_blocking=True,
@@ -845,10 +866,74 @@ class NPUModelRunner310(NPUModelRunner):
         self._trace_dflash("target_input_end", attn_state=attn_state.name)
         return logits_indices, spec_decode_metadata, total_num_scheduled_tokens
 
+    def _select_resident_target_inputs(self, scheduler_output, num_scheduled_tokens, block_table):
+        if (
+            not self._dflash_prepare_target_inputs
+            or not self._keep_dflash_drafts_on_device
+            or self.use_async_scheduling
+            or self.num_spec_tokens != 5
+            or self.attn_state != AscendAttentionState.SpecDecoding
+            or self.use_dcp
+            or self.uses_mrope
+            or self.enable_prompt_embeds
+            or is_rc_device()
+            or self.input_batch.prev_sampled_token_ids is not None
+            or getattr(self, "_replayssm_trace", None) is not None
+            or len(block_table.block_tables) != 4
+        ):
+            return None
+        snapshot = self._drafts_pending_readback
+        scheduled = scheduler_output.scheduled_spec_decode_tokens
+        if (
+            snapshot is None
+            or len(scheduled) != 64
+            or snapshot.req_ids != self.input_batch.req_ids
+            or snapshot.token_ids.shape != (64, 5)
+            or len(num_scheduled_tokens) != 64
+            or not np.all(num_scheduled_tokens == 6)
+        ):
+            return None
+        placeholder = [_DEVICE_DRAFT_PLACEHOLDER] * 5
+        for row, req_id in enumerate(snapshot.req_ids):
+            resident = self._resident_dflash_drafts.get(req_id)
+            if (
+                scheduled.get(req_id) != placeholder
+                or resident is None
+                or resident[0] is not snapshot
+                or resident[1] != row
+            ):
+                return None
+        return snapshot
+
+    def _prepare_resident_target_inputs(self, snapshot: _ResidentDraftBatch, block_table) -> None:
+        if self._dflash_target_headers is None:
+            self._dflash_target_headers = self._make_buffer(2, 64, dtype=torch.int32)
+        headers = self._dflash_target_headers
+        headers.np[0] = self.input_batch.num_computed_tokens_cpu[:64]
+        headers.np[1] = self.input_ids.np[:384:6]
+        headers.copy_to_gpu()
+        tables = block_table.block_tables
+        torch.ops.dflash_310p.prepare_target_(
+            headers.gpu,
+            snapshot.token_ids,
+            [table.get_device_tensor(64) for table in tables],
+            [table.block_size for table in tables],
+            self.input_ids.gpu[:384],
+            self.positions[:384],
+            self.seq_lens[:64],
+            [table.slot_mapping.gpu[:384] for table in tables],
+            7,
+        )
+        for row, req_id in enumerate(snapshot.req_ids):
+            self._resident_dflash_drafts.pop(req_id)
+            self._consumed_dflash_drafts[req_id] = snapshot, row, 5
+        self._trace_dflash("target_input_device_prepare", rows=64, tokens=384)
+
     def _trace_dflash(self, phase: str, **fields) -> None:
         if 0 < self._dflash_trace_step <= self._dflash_trace_limit:
             if self._dflash_timing_trace:
                 fields["host_ns"] = perf_counter_ns()
+                fields["epoch_ns"] = time_ns()
             logger.info(
                 "310P DFlash stage rank=%d step=%d phase=%s %s",
                 get_tensor_model_parallel_rank(),
@@ -901,30 +986,109 @@ class NPUModelRunner310(NPUModelRunner):
                     compact_status=layer._replayssm_sd_compact_status[:compact_size].cpu().unique().tolist(),
                 )
 
-    def _sample(self, logits, spec_decode_metadata):
+    def _can_use_uniform_dflash_sampler(self, spec_decode_metadata) -> bool:
+        return (
+            self._dflash_target_handoff
+            and getattr(self, "_dflash_target_graph", None) is not None
+            and spec_decode_metadata is not None
+            and not self.num_discarded_requests
+            and not self.use_async_scheduling
+            and self.speculative_config.rejection_sample_method != "synthetic"
+            and not lmhead_tp_enable()
+            and isinstance(self.rejection_sampler, AscendRejectionSampler310)
+        )
+
+    def _compute_greedy_target_ids(
+        self,
+        hidden_states: torch.Tensor,
+        scheduler_output: SchedulerOutput,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> torch.Tensor | None:
+        if (
+            not (self.vllm_config.additional_config or {}).get("dflash_sharded_target_argmax", False)
+            or scheduler_output.has_structured_output_requests
+            or self.lora_config is not None
+            or self.num_prompt_logprobs
+            or envs.VLLM_COMPUTE_NANS_IN_LOGITS
+            or getattr(envs, "VLLM_RAISE_ON_LOGIT_NANS", False)
+            or getattr(self, "_replayssm_trace", None) is not None
+            or not self._can_use_uniform_dflash_sampler(spec_decode_metadata)
+        ):
+            return None
+        assert spec_decode_metadata is not None
+        descriptor = self._dflash_target_graph
+        batch = len(spec_decode_metadata.num_draft_tokens)
+        if (
+            not descriptor.uniform
+            or descriptor.num_reqs != batch
+            or descriptor.num_tokens != hidden_states.shape[0]
+            or hidden_states.shape[0] != batch * (self.num_spec_tokens + 1)
+            or not self.rejection_sampler.can_sample_uniform_greedy(
+                spec_decode_metadata, self.input_batch.sampling_metadata, self.num_spec_tokens
+            )
+        ):
+            return None
+        # Qwen's outer model delegates compute_logits to the language model.
+        model = self.get_model()
+        if self.model_config.hf_text_config.model_type not in (
+            "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"
+        ):
+            return None
+        language_model = getattr(model, "language_model", model)
+        lm_head = getattr(language_model, "lm_head", None)
+        processor = getattr(language_model, "logits_processor", None)
+        if (
+            not isinstance(lm_head, AscendParallelLMHead)
+            or lm_head.parallel_mode is not VocabParallelMode.STANDARD
+            or lm_head.tp_size != 2
+            or lm_head.num_added_embeddings
+            or not isinstance(processor, AscendLogitsProcessor)
+            or not callable(getattr(language_model, "compute_logits_local", None))
+            or processor.logits_as_input
+            or not processor.use_all_gather
+            or processor.scale != 1
+            or processor.soft_cap is not None
+            or not lm_head.num_embeddings_per_partition < processor.org_vocab_size <= _FP32_EXACT_INTEGER_LIMIT
+            or processor.org_vocab_size != lm_head.org_vocab_size
+            or processor.org_vocab_size != self.input_batch.vocab_size
+        ):
+            return None
+        # The selection above uses only shared batch and vocabulary metadata.
+        # Both ranks enter the same collective even when the last shard is padded.
+        self._trace_dflash("target_shard_argmax_begin", logits_rows=hidden_states.shape[0])
+        shard = lm_head.shard_indices
+        target_ids = vocab_parallel_greedy_ids(
+            language_model.compute_logits_local(hidden_states),
+            shard.org_vocab_start_index,
+            shard.num_org_vocab_padding,
+            tensor_model_parallel_all_gather,
+        )
+        self._trace_dflash("target_shard_argmax_enqueued", rows=target_ids.numel())
+        return target_ids
+
+    def _sample(self, logits, spec_decode_metadata, *, greedy_target_ids=None):
         self._uniform_dflash_sample = False
         trace = getattr(self, "_replayssm_trace", None)
         if trace is None or not trace.record:
-            self._trace_dflash("target_sample_begin", logits_rows=logits.shape[0])
+            projected = logits if greedy_target_ids is None else greedy_target_ids
+            assert projected is not None
+            self._trace_dflash("target_sample_begin", logits_rows=projected.shape[0])
             output = None
-            if (
-                self._dflash_target_handoff
-                and getattr(self, "_dflash_target_graph", None) is not None
-                and spec_decode_metadata is not None
-                and not self.num_discarded_requests
-                and not self.use_async_scheduling
-                and self.speculative_config.rejection_sample_method != "synthetic"
-                and not lmhead_tp_enable()
-                and isinstance(self.rejection_sampler, AscendRejectionSampler310)
-            ):
+            if greedy_target_ids is not None or self._can_use_uniform_dflash_sampler(spec_decode_metadata):
+                assert spec_decode_metadata is not None
                 if self._dflash_greedy_lanes is None:
                     self._dflash_greedy_lanes = torch.arange(
                         self.num_spec_tokens + 1, dtype=torch.int32, device=self.device
                     )
-                output = self.rejection_sampler.try_uniform_greedy(
-                    spec_decode_metadata, logits, self.input_batch.sampling_metadata,
-                    self._dflash_greedy_lanes, self.input_batch.vocab_size,
-                )
+                if greedy_target_ids is None:
+                    output = self.rejection_sampler.try_uniform_greedy(
+                        spec_decode_metadata, logits, self.input_batch.sampling_metadata,
+                        self._dflash_greedy_lanes, self.input_batch.vocab_size,
+                    )
+                else:
+                    target = greedy_target_ids.reshape(-1, self.num_spec_tokens + 1)
+                    drafts = spec_decode_metadata.draft_token_ids.reshape(-1, self.num_spec_tokens)
+                    output = SamplerOutput(uniform_greedy_verify(target, drafts, self._dflash_greedy_lanes), None)
                 if output is not None:
                     self._uniform_dflash_sample = True
                     self._trace_dflash("target_sample_uniform_greedy")
@@ -949,6 +1113,8 @@ class NPUModelRunner310(NPUModelRunner):
         return output
 
     def _copy_draft_token_ids_to_cpu(self, scheduler_output: SchedulerOutput, zeros_only: bool = False) -> None:
+        if self._dflash_drafts_to_validate is not None:
+            raise RuntimeError("DFlash draft copy buffer is still awaiting validation")
         super()._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=zeros_only)
         if not self._keep_dflash_drafts_on_device:
             return
@@ -981,16 +1147,31 @@ class NPUModelRunner310(NPUModelRunner):
             self._resident_dflash_drafts[req_id] = snapshot, row
         self._drafts_pending_readback = snapshot
 
+    def _device_draft_slots_for_output(self, req_ids: list[str]) -> list[list[int]] | None:
+        snapshot = self._drafts_pending_readback if self._keep_dflash_drafts_on_device else None
+        config = self.vllm_config
+        if (
+            snapshot is None
+            or config.kv_transfer_config is not None
+            or not (config.additional_config or {}).get("dflash_inline_draft_slots", False)
+        ):
+            return None
+        if req_ids == snapshot.req_ids:
+            slots = [[_DEVICE_DRAFT_PLACEHOLDER] * self.num_spec_tokens for _ in req_ids]
+        else:
+            resident = set(snapshot.req_ids)
+            slots = [[_DEVICE_DRAFT_PLACEHOLDER] * self.num_spec_tokens if rid in resident else [] for rid in req_ids]
+        self._trace_dflash("draft_slots_in_sample_output", rows=len(req_ids))
+        return slots
+
     def _read_back_consumed_dflash_drafts(self, *, restore_cpu_mirror: bool = True) -> None:
         snapshot = self._drafts_pending_readback
         if snapshot is not None:
-            assert self.draft_token_ids_event is not None and self.draft_token_ids_cpu is not None
-            self._trace_dflash("draft_deferred_readback_begin")
-            self.draft_token_ids_event.synchronize()
-            self._trace_dflash("draft_deferred_readback_end")
-            host_ids = self.draft_token_ids_cpu[: len(snapshot.req_ids), : self.num_spec_tokens].tolist()
-            self.drafter.validate_draft_token_ids(host_ids)
-            snapshot.host_ids = host_ids
+            if not restore_cpu_mirror and self._defer_inline_draft_validation:
+                assert self._dflash_drafts_to_validate is None
+                self._dflash_drafts_to_validate = snapshot
+            else:
+                self._validate_dflash_drafts(snapshot, copy_ready=False, retain_ids=True)
             self._drafts_pending_readback = None
         if not restore_cpu_mirror:
             self._consumed_dflash_drafts.clear()
@@ -1006,6 +1187,36 @@ class NPUModelRunner310(NPUModelRunner):
             start = self.input_batch.num_tokens_no_spec[row]
             self.input_batch.token_ids_cpu[row, start : start + count] = tokens
         self._consumed_dflash_drafts.clear()
+
+    def _validate_dflash_drafts(
+        self, snapshot: _ResidentDraftBatch, *, copy_ready: bool, retain_ids: bool
+    ) -> None:
+        assert self.draft_token_ids_event is not None and self.draft_token_ids_cpu is not None
+        if not copy_ready:
+            self._trace_dflash("draft_deferred_readback_begin")
+            self.draft_token_ids_event.synchronize()
+            self._trace_dflash("draft_deferred_readback_end")
+        width = self.num_spec_tokens if retain_ids else 1
+        host_ids = self.draft_token_ids_cpu[: len(snapshot.req_ids), :width].tolist()
+        self.drafter.validate_draft_token_ids(host_ids)
+        if retain_ids:
+            snapshot.host_ids = host_ids
+
+    def _order_dflash_draft_buffer_reuse(self) -> bool:
+        if self._dflash_drafts_to_validate is None:
+            return False
+        # Keep the graph's old output alive on the copy stream before the
+        # next replay writes to the same address. This wait is on the device.
+        assert self.draft_token_ids_event is not None
+        torch.npu.current_stream().wait_event(self.draft_token_ids_event)
+        return True
+
+    def _finish_dflash_draft_validation(self, *, sampled_copy_ready: bool) -> None:
+        snapshot = self._dflash_drafts_to_validate
+        if snapshot is not None:
+            retain_ids = any(req_id in self._resident_dflash_drafts for req_id in snapshot.req_ids)
+            self._validate_dflash_drafts(snapshot, copy_ready=sampled_copy_ready, retain_ids=retain_ids)
+            self._dflash_drafts_to_validate = None
 
     def _stage_resident_dflash_drafts(self, scheduler_output: SchedulerOutput, cu_num_tokens: np.ndarray) -> None:
         copies: dict[int, tuple[torch.Tensor, list[int], list[int]]] = {}
@@ -1153,6 +1364,16 @@ class NPUModelRunner310(NPUModelRunner):
                     graph = self.model.concrete_aclgraph_entries.get(descriptor)
                     if graph is not None and graph.aclgraph is not None:
                         self._dflash_target_graph = descriptor
+                        if (
+                            self._dflash_target_handoff
+                            and not self.use_async_scheduling
+                            and not self.enable_enpu
+                            and not forward_context.capturing
+                            and not graph.aclgraph.tasks
+                        ):
+                            # MRv1 310P overrides the base forward that normally
+                            # binds the attention backend to the graph wrapper.
+                            self.model.set_attn_backend(self.attn_backend)
         model_inputs: dict[str, Any] = {
             "input_ids": input_ids,
             "positions": positions,
@@ -1192,7 +1413,9 @@ class NPUModelRunner310(NPUModelRunner):
             self._trace_dflash("target_device_metadata_replay")
         elif self.enable_enpu or update_before_replay:
             if update_before_replay:
+                self._trace_dflash("target_graph_update_wait_begin")
                 torch.npu.current_stream().synchronize()
+                self._trace_dflash("target_graph_update_wait_end")
             self._update_full_graph_params_if_needed(
                 forward_context,
                 num_tokens_padded,

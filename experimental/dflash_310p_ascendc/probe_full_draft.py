@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend._310p.attention.dflash_splitfuse import DFlashSplitFuse310
 from vllm_ascend._310p.dflash_handoff import (
@@ -18,7 +19,7 @@ from vllm_ascend._310p.dflash_handoff import (
     score_selector_edges,
 )
 
-from .bench_graph_gaps import assert_tensors, capture
+from .bench_graph_gaps import assert_tensors, capture, measure
 
 
 def probe_mask(batch, k, device, repeats):
@@ -167,7 +168,8 @@ def probe_sampled_prepare(batch, k, device, repeats):
     return {"legacy": run(legacy), "fused": run(fused)}
 
 
-def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False, fuse_sampled_prepare=False):
+def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False, fuse_sampled_prepare=False,
+                   eager_fallback=False):
     """Exercise the production capture body with toy weights and real KV operations."""
     from vllm_ascend._310p.spec_decode.dflash_proposer_310 import (
         AscendDFlashProposer310,
@@ -308,6 +310,75 @@ def probe_pipeline(batch, k, device, repeats, reuse_target_tables=False, fuse_sa
     def check(actual):
         assert_tensors(actual, expected)
 
+    if eager_fallback:
+        from vllm_ascend.attention.attention_v1 import AscendAttentionState
+
+        if not reuse_target_tables:
+            raise ValueError("The device fallback probe requires --reuse-target-tables")
+        host_table = tables[0].cpu()
+        block_table = SimpleNamespace(
+            get_device_tensor=lambda rows: tables[0, :rows],
+            num_blocks_per_row=torch.full((batch,), 2, dtype=torch.int32).numpy(),
+        )
+        phases = set()
+        proposer.runner.input_batch.block_table = [block_table]
+        proposer.runner._trace_dflash = lambda phase, **fields: phases.add(phase)
+        proposer.reuse_target_block_tables = True
+        proposer._full_draft_hidden = inputs.hidden
+        proposer._context_capacity = aligned
+        proposer._positions_in = torch.zeros_like(inputs.positions)
+        proposer._context_out = inputs.context
+        proposer._host_tables = lambda rows: [host_table[:rows]]
+        proposer.store_context_on_skip = False
+        proposer.use_cuda_graph = True
+        proposer.max_model_len = 256
+
+        def store_context(hidden, positions, slots):
+            proposer.model.precompute_and_store_context_kv(hidden, positions, slots)
+
+        def forward(_, mode, descriptor, *, device_prepare):
+            assert mode == CUDAGraphMode.NONE and descriptor is None
+            rotary.query_tables = None if device_prepare else rope_tables
+            proposer._capture_full_draft = device_prepare
+            try:
+                return proposer._run_merged_draft(count)
+            finally:
+                rotary.query_tables = None
+
+        # Use the real propose path with toy attention and weights, minus the
+        # service's forward context, which this model fixture does not consume.
+        proposer._store_context = store_context
+        proposer._forward = forward
+        cad = SimpleNamespace(num_reqs=batch, num_actual_tokens=count, query_start_loc=inputs.offsets,
+                              query_start_loc_cpu=inputs.offsets.cpu(), is_prefilling=None,
+                              attn_state=AscendAttentionState.SpecDecoding)
+        spec = SimpleNamespace(num_draft_tokens=[k] * batch)
+        assert proposer.can_propose_device_draft(None, cad, spec)
+        target_ids = torch.zeros(count, **options)
+        hidden = inputs.hidden.clone()
+
+        def run(device_prepare):
+            proposer.fuse_sampled_prepare = device_prepare and fuse_sampled_prepare
+            inputs.table_counts = table_counts if device_prepare else None
+            extra = {"sampled_token_ids_gpu": sampled} if device_prepare else {}
+            return proposer._propose(k, target_ids, pos, hidden, anchor, None, cad, None, None, rejected, **extra)
+
+        for seed in (0, 1):
+            set_input(seed)
+            sampled = inputs.sampled.clone()
+            pos = inputs.positions[:count].clone()
+            anchor, rejected = accepted_draft_anchor(sampled, vocab)
+            phases.clear()
+            expected_tokens = run(False).cpu()
+            assert "draft_prepare_readback_end" in phases
+            key.zero_()
+            value.zero_()
+            phases.clear()
+            assert_tensors((run(True),), (expected_tokens,))
+            assert "draft_device_prepare" in phases and "draft_prepare_readback_end" not in phases
+        return {"legacy": measure(lambda: run(False), repeats), "device_prepare": measure(lambda: run(True), repeats),
+                "bitwise": True}
+
     def update():
         set_input(1)
         snapshot()
@@ -325,6 +396,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reuse-target-tables", action="store_true", help="Compare device table reuse with host tables")
     parser.add_argument("--fuse-sampled-prepare", action="store_true", help="Test the fused prepare in the full pipeline")
+    parser.add_argument("--eager-fallback", action="store_true", help="Compare the device and host fallback paths")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--k", type=int, choices=range(1, 8), nargs="+", default=[5, 7])
     parser.add_argument("--repeats", type=int, default=10)
@@ -337,15 +409,17 @@ def main():
     torch.ops.load_library(str(args.library.resolve(strict=True)))
     probe = {"mask": probe_mask, "selector": probe_selector, "pipeline": probe_pipeline,
              "sampled_prepare": probe_sampled_prepare}[args.suite]
-    if args.reuse_target_tables or args.fuse_sampled_prepare:
+    if args.reuse_target_tables or args.fuse_sampled_prepare or args.eager_fallback:
         if args.suite != "pipeline":
             parser.error("--reuse-target-tables and --fuse-sampled-prepare require --suite pipeline")
         from functools import partial
 
-        probe = partial(probe, reuse_target_tables=args.reuse_target_tables, fuse_sampled_prepare=args.fuse_sampled_prepare)
+        probe = partial(probe, reuse_target_tables=args.reuse_target_tables,
+                        fuse_sampled_prepare=args.fuse_sampled_prepare, eager_fallback=args.eager_fallback)
     report = {
         "suite": args.suite, "batch": args.batch, "device": torch.npu.get_device_name(device),
-        "reuse_target_tables": args.reuse_target_tables, "fuse_sampled_prepare": args.fuse_sampled_prepare, "cases": {},
+        "reuse_target_tables": args.reuse_target_tables, "fuse_sampled_prepare": args.fuse_sampled_prepare,
+        "eager_fallback": args.eager_fallback, "cases": {},
     }
     for k in args.k:
         print(f"Capturing {args.suite} B={args.batch} K={k}", flush=True)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from enum import Enum
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
@@ -8,6 +9,11 @@ from unittest.mock import Mock, patch
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+class GraphMode(Enum):
+    NONE = 0
+    FULL = 1
 
 
 class Prefill310GmmTest(unittest.TestCase):
@@ -26,6 +32,7 @@ class Prefill310GmmTest(unittest.TestCase):
                 "vllm.forward_context": SimpleNamespace(
                     get_forward_context=lambda: self.context, is_forward_context_available=lambda: True
                 ),
+                "vllm.config": SimpleNamespace(CUDAGraphMode=GraphMode),
             },
         ):
             self.ops = run_path(str(ROOT / "vllm_ascend/_310p/ops/prefill_gmm.py"))
@@ -138,3 +145,22 @@ class Prefill310GmmTest(unittest.TestCase):
             ops.gmm2 = Mock()
             self.assertTrue(self.ops["prefill_gmm_available"]())
             self.assertIs(self.ops["prefill_gmm_ops"](), ops)
+
+    def test_verify_probe_is_limited_to_full_b64_target(self):
+        probe = self.ops["target_full_decode_b64"]
+        self.context.cudagraph_runtime_mode = GraphMode.FULL
+        self.context.batch_descriptor = SimpleNamespace(uniform=True, num_reqs=64, num_tokens=384)
+        self.assertTrue(probe(384, enabled=True))
+        self.assertFalse(probe(384, enabled=False))
+        self.assertFalse(probe(448, enabled=True))
+        self.context.batch_descriptor.num_tokens = 448
+        self.assertFalse(probe(384, enabled=True))
+        self.context.batch_descriptor.num_tokens = 384
+        self.context.batch_descriptor.uniform = False
+        self.assertFalse(probe(384, enabled=True))
+        self.context.batch_descriptor.uniform = True
+        self.context.is_draft_model = True
+        self.assertFalse(probe(384, enabled=True))
+        self.context.is_draft_model = False
+        self.context.cudagraph_runtime_mode = GraphMode.NONE
+        self.assertFalse(probe(384, enabled=True))

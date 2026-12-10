@@ -21,7 +21,7 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.utils import maybe_prefix
 
 from vllm_ascend._310p.dflash_config import DFLASH_MRV1_LOADING
-from vllm_ascend._310p.dflash_handoff import grouped_draft_conv, score_selector_edges
+from vllm_ascend._310p.dflash_handoff import grouped_draft_conv, score_selector_edges, screened_local_topk
 from vllm_ascend.models.qwen3_dspark import align_draft_weights
 from vllm_ascend.utils import get_rotation_path
 
@@ -286,6 +286,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
         draft_config = self.config.dflash_config
+        self.screen_local_topk = bool((vllm_config.additional_config or {}).get("dflash_probe_screened_topk", False))
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         self.final_logit_softcapping = softcap if softcap > 0 else None
@@ -311,10 +312,23 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 logits = logits[..., :-num_pad].contiguous()
             else:
                 logits[..., -num_pad:] = -float("inf")
-        values, ids = torch.topk(logits, selector.top_k, dim=-1)
+        tp_size = get_tensor_model_parallel_world_size()
+        if (
+            self.screen_local_topk
+            and selector.fixed_310p
+            and tp_size == 2
+            and num_pad == 0
+            and selector.top_k == 16
+            and logits.shape == (320, 124160)
+            and logits.dtype == torch.float16
+            and logits.is_contiguous()
+        ):
+            values, ids = screened_local_topk(logits, selector.top_k, 128)
+        else:
+            values, ids = torch.topk(logits, selector.top_k, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 
-        if get_tensor_model_parallel_world_size() > 1:
+        if tp_size > 1:
             values = tensor_model_parallel_all_gather(values, dim=-1)
             ids = tensor_model_parallel_all_gather(ids, dim=-1)
             values, selected = torch.topk(values, selector.top_k, dim=-1)

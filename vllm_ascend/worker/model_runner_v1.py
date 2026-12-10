@@ -365,7 +365,7 @@ class ExecuteModelState(NamedTuple):
     sample_tokens(), after execute_model() returns None."""
 
     scheduler_output: "SchedulerOutput"
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     spec_decode_metadata: SpecDecodeMetadata | None
     spec_decode_common_attn_metadata: AscendCommonAttentionMetadata | None
     hidden_states: torch.Tensor
@@ -376,6 +376,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: "ECConnectorOutput | None"
     cudagraph_stats: CUDAGraphStat | None
     batch_desc: BatchDescriptor
+    greedy_target_ids: torch.Tensor | None
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -2087,8 +2088,12 @@ class NPUModelRunner(GPUModelRunner):
             common_attn_metadata = spec_decode_common_attn_metadata
             sampled_token_ids = valid_sampled_token_ids
 
-            can_propose_full = getattr(self.drafter, "can_propose_full_draft", None)
-            if can_propose_full is not None and can_propose_full(target_model_batch_desc) and not draft_context_only:
+            can_propose_device_draft = getattr(self.drafter, "can_propose_device_draft", None)
+            if (
+                not draft_context_only
+                and can_propose_device_draft is not None
+                and can_propose_device_draft(target_model_batch_desc, common_attn_metadata, spec_decode_metadata)
+            ):
                 k = self.num_spec_tokens
                 rows = common_attn_metadata.num_reqs
                 count = rows * (k + 1)
@@ -2099,7 +2104,7 @@ class NPUModelRunner(GPUModelRunner):
                     or spec_decode_metadata is None
                     or any(n != k for n in spec_decode_metadata.num_draft_tokens)
                 ):
-                    raise RuntimeError("310P DFlash draft FULL requires complete, uniformly sampled rows")
+                    raise RuntimeError("310P DFlash device preparation requires complete, uniformly sampled rows")
                 context_hidden = aux_hidden_states if self.use_aux_hidden_state_outputs else hidden_states
                 return self.drafter._propose(
                     num_speculative_tokens=k,
@@ -2725,6 +2730,7 @@ class NPUModelRunner(GPUModelRunner):
 
         with record_function_or_nullcontext("post process"):
             aux_hidden_states = None
+            greedy_target_ids = None
             if self.use_aux_hidden_state_outputs:
                 hidden_states, aux_hidden_states = hidden_states
             if not self.broadcast_pp_output:
@@ -2748,7 +2754,10 @@ class NPUModelRunner(GPUModelRunner):
                     return output
 
                 sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                greedy_target_ids = self._compute_greedy_target_ids(
+                    sample_hidden_states, scheduler_output, spec_decode_metadata
+                )
+                logits = self.model.compute_logits(sample_hidden_states) if greedy_target_ids is None else None
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -2784,6 +2793,7 @@ class NPUModelRunner(GPUModelRunner):
                 ec_connector_output,
                 cudagraph_stats,
                 batch_desc,
+                greedy_target_ids,
             )
             self.kv_connector_output = kv_connector_output
 
@@ -2912,12 +2922,19 @@ class NPUModelRunner(GPUModelRunner):
             ec_connector_output,
             cudagraph_stats,
             batch_desc,
+            greedy_target_ids,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
 
         # Apply structured output bitmasks if present.
         if grammar_output is not None:
+            if greedy_target_ids is not None:
+                # The mask must run on full logits if a caller provides it
+                # after the scheduling decision to project only winners.
+                greedy_target_ids = None
+                logits = self.model.compute_logits(sample_hidden_states)
+            assert logits is not None
             # here we are different from gpu_model_runner,
             # the apply_grammar_bitmask uses torch.compile to optimize this,ascend does not support it now
             logits_dtype = logits.dtype
@@ -2926,7 +2943,10 @@ class NPUModelRunner(GPUModelRunner):
             logits = logits.to(self.device).to(logits_dtype)
 
         with record_function_or_nullcontext("sample_token"):
-            sampler_output = self._sample(logits, spec_decode_metadata)
+            if greedy_target_ids is None:
+                sampler_output = self._sample(logits, spec_decode_metadata)
+            else:
+                sampler_output = self._sample(logits, spec_decode_metadata, greedy_target_ids=greedy_target_ids)
 
         if self.need_accepted_tokens:
             if self.sampling_done_event is None:
@@ -2941,7 +2961,15 @@ class NPUModelRunner(GPUModelRunner):
             spec_decode_common_attn_metadata
         )
 
-        def propose_draft_token_ids(sampled_token_ids):
+        def copy_draft_token_ids():
+            trace_dflash = getattr(self, "_trace_dflash", None)
+            if trace_dflash is not None:
+                trace_dflash("draft_copy_enqueued_begin")
+            self._copy_draft_token_ids_to_cpu(scheduler_output)
+            if trace_dflash is not None:
+                trace_dflash("draft_copy_enqueued_end")
+
+        def propose_draft_token_ids(sampled_token_ids, *, defer_copy=False):
             draft_context_only = (
                 not input_fits_in_drafter
                 and spec_decode_common_attn_metadata is not None
@@ -2952,7 +2980,7 @@ class NPUModelRunner(GPUModelRunner):
                     scheduler_output,
                     sampled_token_ids if use_padded_batch else None,
                 )
-                return
+                return False
             assert spec_decode_common_attn_metadata is not None
             self._draft_token_ids = self.propose_draft_token_ids(
                 sampled_token_ids,
@@ -2972,14 +3000,17 @@ class NPUModelRunner(GPUModelRunner):
                 # Preserve the no-draft scheduler protocol after storing the
                 # evaluated context for future prefix-cache consumers.
                 self._skip_drafting(scheduler_output)
-                return
-            self._copy_draft_token_ids_to_cpu(scheduler_output)
+                return False
+            if not defer_copy:
+                copy_draft_token_ids()
+            return True
 
         output_spec_token_ids = None
         use_padded_batch = False
         early_padded_drafter = False
         sampled_tokens_host = None
         sampled_tokens_event = None
+        copy_drafts_after_validation = False
         if self.speculative_config:
             use_padded_batch = (
                 self.speculative_config.use_eagle()
@@ -2987,16 +3018,15 @@ class NPUModelRunner(GPUModelRunner):
                 or self.speculative_config.uses_extract_hidden_states()
                 or self.speculative_config.use_ngram_gpu()
             ) and not self.speculative_config.disable_padded_drafter_batch
+            can_propose_device_draft = getattr(self.drafter, "can_propose_device_draft", None)
             early_device_draft = (
-                getattr(self.drafter, "device_handoff_enabled", False)
-                and getattr(self, "_dflash_target_graph", None) == batch_desc
-                and batch_desc is not None
+                can_propose_device_draft is not None
                 and input_fits_in_drafter
                 and grammar_output is None
-                and spec_decode_metadata is not None
                 and self.num_discarded_requests == 0
                 and self.input_batch.sampling_metadata.all_greedy
                 and sampler_output.logprobs_tensors is None
+                and can_propose_device_draft(batch_desc, spec_decode_common_attn_metadata, spec_decode_metadata)
             )
             early_padded_drafter = (
                 (use_pp_spec_decode or early_device_draft) and not self.use_async_scheduling and use_padded_batch
@@ -3014,8 +3044,11 @@ class NPUModelRunner(GPUModelRunner):
                         sampled_tokens_event.record()
                 self._draft_token_ids = None
                 self._draft_token_req_ids = None
+                order_draft_reuse = getattr(self, "_order_dflash_draft_buffer_reuse", None)
+                defer_copy = order_draft_reuse is not None and order_draft_reuse()
                 with record_function_or_nullcontext("draft_token"):
-                    propose_draft_token_ids(sampler_output.sampled_token_ids)
+                    produced = propose_draft_token_ids(sampler_output.sampled_token_ids, defer_copy=defer_copy)
+                    copy_drafts_after_validation = produced and defer_copy
 
         bookkeeping_output = sampler_output
         if sampled_tokens_event is not None:
@@ -3027,6 +3060,14 @@ class NPUModelRunner(GPUModelRunner):
                 trace_dflash("sampled_token_host_wait_end")
             assert sampled_tokens_host is not None
             bookkeeping_output = SamplerOutput(sampled_tokens_host, None)
+
+        finish_draft_validation = getattr(self, "_finish_dflash_draft_validation", None)
+        if finish_draft_validation is not None:
+            # The previous draft copy and the sampled-token copy use the same
+            # stream. Waiting for the latter already fences the former.
+            finish_draft_validation(sampled_copy_ready=sampled_tokens_event is not None)
+        if copy_drafts_after_validation:
+            copy_draft_token_ids()
 
         (
             num_nans_in_logits,
@@ -3082,6 +3123,11 @@ class NPUModelRunner(GPUModelRunner):
                         for req_id in req_ids_output_copy
                     ]
 
+        if output_spec_token_ids is None:
+            device_draft_slots = getattr(self, "_device_draft_slots_for_output", None)
+            if device_draft_slots is not None:
+                output_spec_token_ids = device_draft_slots(req_ids_output_copy)
+
         model_runner_output = ModelRunnerOutput(
             req_ids=req_ids_output_copy,
             req_id_to_index=req_id_to_index_output_copy,
@@ -3130,8 +3176,18 @@ class NPUModelRunner(GPUModelRunner):
         )
         return async_output
 
+    def _compute_greedy_target_ids(
+        self,
+        hidden_states: torch.Tensor,
+        scheduler_output: SchedulerOutput,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> torch.Tensor | None:
+        """Let a runner supply argmax IDs when it can skip full logits."""
+        return None
+
     # overwrite _sample for lmhead_tp_enable and need_accepted_tokens
-    def _sample(self, logits, spec_decode_metadata):
+    def _sample(self, logits, spec_decode_metadata, *, greedy_target_ids=None):
+        assert greedy_target_ids is None
         # Sample the next token and get logprobs if needed.
         self.input_batch.update_async_output_token_ids()
         sampling_metadata = self.input_batch.sampling_metadata

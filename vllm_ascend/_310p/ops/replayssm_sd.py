@@ -59,6 +59,14 @@ def initialize_replayssm_sd_310p(layer, vllm_config) -> None:
         layer._replayssm_sd_verify_variant,
         layer._replayssm_sd_compact_variant,
     ) = replayssm_sd_310p_dispatch(vllm_config.speculative_config)
+    layer._replayssm_sd_full_decode_variant = None
+    speculative = vllm_config.speculative_config
+    if speculative.method == "dflash" and speculative.num_speculative_tokens == 5:
+        options = vllm_config.additional_config or {}
+        if options.get("decode_probe_replayssm_candidate_pairs", False):
+            layer._replayssm_sd_full_decode_variant = 5
+        elif options.get("decode_probe_replayssm_cube_history", False):
+            layer._replayssm_sd_full_decode_variant = 4
     key_heads = layer.num_k_heads // layer.tp_size
     value_heads = layer.num_v_heads // layer.tp_size
     if (key_heads, value_heads) != (8, 16) or layer.head_k_dim != 128 or layer.head_v_dim != 128:
@@ -110,6 +118,15 @@ def replayssm_sd_310p_decode(layer, query, key, value, g, beta, metadata) -> tor
     trace = active_trace()
     tile = VERIFY_TILE_V if trace is None else trace.tile
     variant = layer._replayssm_sd_verify_variant if trace is None else trace.variant
+    if (
+        trace is None
+        and layer._replayssm_sd_full_decode_variant is not None
+        and uniform
+        and rows == 64
+        and metadata.num_prefills == 0
+        and metadata.num_decodes == 0
+    ):
+        variant = layer._replayssm_sd_full_decode_variant
     if trace is not None:
         slot = int(slots.cpu()[0])
         ring_slot = int(ring_slots.cpu()[0])

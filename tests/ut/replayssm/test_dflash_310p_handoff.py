@@ -12,11 +12,32 @@ compact_draft_pages = HANDOFF["compact_draft_pages"]
 greedy_selector_tokens = HANDOFF["greedy_selector_tokens"]
 grouped_draft_conv = HANDOFF["grouped_draft_conv"]
 normalize_draft_block_table = HANDOFF["normalize_draft_block_table"]
+screened_local_topk = HANDOFF["screened_local_topk"]
 score_selector_edges = HANDOFF["score_selector_edges"]
 uniform_greedy_from_logits = HANDOFF["uniform_greedy_from_logits"]
+vocab_parallel_greedy_ids = HANDOFF["vocab_parallel_greedy_ids"]
 
 
 class DFlashHandoffTest(unittest.TestCase):
+    def test_screened_topk_returns_global_ids(self):
+        generator = torch.Generator().manual_seed(310)
+        logits = torch.stack([torch.randperm(1024, generator=generator) for _ in range(4)]).half()
+        logits[0].copy_(torch.arange(1024, dtype=torch.float16))
+        expected = logits.topk(8, dim=-1)
+        for chunk in (32, 64, 128):
+            with self.subTest(chunk=chunk):
+                values, ids = screened_local_topk(logits, 8, chunk)
+                torch.testing.assert_close(values, expected.values, rtol=0, atol=0)
+                torch.testing.assert_close(ids, expected.indices, rtol=0, atol=0)
+
+    def test_screened_topk_uses_earliest_negative_inf_fillers(self):
+        logits = torch.full((2, 1024), -torch.inf, dtype=torch.float16)
+        logits[1, [0, 500, 1023]] = torch.tensor([3.0, 2.0, -65504.0]).half()
+        values, ids = screened_local_topk(logits, 8, 64)
+        expected = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [0, 500, 1023, 1, 2, 3, 4, 5]])
+        torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+        torch.testing.assert_close(values, logits.gather(1, expected), rtol=0, atol=0)
+
     def test_anchor_and_selector_for_all_supported_widths(self):
         for k in range(1, 8):
             with self.subTest(k=k):
@@ -66,6 +87,30 @@ class DFlashHandoffTest(unittest.TestCase):
                 actual = uniform_greedy_from_logits(logits, draft.flatten(), lanes)
                 expected = torch.tril(desired + 1) - 1
                 torch.testing.assert_close(actual, expected)
+
+    def test_sharded_argmax_preserves_ties_nonfinite_scores_and_padding(self):
+        logits = torch.tensor([
+            [1, 4, 3, 4, 4, 4, 3, 300],
+            [1, 2, 3, 2, 5, 7, 4, 300],
+            [-torch.inf] * 7 + [300],
+            [torch.inf, 1, torch.inf, 6, torch.inf, 6, 3, 300],
+            [5, 2, 9, 1, 3, torch.nan, 2, 300],
+            [5, torch.nan, 1, 1, torch.nan, 2, 3, 300],
+        ], dtype=torch.float16)
+        expected = logits[:, :7].argmax(dim=-1).int()
+        local_pairs = []
+        for rank in range(2):
+            shard = logits[:, rank * 4 : (rank + 1) * 4].contiguous()
+            vocab_parallel_greedy_ids(shard, rank * 4, rank, lambda pair: local_pairs.append(pair) or pair)
+            self.assertEqual(local_pairs[rank].shape, (logits.shape[0], 2))
+        for rank in range(2):
+            def gather(local_pair, rank=rank):
+                pairs = local_pairs.copy()
+                pairs[rank] = local_pair
+                return torch.cat(pairs, dim=-1)
+
+            actual = vocab_parallel_greedy_ids(logits[:, rank * 4 : (rank + 1) * 4].clone(), rank * 4, rank, gather)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def test_bilinear_scores_and_grouped_conv(self):
         gen = torch.Generator().manual_seed(381)

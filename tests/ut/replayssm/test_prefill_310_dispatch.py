@@ -27,6 +27,8 @@ class Prefill310DispatchTest(unittest.TestCase):
             ),
         )
         self.context = SimpleNamespace(attn_metadata={"layer": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
+        self.config = SimpleNamespace(decode_probe_moe_router=False)
+        self.decode_dispatch = Mock(return_value=False)
 
         class RouterBase:
             def _renormalize_topk_weights(self, weights):
@@ -44,6 +46,10 @@ class Prefill310DispatchTest(unittest.TestCase):
                     AscendGroupedTopKRouter=RouterBase
                 ),
                 "vllm_ascend._310p.ops.compute_wy": SimpleNamespace(compute_wy_for_prefill=Mock()),
+                "vllm_ascend._310p.ops.prefill_gmm": SimpleNamespace(
+                    supports_device=lambda device: True, target_full_decode_b64=self.decode_dispatch
+                ),
+                "vllm_ascend.ascend_config": SimpleNamespace(get_ascend_config=lambda: self.config),
             },
         ):
             self.l2norm = run_path(str(ROOT / "ops/fla/l2norm.py"))["l2norm_310p"]
@@ -88,6 +94,19 @@ class Prefill310DispatchTest(unittest.TestCase):
                 self.npu.npu_moe_gating_top_k_softmax.reset_mock()
                 self.router._compute_routing(logits, logits, None)
                 self.npu.npu_moe_gating_top_k_softmax.assert_called_once()
+
+    def test_target_decode_router_uses_fp16_probabilities_for_topk(self):
+        self.context.attn_metadata["layer"].num_prefills = 0
+        self.config.decode_probe_moe_router = True
+        self.decode_dispatch.return_value = True
+        logits = torch.linspace(0, 0.0004, 256).half().expand(384, -1)
+        expected_weights, expected_ids = logits.softmax(dim=-1).topk(8, dim=-1)
+        expected_weights = expected_weights / expected_weights.sum(dim=-1, keepdim=True)
+        weights, ids = self.router._compute_routing(logits, logits, None)
+        torch.testing.assert_close(ids, expected_ids.int(), atol=0, rtol=0)
+        torch.testing.assert_close(weights, expected_weights * 2, atol=0, rtol=0)
+        self.decode_dispatch.assert_called_once_with(384, enabled=True)
+        self.npu.npu_moe_gating_top_k_softmax.assert_not_called()
 
     def test_chunk_qk_rmsnorm_pads_and_crops_only_when_needed(self):
         x = torch.randn((1, 3, 8, 128), dtype=torch.float16)

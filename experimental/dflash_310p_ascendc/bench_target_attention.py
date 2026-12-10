@@ -15,6 +15,7 @@ import torch
 import torch_npu
 from vllm.forward_context import override_forward_context
 
+from experimental.gmm_310p_ascendc.bench_decode_graph import capture_graphs, graph_p50
 from experimental.gmm_310p_ascendc.bench_moe_chain import measure
 from vllm_ascend._310p.attention import attention_v1
 from vllm_ascend._310p.attention.attention_mask import AttentionMaskBuilder310, is_compressed_mask_supported
@@ -26,6 +27,7 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 QUERY_HEADS = 8
 HEAD_DIM = 256
 CASES = {
+    "verify_b64_k5": ((6,) * 64, tuple(3504 + (i * 53) % 401 for i in range(64))),
     "boundary": ((17, 33, 8), (1553, 1569, 1733)),
     "prefix8192": ((2064, 2064, 2064, 2000), (3600, 3600, 3600, 3536)),
     "ragged8192": ((2496, 1952, 1312, 992, 768, 672), (4032, 3488, 2848, 2528, 2304, 2208)),
@@ -191,9 +193,59 @@ def run(args, report):
                 print(json.dumps({"case": name, **split}), flush=True)
         if args.dispatch:
             case["dispatch"] = measure_dispatch(query, keys, values, query_lens, seq_lens, table, output, actual, args)
+        if args.split_batch:
+            case["batch_split_graph"] = measure_batch_split(
+                args, starts, query_lens, seq_lens, table, attention, query, output, actual
+            )
         report["cases"].append(case)
         print(json.dumps(case), flush=True)
     report["status"] = "FAILED" if any("reference_error" in case for case in report["cases"]) else "PASSED"
+
+
+def measure_batch_split(args, starts, query_lens, seq_lens, table, attention, query, output, reference):
+    """Measure graph launches after splitting independent requests, with metadata reused."""
+    rows = query_lens.numel()
+
+    def make_forward(group_size):
+        calls = []
+        for first in range(0, rows, group_size):
+            stop = min(first + group_size, rows)
+            q_slice = slice(starts[first], starts[stop])
+            calls.append(partial(
+                attention,
+                query=query[q_slice], out=output[q_slice], block_table=table[first:stop],
+                seq_len=query_lens[first:stop], context_lens=seq_lens[first:stop],
+            ))
+
+        def forward():
+            for call in calls:
+                call()
+            return output
+
+        return forward
+
+    variants = {"native": make_forward(rows)}
+    variants.update({f"batch{size}": make_forward(size) for size in args.split_batch if size < rows})
+    graphs = capture_graphs(variants)
+    report = {name: {} for name in graphs}
+    for case in ("captured_inputs", "updated_inputs"):
+        if case == "updated_inputs":
+            seq_lens.copy_(seq_lens.flip(0))
+            table.copy_(table.flip(0))
+            variants["native"]()
+            reference = output.cpu()
+        for name, (graph, written) in graphs.items():
+            written.fill_(float("nan"))
+            graph.replay()
+            observed = written.cpu()
+            torch.testing.assert_close(observed, reference, rtol=0.01, atol=0.002)
+            report[name][case] = {
+                "max_abs": float((observed - reference).abs().max()),
+                "bitwise": torch.equal(observed, reference),
+            }
+    for name, latency in graph_p50(graphs, args.repeats).items():
+        report[name]["event_p50_ms"] = latency
+    return report
 
 
 def measure_split(chunk, query_lens, seq_lens, table, attention, output, reference, args):
@@ -289,6 +341,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--measure-mask-build", action="store_true", help="Also time the production mask builder")
     parser.add_argument("--split-query", nargs="+", type=int, choices=(64, 128, 256, 512, 1024))
+    parser.add_argument("--split-batch", nargs="+", type=int, choices=(8, 16, 32))
     parser.add_argument("--dispatch", action="store_true", help="Exercise the opt-in 64-token runtime route")
     parser.add_argument("--diagnose-reference", action="store_true", help="Report both accuracy comparisons on failure")
     parser.add_argument("--output", required=True, type=Path)
@@ -296,8 +349,8 @@ def main():
     needs_context = max(max(CASES[name][1]) for name in args.cases)
     if args.max_len < needs_context or args.max_len % args.page or args.warmup < 0 or args.repeats < 1:
         parser.error("require an aligned max length covering every context, nonnegative warmup and positive repeats")
-    if (args.split_query or args.dispatch) and args.mask != "compressed":
-        parser.error("the split-query experiment uses the compressed mask")
+    if (args.split_query or args.split_batch or args.dispatch) and args.mask != "compressed":
+        parser.error("the split experiments use the compressed mask")
     if args.dispatch and (args.page != 64 or "boundary" in args.cases):
         parser.error("the dispatch probe requires page 64 and large-prefill cases")
     report = {"mask": args.mask, "warmup": args.warmup, "repeats": args.repeats, "cases": []}

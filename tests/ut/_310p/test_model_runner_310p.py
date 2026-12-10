@@ -25,8 +25,10 @@ from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from tests.ut.base import TestBase
 from vllm_ascend._310p.model_runner_310p import _DEVICE_DRAFT_PLACEHOLDER, _ResidentDraftBatch, NPUModelRunner310
+from vllm_ascend._310p.sample.rejection_sampler import AscendRejectionSampler310
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, AscendParallelLMHead, VocabParallelMode
 
 
 def _prepare_inputs_source() -> str:
@@ -161,6 +163,63 @@ def test_dflash_uniform_spec_metadata_keeps_indices_and_reads_new_drafts() -> No
         parent.assert_called_once()
 
 
+def test_dflash_sharded_target_argmax_uses_local_logits_and_keeps_fallback() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner.vllm_config = SimpleNamespace(additional_config={"dflash_sharded_target_argmax": True})
+    runner._dflash_target_handoff = True
+    runner._dflash_target_graph = SimpleNamespace(uniform=True, num_reqs=2, num_tokens=12)
+    runner.num_discarded_requests = 0
+    runner.use_async_scheduling = False
+    runner.speculative_config = SimpleNamespace(rejection_sample_method="standard")
+    runner.rejection_sampler = MagicMock(spec=AscendRejectionSampler310)
+    runner.rejection_sampler.can_sample_uniform_greedy.return_value = True
+    runner.lora_config = None
+    runner.num_prompt_logprobs = {}
+    runner.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text"))
+    runner.input_batch = SimpleNamespace(vocab_size=7, sampling_metadata=object())
+    runner.num_spec_tokens = 5
+    runner.device = torch.device("cpu")
+    runner._dflash_greedy_lanes = None
+    runner._keep_dflash_drafts_on_device = True
+    runner._read_back_consumed_dflash_drafts = MagicMock()
+    runner._trace_dflash = MagicMock()
+    logits = torch.arange(48, dtype=torch.float16).view(12, 4)
+    head = MagicMock(spec=AscendParallelLMHead)
+    head.configure_mock(
+        parallel_mode=VocabParallelMode.STANDARD, tp_size=2, num_added_embeddings=0,
+        num_embeddings_per_partition=4, org_vocab_size=7,
+        shard_indices=SimpleNamespace(org_vocab_start_index=0, num_org_vocab_padding=0),
+    )
+    processor = MagicMock(spec=AscendLogitsProcessor)
+    processor.configure_mock(logits_as_input=False, use_all_gather=True, scale=1, soft_cap=None, org_vocab_size=7)
+    model = SimpleNamespace(lm_head=head, logits_processor=processor, compute_logits_local=MagicMock(return_value=logits))
+    runner.get_model = lambda: SimpleNamespace(language_model=model)
+    meta = SimpleNamespace(num_draft_tokens=[5, 5], draft_token_ids=torch.full((10,), 3, dtype=torch.int32))
+    schedule = SimpleNamespace(has_structured_output_requests=False)
+    module = "vllm_ascend._310p.model_runner_310p"
+
+    def all_gather(pair):
+        assert pair.shape == (12, 2)
+        return torch.cat((pair, torch.zeros_like(pair)), dim=-1)
+
+    with (
+        patch(f"{module}.envs", SimpleNamespace(VLLM_COMPUTE_NANS_IN_LOGITS=False)),
+        patch(f"{module}.lmhead_tp_enable", return_value=False),
+        patch(f"{module}.tensor_model_parallel_all_gather", side_effect=all_gather),
+    ):
+        ids = runner._compute_greedy_target_ids(torch.zeros(12, 8), schedule, meta)
+        torch.testing.assert_close(ids, torch.full((12,), 3, dtype=torch.int32))
+        result = runner._sample(None, meta, greedy_target_ids=ids)
+        torch.testing.assert_close(result.sampled_token_ids, torch.full((2, 6), 3, dtype=torch.int32))
+        runner._read_back_consumed_dflash_drafts.assert_called_once_with(restore_cpu_mirror=False)
+        schedule.has_structured_output_requests = True
+        assert runner._compute_greedy_target_ids(torch.zeros(12, 8), schedule, meta) is None
+        schedule.has_structured_output_requests = False
+        runner.rejection_sampler.can_sample_uniform_greedy.return_value = False
+        assert runner._compute_greedy_target_ids(torch.zeros(12, 8), schedule, meta) is None
+        model.compute_logits_local.assert_called_once()
+
+
 def test_replay_align_uses_the_host_sample_snapshot_for_accepted_counts() -> None:
     runner = object.__new__(NPUModelRunner310)
     runner._dflash_target_handoff = True
@@ -222,6 +281,116 @@ def test_dflash_device_drafts_survive_reordering_truncation_and_defer() -> None:
     runner.draft_token_ids_event.synchronize.assert_called_once()
     runner.drafter.validate_draft_token_ids.assert_called_once_with(token_ids.tolist())
     assert runner._resident_dflash_drafts["b"][0].host_ids[1] == [17, 18, 19]
+
+
+@pytest.mark.parametrize("sampled_copy_ready", [True, False])
+def test_dflash_inline_draft_validation_shares_the_sampled_copy_fence(sampled_copy_ready) -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._dflash_trace_limit = runner._dflash_trace_step = 0
+    runner._defer_inline_draft_validation = True
+    runner.num_spec_tokens = 2
+    runner._resident_dflash_drafts = {}
+    runner.drafter = SimpleNamespace(validate_draft_token_ids=MagicMock())
+    runner._consumed_dflash_drafts = {"a": None}
+    original_ids = torch.tensor([[11, 12], [-2, -2]], dtype=torch.int32)
+    copy_event = MagicMock()
+    runner.draft_token_ids_event = copy_event
+    runner.draft_token_ids_cpu = original_ids
+    previous = _ResidentDraftBatch(original_ids.clamp_min(0), ["a", "b"])
+    runner._drafts_pending_readback = previous
+
+    runner._read_back_consumed_dflash_drafts(restore_cpu_mirror=False)
+    assert runner._drafts_pending_readback is None
+    assert runner._dflash_drafts_to_validate is previous
+    assert not runner._consumed_dflash_drafts
+    copy_event.synchronize.assert_not_called()
+
+    with patch("torch.npu.current_stream") as current_stream:
+        assert runner._order_dflash_draft_buffer_reuse()
+        current_stream.return_value.wait_event.assert_called_once_with(copy_event)
+    with pytest.raises(RuntimeError, match="still awaiting validation"):
+        runner._copy_draft_token_ids_to_cpu(SimpleNamespace())
+    runner._finish_dflash_draft_validation(sampled_copy_ready=sampled_copy_ready)
+
+    assert copy_event.synchronize.call_count == int(not sampled_copy_ready)
+    runner.drafter.validate_draft_token_ids.assert_called_once_with([[11], [-2]])
+    assert runner._dflash_drafts_to_validate is None
+    assert runner._drafts_pending_readback is None
+
+
+def test_dflash_inline_draft_validation_restores_cpu_mirror_for_fallback() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._dflash_trace_limit = runner._dflash_trace_step = 0
+    runner._defer_inline_draft_validation = True
+    runner.num_spec_tokens = 3
+    runner.drafter = SimpleNamespace(validate_draft_token_ids=MagicMock())
+    runner.input_batch = SimpleNamespace(
+        req_id_to_index={"b": 0},
+        spec_token_ids=[[-3, -3]],
+        num_tokens_no_spec=[1],
+        token_ids_cpu=np.zeros((1, 3), dtype=np.int32),
+    )
+    ids = torch.tensor([[11, 12, 13], [17, 18, 19]], dtype=torch.int32)
+    copy_event = MagicMock()
+    runner.draft_token_ids_event = copy_event
+    runner.draft_token_ids_cpu = ids
+    previous = _ResidentDraftBatch(ids, ["a", "b"])
+    runner._drafts_pending_readback = previous
+    runner._consumed_dflash_drafts = {"b": (previous, 1, 2)}
+
+    runner._read_back_consumed_dflash_drafts()
+
+    copy_event.synchronize.assert_called_once()
+    runner.drafter.validate_draft_token_ids.assert_called_once_with(ids.tolist())
+    assert runner.input_batch.spec_token_ids == [[17, 18]]
+    np.testing.assert_array_equal(runner.input_batch.token_ids_cpu, [[0, 17, 18]])
+
+
+def test_dflash_inline_draft_validation_keeps_ids_for_a_parked_row() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner.num_spec_tokens = 2
+    runner.drafter = SimpleNamespace(validate_draft_token_ids=MagicMock())
+    ids = torch.tensor([[11, 12], [17, 18]], dtype=torch.int32)
+    previous = _ResidentDraftBatch(ids, ["a", "b"])
+    runner._dflash_drafts_to_validate = previous
+    runner._resident_dflash_drafts = {"b": (previous, 1)}
+    runner.draft_token_ids_cpu = ids.clone()
+    runner.draft_token_ids_event = MagicMock()
+
+    runner._finish_dflash_draft_validation(sampled_copy_ready=True)
+    runner.draft_token_ids_cpu.fill_(0)  # The next producer reuses this buffer.
+
+    runner.draft_token_ids_event.synchronize.assert_not_called()
+    assert runner._resident_dflash_drafts["b"][0].host_ids[1] == [17, 18]
+
+
+def test_dflash_device_target_inputs_require_full_ordered_resident_batch() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._dflash_prepare_target_inputs = runner._keep_dflash_drafts_on_device = True
+    runner.dcp_size = 1
+    runner.use_async_scheduling = runner.uses_mrope = runner.enable_prompt_embeds = False
+    runner.num_spec_tokens = 5
+    runner.attn_state = AscendAttentionState.SpecDecoding
+    req_ids = [str(row) for row in range(64)]
+    runner.input_batch = SimpleNamespace(req_ids=req_ids, prev_sampled_token_ids=None)
+    snapshot = _ResidentDraftBatch(torch.zeros((64, 5), dtype=torch.int32), req_ids.copy())
+    runner._drafts_pending_readback = snapshot
+    runner._resident_dflash_drafts = {req_id: (snapshot, row) for row, req_id in enumerate(req_ids)}
+    slots = {req_id: [_DEVICE_DRAFT_PLACEHOLDER] * 5 for req_id in req_ids}
+    schedule = SimpleNamespace(scheduled_spec_decode_tokens=slots)
+    tables = SimpleNamespace(block_tables=[None] * 4)
+    lengths = np.full(64, 6, dtype=np.int32)
+
+    with patch("vllm_ascend._310p.model_runner_310p.is_rc_device", return_value=False):
+        assert runner._select_resident_target_inputs(schedule, lengths, tables) is snapshot
+        runner.input_batch.req_ids = req_ids[::-1]
+        assert runner._select_resident_target_inputs(schedule, lengths, tables) is None
+        runner.input_batch.req_ids = req_ids
+        lengths[0] = 5
+        assert runner._select_resident_target_inputs(schedule, lengths, tables) is None
+        lengths[0] = 6
+        slots["0"] = [0] * 5
+        assert runner._select_resident_target_inputs(schedule, lengths, tables) is None
 
 
 def test_310p_runner_does_not_advertise_standardized_shared_kv_backing() -> None:

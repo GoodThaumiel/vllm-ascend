@@ -6,6 +6,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "aclrtlaunch_replayssm_sd_310p_verify4.h"
@@ -15,6 +16,9 @@
 #include "aclrtlaunch_replayssm_sd_310p_verify8.h"
 #include "aclrtlaunch_replayssm_sd_310p_verify8_block_status.h"
 #include "aclrtlaunch_replayssm_sd_310p_verify_cube.h"
+#include "aclrtlaunch_replayssm_sd_310p_verify_cube_dots.h"
+#include "aclrtlaunch_replayssm_sd_310p_verify_cube_history.h"
+#include "aclrtlaunch_replayssm_sd_310p_verify_cube_pairs.h"
 
 namespace replayssm_sd_310p {
 void verify(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
@@ -92,9 +96,10 @@ void verify(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
   TORCH_CHECK(value_heads % heads_per_status_block == 0,
               "value heads must align to a 32-byte status block");
   TORCH_CHECK(cores >= 1 && cores <= 7, "310P pilot cores must be in [1,7]");
-  TORCH_CHECK(status_variant >= 0 && status_variant <= 2,
-              "status_variant must be 0 (V11), 1 (V12), or 2 (Cube)");
-  if (status_variant == 2) {
+  TORCH_CHECK(status_variant >= 0 && status_variant <= 5,
+              "status_variant must be 0 (V11), 1 (V12), 2 (Cube), 3 (Cube dots), "
+              "4 (Cube history), or 5 (Cube history and candidate pairs)");
+  if (status_variant >= 2) {
     TORCH_CHECK(heads == 8 && value_heads == 16 && tile_v == 64,
                 "Cube verify requires HK=8, HV=16, and tile_v=64 status layout");
   }
@@ -106,8 +111,15 @@ void verify(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
   // heads sharing that block before distributing groups across cores.
   const auto block_dim = static_cast<uint32_t>(std::min<int64_t>(
       cores, batch * value_heads / heads_per_status_block));
-  if (status_variant == 2) {
-    const auto result = aclrtlaunch_replayssm_sd_310p_verify_cube(
+  if (status_variant >= 2) {
+    constexpr std::array cube_launches = {
+        aclrtlaunch_replayssm_sd_310p_verify_cube,
+        aclrtlaunch_replayssm_sd_310p_verify_cube_dots,
+        aclrtlaunch_replayssm_sd_310p_verify_cube_history,
+        aclrtlaunch_replayssm_sd_310p_verify_cube_pairs,
+    };
+    const auto launch = cube_launches[status_variant - 2];
+    const auto result = launch(
         block_dim, stream, q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(),
         beta.data_ptr(), checkpoint.data_ptr(), d_cache.data_ptr(), k_cache.data_ptr(),
         g_cache.data_ptr(), slots.data_ptr(), ring_ids.data_ptr(), positions.data_ptr(),

@@ -24,8 +24,10 @@ class ReplaySSM310Trace:
         self.reference = Path(reference) / f"rank{rank}" if reference else None
         self.tile = config.get("tile", 64)
         self.variant = config.get("status_variant", 1)
-        if self.tile not in (32, 64) or self.variant not in (0, 1):
-            raise ValueError("Replay trace requires tile 32/64 and status variant 0/1")
+        if self.tile not in (32, 64) or self.variant not in range(6):
+            raise ValueError("Replay trace requires tile 32/64 and status variant 0–5")
+        if self.variant >= 2 and self.tile != 64:
+            raise ValueError("Replay trace Cube variants require tile 64")
         self.step = 0
         self.record: dict = {}
         self.expected: dict | None = None

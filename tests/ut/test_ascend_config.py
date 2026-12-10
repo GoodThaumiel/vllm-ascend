@@ -1624,8 +1624,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             "dflash_device_handoff": False,
             "dflash_target_handoff": True,
             "dflash_device_draft_ids": True,
+            "dflash_inline_draft_slots": True,
             "dflash_fuse_sampled_prepare": True,
+            "dflash_prepare_target_inputs": True,
+            "dflash_sharded_target_argmax": True,
+            "dflash_probe_screened_topk": True,
             "dflash_timing_trace": True,
+            "decode_probe_gmm2": True,
+            "decode_probe_moe_router": True,
+            "decode_probe_replayssm_cube_history": True,
+            "decode_probe_replayssm_candidate_pairs": True,
         }
         vc = VllmConfig()
         vc.additional_config = {

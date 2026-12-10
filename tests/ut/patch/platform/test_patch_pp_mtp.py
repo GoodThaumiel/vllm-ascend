@@ -20,11 +20,39 @@ from vllm_ascend.patch.platform.patch_pp_mtp import (
     _patch_scheduler_make_cached_request_data,
     _patch_scheduler_update_after_schedule,
     _patch_scheduler_update_from_output,
+    _publish_inline_dflash_slots,
     _update_pp_mtp_spec_token_ids,
     _use_pp_ipc_runtime_patch,
     _use_pp_mtp_runtime_patch,
 )
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
+
+
+def test_inline_dflash_slots_skip_exactly_one_follow_up_rpc():
+    publications = []
+    scheduler = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=SimpleNamespace(method="dflash"),
+            additional_config={"dflash_device_draft_ids": True, "dflash_inline_draft_slots": True},
+        ),
+        update_draft_token_ids=publications.append,
+    )
+    queries = []
+    engine = SimpleNamespace(
+        scheduler=scheduler, check_for_draft_tokens=True, async_scheduling=False,
+        model_executor=SimpleNamespace(take_draft_token_ids=lambda: queries.append("take")),
+    )
+    _patch_engine_core()
+    _publish_inline_dflash_slots(scheduler, SimpleNamespace(req_ids=["a"], spec_token_ids=[[-3, -3]]))
+    assert len(publications) == 1
+    assert publications[0].req_ids == ["a"]
+    assert publications[0].draft_token_ids == [[-3, -3]]
+    EngineCore.post_step(engine, True)
+    assert not queries
+
+    _publish_inline_dflash_slots(scheduler, SimpleNamespace(req_ids=["a"], spec_token_ids=None))
+    EngineCore.post_step(engine, True)
+    assert queries == ["take"]
 
 
 @pytest.mark.parametrize(

@@ -22,6 +22,7 @@ from vllm_ascend._310p.dflash_config import (
     draft_context_slots,
     pack_query_lanes,
     retained_page_range,
+    uniform_draft_handoff_fits,
     usable_decode_sizes,
     validate_packed_context,
 )
@@ -33,7 +34,7 @@ from vllm_ascend._310p.dflash_handoff import (
 )
 from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 from vllm_ascend.ascend_forward_context import set_ascend_forward_context
-from vllm_ascend.attention.attention_v1 import AscendMetadata
+from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.spec_decode.dflash2_proposer import is_dflash2_draft
 from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
@@ -148,6 +149,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
         )
         self.reuse_target_block_tables = bool(additional_config.get("dflash_target_handoff", False))
         self.fuse_sampled_prepare = bool(additional_config.get("dflash_fuse_sampled_prepare", False))
+        self.prepare_target_inputs = bool(additional_config.get("dflash_prepare_target_inputs", False))
         if self.use_dflash2_selector:
             self.selector_top_k = int(spec.draft_model_config.hf_config.dflash_config["selector_top_k"])
         self._full_draft_buffers: dict[int, FullDraftInputs] = {}
@@ -159,11 +161,24 @@ class AscendDFlashProposer310(AscendDflashProposer):
         self._draft_route_logged = set()
         self._selector_route_logged = set()
 
-    def can_propose_full_draft(self, batch_desc):
-        return (
-            self.device_handoff_enabled
-            and batch_desc is not None
-            and getattr(self.runner, "_dflash_target_graph", None) == batch_desc
+    def can_propose_device_draft(self, batch_desc, common_attn_metadata, spec_decode_metadata):
+        if not self.device_handoff_enabled or common_attn_metadata is None or spec_decode_metadata is None:
+            return False
+        if batch_desc is not None and getattr(self.runner, "_dflash_target_graph", None) == batch_desc:
+            return True
+        if not self.reuse_target_block_tables or self._full_draft_hidden is None:
+            return False
+        prefilling = common_attn_metadata.is_prefilling
+        if common_attn_metadata.attn_state != AscendAttentionState.SpecDecoding or (
+            prefilling is not None and bool(prefilling.any())
+        ):
+            return False
+        return uniform_draft_handoff_fits(
+            common_attn_metadata.num_reqs,
+            common_attn_metadata.num_actual_tokens,
+            spec_decode_metadata.num_draft_tokens,
+            self.query_width,
+            self._full_draft_hidden.shape[0],
         )
 
     def validate_draft_token_ids(self, drafts):
@@ -261,6 +276,8 @@ class AscendDFlashProposer310(AscendDflashProposer):
             "dflash_310p", "prepare_sampled_"
         ):
             raise RuntimeError("Rebuild the 310P DFlash operator bundle with prepare_sampled_")
+        if self.prepare_target_inputs and not operators_registered("dflash_310p", "prepare_target_"):
+            raise RuntimeError("Rebuild the 310P DFlash operator bundle with prepare_target_")
         self._context_capacity = (self.max_num_tokens + 7) // 8 * 8
         self._positions_in = torch.empty(self._context_capacity, dtype=torch.int32, device=self.device)
         self._context_out = torch.empty(
@@ -590,7 +607,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
             tokens = greedy_selector_tokens(candidates, scores)
         return tokens if invalid is None else torch.where(invalid[:, None], INVALID_DRAFT_TOKEN, tokens)
 
-    def _forward(self, rows, mode, descriptor=None, *, is_profile=False, full_draft=False):
+    def _forward(self, rows, mode, descriptor=None, *, is_profile=False, device_prepare=False):
         metadata, rope_tables = (None, None)
         if self._groups:
             _, metadata, rope_tables = self._buffers(rows)
@@ -605,8 +622,8 @@ class AscendDFlashProposer310(AscendDflashProposer):
             in_profile_run=is_profile,
             skip_compiled=True,
         ):
-            self._rope.query_tables = None if full_draft else rope_tables
-            self._capture_full_draft = full_draft
+            self._rope.query_tables = None if device_prepare else rope_tables
+            self._capture_full_draft = device_prepare
             try:
                 return self._runnable(rows * self.query_width)
             finally:
@@ -654,21 +671,23 @@ class AscendDFlashProposer310(AscendDflashProposer):
         ):
             raise RuntimeError(f"Missing matching 310P DFlash draft graph for {descriptor}")
         full_draft = mode == CUDAGraphMode.FULL and self.device_handoff_enabled
-        if full_draft and "sampled_token_ids_gpu" not in kwargs:
+        sampled_gpu = kwargs.get("sampled_token_ids_gpu")
+        if full_draft and sampled_gpu is None:
             raise RuntimeError("310P DFlash full draft graph requires uniform padded sampled token IDs")
         prepared = None
-        if full_draft:
+        if sampled_gpu is not None:
             if count != rows * self.query_width:
-                raise RuntimeError("Full 310P DFlash draft graph expects uniform target decode")
+                raise RuntimeError("310P DFlash device preparation expects uniform target decode")
             inputs = self._full_inputs(rows)
             positions = target_positions[0] if target_positions.ndim == 2 else target_positions
             inputs.positions[:count].copy_(positions)
             self._stage_full_hidden_states(inputs.hidden, target_hidden_states, count)
-            inputs.sampled.copy_(kwargs["sampled_token_ids_gpu"])
+            inputs.sampled.copy_(sampled_gpu)
             if inputs.table_counts is not None:
                 self._stage_target_block_tables(inputs, rows)
             else:
                 self._upload_full_tables(inputs, self._host_tables(rows))
+            self.runner._trace_dflash("draft_device_prepare", mode=mode.name)
         else:
             tables = self._host_tables(rows)
             if self.use_cuda_graph:
@@ -687,7 +706,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
             self._stage(prepared, tables)
             self.runner._trace_dflash("draft_stage_enqueued")
         self.runner._trace_dflash("draft_forward_begin", mode=mode.name, tokens=rows * self.query_width)
-        hidden = self._forward(rows, mode, descriptor, full_draft=full_draft)
+        hidden = self._forward(rows, mode, descriptor, device_prepare=sampled_gpu is not None)
         self.runner._trace_dflash("draft_forward_enqueued")
         if mode == CUDAGraphMode.FULL and rows not in self._draft_route_logged:
             self._draft_route_logged.add(rows)
@@ -701,9 +720,11 @@ class AscendDFlashProposer310(AscendDflashProposer):
             if mode == CUDAGraphMode.FULL and self.use_dflash2_selector and rows not in self._selector_route_logged:
                 self._selector_route_logged.add(rows)
                 logger.info(
-                    "310P DFlash2 graph replay component=selector rank=%d tokens=%d",
+                    "310P DFlash2 graph replay component=selector rank=%d tokens=%d selector_rows=%d selector_top_k=%d",
                     get_tensor_model_parallel_rank(),
                     rows * self.query_width,
+                    rows * self.num_speculative_tokens,
+                    self.selector_top_k,
                 )
             return hidden
         assert prepared is not None
@@ -764,7 +785,7 @@ class AscendDFlashProposer310(AscendDflashProposer):
             else:
                 self._upload_full_tables(inputs, tables)
         hidden_states = self._forward(
-            rows, aclgraph_runtime_mode, batch_descriptor, is_profile=is_profile, full_draft=full_draft
+            rows, aclgraph_runtime_mode, batch_descriptor, is_profile=is_profile, device_prepare=full_draft
         )
         if not self.device_handoff_enabled:
             dummy_compute_logits(hidden_states)

@@ -68,6 +68,19 @@ def pack_query_lanes(field, width: int):
     return field[:, :width].reshape(-1)
 
 
+def uniform_draft_handoff_fits(
+    rows: int, actual_tokens: int, draft_lengths: list[int], width: int, capacity: int
+) -> bool:
+    """Only hand off complete fixed-width rows that fit the staging buffers."""
+    return (
+        rows > 0
+        and actual_tokens == rows * width
+        and actual_tokens <= capacity
+        and len(draft_lengths) == rows
+        and all(draft == width - 1 for draft in draft_lengths)
+    )
+
+
 def retained_page_range(length: int, width: int, page_size: int, window: int | None) -> tuple[int, int]:
     """Keep every page visible to any query token in the draft block."""
     if length < width:

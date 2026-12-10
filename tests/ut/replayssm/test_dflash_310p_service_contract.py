@@ -97,6 +97,19 @@ class DFlash310PServiceContractTest(unittest.TestCase):
         self.assertEqual(sizes([8, 192, 384], 48, 256, 8), {8, 192})
         self.assertFalse(sizes([1, 4, 392], 48, 8192, 8))
 
+    def test_device_fallback_rejects_partial_mixed_or_oversized_rows(self):
+        fits = CONTRACT["uniform_draft_handoff_fits"]
+        for k in range(1, 8):
+            with self.subTest(k=k):
+                width = k + 1
+                tokens = 37 * width
+                self.assertTrue(fits(37, tokens, [k] * 37, width, 48 * width))
+                self.assertFalse(fits(37, tokens, [k] * 37, width, 36 * width))
+                self.assertFalse(fits(37, tokens - 1, [k] * 37, width, 48 * width))
+                self.assertFalse(fits(37, tokens, [k] * 36 + [k - 1], width, 48 * width))
+                self.assertFalse(fits(37, tokens, [k] * 36, width, 48 * width))
+                self.assertFalse(fits(0, 0, [], width, 48 * width))
+
     def test_all_k_use_the_live_per_row_lanes_and_exact_capture_sizes(self):
         sizes = CONTRACT["usable_decode_sizes"]
         pack = CONTRACT["pack_query_lanes"]

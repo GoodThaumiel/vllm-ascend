@@ -37,6 +37,15 @@ CAPACITY_PATHS = {
 
 
 def capacity_paths(args: argparse.Namespace):
+    if args.status_variant == 5:
+        compact = args.compact_variant
+        return (("cube_history", 4, compact), ("cube_pairs", 5, compact)), "combined_vs_cube_history"
+    if args.status_variant == 4:
+        compact = args.compact_variant
+        return (("cube_dots", 3, compact), ("cube_history", 4, compact)), "combined_vs_cube_dots"
+    if args.status_variant == 3:
+        compact = args.compact_variant
+        return (("cube", 2, compact), ("cube_dots", 3, compact)), "combined_vs_cube"
     if args.mtp == 5 and args.compact_variant == 2:
         # Compare the K=5 serve verify against Cube with the same compact.
         return (("v12_batched_compact", 1, 2), ("cube_batched_compact", 2, 2)), "combined_vs_v12"
@@ -55,6 +64,7 @@ def library_file(value: str) -> Path:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, default=Path(__file__).parent / "build/libreplayssm_sd_310p_torch.so")
+    parser.add_argument("--source-commit", help="Kernel revision when running from an exported source tree")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument(
         "--stage",
@@ -76,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--tile-v", type=int, choices=(32, 64), default=32)
     parser.add_argument("--cores", type=int, choices=range(1, 8), default=7)
-    parser.add_argument("--status-variant", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--status-variant", type=int, choices=range(6), default=0)
     parser.add_argument("--compact-variant", type=int, choices=CAPACITY_PATHS, default=1)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--warmup", type=int, default=20)
@@ -106,8 +116,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--rgdr-library requires capacity_perf")
     if args.native_library and not args.rgdr_library:
         parser.error("--native-library requires --rgdr-library")
-    if args.stage != "capacity_perf" and args.status_variant == 2 and args.tile_v != 64:
-        parser.error("Cube verify (--status-variant 2) requires --tile-v 64")
+    if args.stage != "capacity_perf" and args.status_variant >= 2 and args.tile_v != 64:
+        parser.error("Cube verify (--status-variant 2 through 5) requires --tile-v 64")
     return args
 
 
@@ -484,7 +494,7 @@ def smoke(args: argparse.Namespace, device: torch.device) -> list[dict]:
                 }
             }
         )
-        if args.status_variant == 2:
+        if args.status_variant >= 2:
             invalid["lengths"][-1] = 1
             invalid_verify = clone(invalid, device)
             verify(invalid_verify, args.tile_v, args.cores, args.status_variant)
@@ -513,7 +523,7 @@ def invalid_bindings(args: argparse.Namespace, device: torch.device) -> list[str
         else:
             raise AssertionError(f"{label} unexpectedly accepted")
     try:
-        verify(case, args.tile_v, args.cores, 3)
+        verify(case, args.tile_v, args.cores, 6)
     except RuntimeError:
         checks.append("verify_status_variant")
     else:
@@ -1032,7 +1042,8 @@ def capacity_perf(args: argparse.Namespace, device: torch.device, workload: str)
 
 def add_capacity_scaling(report: dict, baseline_path: Path) -> None:
     baseline = json.loads(baseline_path.read_text())
-    matching_fields = ("stage", "mtp", "cores", "tile_v", "device_name", "source_commit", "compact_variant")
+    matching_fields = ("stage", "mtp", "cores", "tile_v", "device_name", "source_commit", "compact_variant",
+                       "status_variant")
     if (
         baseline["status"] != "PASSED"
         or baseline["batch"] != 32
@@ -1093,11 +1104,11 @@ def main() -> None:
         torch_npu.npu.set_compile_mode(jit_compile=False)
         device = torch.device(f"npu:{args.device}")
         report["device_name"] = torch.npu.get_device_name(args.device)
-        report["source_commit"] = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=ROOT,
-            text=True,
-        ).strip()
+        if args.source_commit is None:
+            revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+            report["source_commit"] = revision.stdout.strip() if revision.returncode == 0 else None
+        else:
+            report["source_commit"] = args.source_commit
         for package in ("torch", "torch-npu", "vllm", "vllm-ascend"):
             try:
                 report[package] = importlib.metadata.version(package)

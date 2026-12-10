@@ -11,6 +11,7 @@
 #include "../layout.h"
 #include "aclrtlaunch_dflash_310p_mask_copy.h"
 #include "aclrtlaunch_dflash_310p_prepare.h"
+#include "aclrtlaunch_dflash_310p_prepare_target.h"
 
 namespace dflash310 {
 namespace {
@@ -122,6 +123,57 @@ void mask_copy(const at::Tensor& src, const at::Tensor& dst, int64_t cores) {
   TORCH_CHECK(result == ACL_SUCCESS, "DFlash mask copy launch failed: ", result);
 }
 
+void check_target(const at::Tensor& headers, const at::Tensor& drafts, at::TensorList tables,
+                  at::IntArrayRef pages, const at::Tensor& ids, const at::Tensor& positions,
+                  const at::Tensor& lengths, at::TensorList slots, int64_t cores) {
+  constexpr auto tokens = kTargetRows * kTargetWidth;
+  const auto check = [&](const at::Tensor& t, at::ScalarType dtype) {
+    TORCH_CHECK(t.device() == headers.device() && t.scalar_type() == dtype && t.is_contiguous() &&
+                    t.storage_offset() % (32 / t.element_size()) == 0,
+                "Target preparation requires aligned contiguous tensors on the same device");
+  };
+  check(headers, at::kInt);
+  check(drafts, at::kInt);
+  check(ids, at::kInt);
+  check(positions, at::kLong);
+  check(lengths, at::kInt);
+  TORCH_CHECK(headers.sizes() == at::IntArrayRef({2, kTargetRows}) &&
+                  drafts.sizes() == at::IntArrayRef({kTargetRows, kTargetWidth - 1}) &&
+                  ids.sizes() == at::IntArrayRef({tokens}) && positions.sizes() == ids.sizes() &&
+                  lengths.sizes() == at::IntArrayRef({kTargetRows}),
+              "Target preparation requires B64 with six positions");
+  TORCH_CHECK(tables.size() == kTargetGroups && pages.size() == kTargetGroups && slots.size() == kTargetGroups &&
+                  cores > 0 && cores <= 8,
+              "Target preparation requires four KV groups and 1–8 blocks");
+  for (uint32_t g = 0; g < kTargetGroups; ++g) {
+    check(tables[g], at::kInt);
+    check(slots[g], at::kInt);
+    TORCH_CHECK(tables[g].dim() == 2 && tables[g].size(0) == kTargetRows &&
+                    tables[g].size(1) > 0 && tables[g].size(1) <= 65536 &&
+                    pages[g] > 0 && pages[g] <= std::numeric_limits<int32_t>::max() &&
+                    slots[g].sizes() == ids.sizes(),
+                "Invalid Target KV table, page size, or slot mapping");
+  }
+}
+
+void prepare_target(const at::Tensor& headers, const at::Tensor& drafts, at::TensorList tables,
+                    at::IntArrayRef pages, const at::Tensor& ids, const at::Tensor& positions,
+                    const at::Tensor& lengths, at::TensorList slots, int64_t cores) {
+  check_target(headers, drafts, tables, pages, ids, positions, lengths, slots, cores);
+  TORCH_CHECK(headers.device().type() == c10::DeviceType::PrivateUse1, "NPU tensors required");
+  const c10_npu::OptionalNPUGuard guard(headers.device());
+  const auto result = aclrtlaunch_dflash_310p_prepare_target(
+      static_cast<uint32_t>(cores), c10_npu::getCurrentNPUStream().stream(),
+      headers.data_ptr(), drafts.data_ptr(), tables[0].data_ptr(), tables[1].data_ptr(), tables[2].data_ptr(),
+      tables[3].data_ptr(), ids.data_ptr(), positions.data_ptr(), lengths.data_ptr(),
+      slots[0].data_ptr(), slots[1].data_ptr(), slots[2].data_ptr(), slots[3].data_ptr(),
+      static_cast<uint32_t>(tables[0].size(1)), static_cast<uint32_t>(tables[1].size(1)),
+      static_cast<uint32_t>(tables[2].size(1)), static_cast<uint32_t>(tables[3].size(1)),
+      static_cast<int32_t>(pages[0]), static_cast<int32_t>(pages[1]),
+      static_cast<int32_t>(pages[2]), static_cast<int32_t>(pages[3]));
+  TORCH_CHECK(result == ACL_SUCCESS, "DFlash Target preparation launch failed: ", result);
+}
+
 }  // namespace
 }  // namespace dflash310
 
@@ -131,16 +183,20 @@ TORCH_LIBRARY(dflash_310p, m) {
         "Tensor(a!) query, Tensor(b!) context, int spec, int max_model_len, int mask_id, bool from_anchor) -> ()");
   m.def("prepare_sampled_(Tensor sampled, Tensor positions, Tensor block_tables, Tensor group_info, "
         "Tensor(a!) query, Tensor(b!) context, int spec, int max_model_len, int mask_id, int vocab_size) -> ()");
+  m.def("prepare_target_(Tensor headers, Tensor drafts, Tensor[] tables, int[] pages, "
+        "Tensor(a!) ids, Tensor(b!) positions, Tensor(c!) lengths, Tensor(d!)[] slots, int cores) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(dflash_310p, PrivateUse1, m) {
   m.impl("mask_copy_", &dflash310::mask_copy);
   m.impl("prepare_", &dflash310::prepare);
   m.impl("prepare_sampled_", &dflash310::prepare_sampled);
+  m.impl("prepare_target_", &dflash310::prepare_target);
 }
 
 TORCH_LIBRARY_IMPL(dflash_310p, Meta, m) {
   m.impl("mask_copy_", &dflash310::check_mask_copy);
   m.impl("prepare_", &dflash310::check_requests_layout);
   m.impl("prepare_sampled_", &dflash310::check_sampled_layout);
+  m.impl("prepare_target_", &dflash310::check_target);
 }

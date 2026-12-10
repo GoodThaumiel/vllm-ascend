@@ -112,7 +112,7 @@ class DFlashSplitFuse310:
         self.mask.copy_(self._as_nz(mask))
 
     def refresh_graph(self, seq_lens: torch.Tensor, block_tables: torch.Tensor) -> None:
-        """Write the same physical NZ mask from inside a fixed-descriptor graph."""
+        """Write the physical NZ mask on device, including during graph capture."""
         self.seq_lens.copy_(seq_lens)
         self.block_tables.copy_(block_tables)
         mask = draft_additive_mask(

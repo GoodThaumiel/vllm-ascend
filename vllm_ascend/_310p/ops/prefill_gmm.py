@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 import torch_npu
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
@@ -40,6 +41,22 @@ def target_prefill() -> bool:
         and isinstance(metadata, dict)
         and any(getattr(layer_metadata, "num_prefills", 0) > 0 for layer_metadata in metadata.values())
         and not torch.npu.is_current_stream_capturing()
+    )
+
+
+def target_full_decode_b64(rows: int, *, enabled: bool) -> bool:
+    """Allow the tested B64 target FULL shape with six verify positions."""
+    if not enabled or rows != 384 or torch.compiler.is_compiling() or not is_forward_context_available():
+        return False
+    context = get_forward_context()
+    descriptor = context.batch_descriptor
+    return (
+        not getattr(context, "is_draft_model", False)
+        and context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+        and descriptor is not None
+        and descriptor.uniform
+        and descriptor.num_reqs == 64
+        and descriptor.num_tokens == rows
     )
 
 

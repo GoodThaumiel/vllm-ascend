@@ -96,6 +96,9 @@ def _patch_engine_core() -> None:
     @wraps(original_post_step)
     def _patched_post_step(self, model_executed: bool) -> None:
         scheduler = getattr(self, "scheduler", None)
+        if model_executed and getattr(scheduler, "_dflash_inline_slots_delivered", False):
+            scheduler._dflash_inline_slots_delivered = False
+            return
         use_pp_mtp_runtime_patch = _use_pp_mtp_runtime_patch(
             getattr(scheduler, "vllm_config", None),
             getattr(scheduler, "use_pp", False),
@@ -229,6 +232,29 @@ def _update_pp_mtp_spec_token_ids(scheduler, scheduler_output, model_runner_outp
         request.spec_token_ids = scheduler.structured_output_manager.validate_tokens(request, spec_token_ids[req_index])
 
 
+def _publish_inline_dflash_slots(scheduler, model_runner_output) -> None:
+    config = getattr(scheduler, "vllm_config", None)
+    spec = getattr(config, "speculative_config", None)
+    switches = getattr(config, "additional_config", None) or {}
+    if (
+        getattr(spec, "method", None) != "dflash"
+        or not switches.get("dflash_device_draft_ids", False)
+        or not switches.get("dflash_inline_draft_slots", False)
+    ):
+        return
+
+    # The synchronous 310P runner puts only slot placeholders in this
+    # output. The real candidates remain in the per-rank device snapshots.
+    scheduler._dflash_inline_slots_delivered = False
+    slots = getattr(model_runner_output, "spec_token_ids", None)
+    if slots is None:
+        return
+    from vllm.v1.outputs import DraftTokenIds
+
+    scheduler.update_draft_token_ids(DraftTokenIds(model_runner_output.req_ids, slots))
+    scheduler._dflash_inline_slots_delivered = True
+
+
 def _patch_scheduler_update_from_output() -> None:
     from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -276,6 +302,7 @@ def _patch_scheduler_update_from_output() -> None:
                     request.next_decode_eligible_step = 0
 
         if not use_pp_mtp_runtime_patch:
+            _publish_inline_dflash_slots(self, model_runner_output)
             return engine_core_outputs
 
         _update_pp_mtp_spec_token_ids(self, scheduler_output, model_runner_output)

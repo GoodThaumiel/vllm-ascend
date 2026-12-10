@@ -9,6 +9,9 @@ constexpr uint32_t kDmaLanes = 32 / sizeof(int32_t);
 constexpr uint32_t kMaxDraftTokens = 7;
 constexpr uint32_t kMaxGroups = 2;  // Full attention and sliding attention.
 constexpr int32_t kPadSlot = -1;
+constexpr uint32_t kTargetRows = 64;
+constexpr uint32_t kTargetWidth = 6;
+constexpr uint32_t kTargetGroups = 4;
 
 enum RequestLane : uint32_t { ContextStart, ContextEnd, Rejected, BonusId };
 enum GroupLane : uint32_t { PageSize, PageCount, NullPage };

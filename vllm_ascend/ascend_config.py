@@ -426,8 +426,16 @@ class AscendConfig:
             "dflash_device_handoff": false,
             "dflash_target_handoff": false,
             "dflash_device_draft_ids": false,
+            "dflash_inline_draft_slots": false,
             "dflash_fuse_sampled_prepare": false,
+            "dflash_prepare_target_inputs": false,
+            "dflash_sharded_target_argmax": false,
+            "dflash_probe_screened_topk": false,
             "dflash_timing_trace": false,
+            "decode_probe_gmm2": false,
+            "decode_probe_moe_router": false,
+            "decode_probe_replayssm_cube_history": false,
+            "decode_probe_replayssm_candidate_pairs": false,
             "prefill_qkvz_nz": false,
             "prefill_qkvz_pad_row": false,
             "prefill_attn_q_norm": false,
@@ -585,8 +593,16 @@ class AscendConfig:
     dflash_device_handoff: StrictBool = False
     dflash_target_handoff: StrictBool = False
     dflash_device_draft_ids: StrictBool = False
+    dflash_inline_draft_slots: StrictBool = False
     dflash_fuse_sampled_prepare: StrictBool = False
+    dflash_prepare_target_inputs: StrictBool = False
+    dflash_sharded_target_argmax: StrictBool = False
+    dflash_probe_screened_topk: StrictBool = False
     dflash_timing_trace: StrictBool = False
+    decode_probe_gmm2: StrictBool = False
+    decode_probe_moe_router: StrictBool = False
+    decode_probe_replayssm_cube_history: StrictBool = False
+    decode_probe_replayssm_candidate_pairs: StrictBool = False
     # Opt-in online activation packing for the 310P3 large-prefill QKVZ projection.
     prefill_qkvz_nz: bool = False
     prefill_qkvz_pad_row: bool = False

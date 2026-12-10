@@ -18,6 +18,8 @@ import torch
 import torch_npu
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
+from vllm_ascend._310p.ops.prefill_gmm import supports_device, target_full_decode_b64
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
 
@@ -60,12 +62,25 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
         # dtype only; the default FP16 gate path needs no dtype conversion.
         router_logits = router_logits.to(torch.float16)
 
-        if (
+        supports_softmax_topk = (
             self.renormalize
             and router_logits.ndim == 2
             and (router_logits.shape[-1], self.top_k) == self.SELECTED_SOFTMAX_GEOMETRY
-            and _has_target_prefill()
+        )
+        if (
+            supports_softmax_topk
+            and target_full_decode_b64(
+                router_logits.shape[0], enabled=get_ascend_config().decode_probe_moe_router
+            )
+            and supports_device(router_logits.device)
         ):
+            # The native router ranks FP16 probabilities. Ranking logits first
+            # can select different experts after the probabilities round to ties.
+            weights, ids = router_logits.softmax(dim=-1).topk(self.top_k, dim=-1)
+            weights = self._renormalize_topk_weights(weights)
+            return weights * self.routed_scaling_factor, ids.to(torch.int32)
+
+        if supports_softmax_topk and _has_target_prefill():
             weights = []
             expert_ids = []
             for chunk in router_logits.split(self.MAX_TOKENS_PER_GATING_CALL, dim=0):

@@ -46,16 +46,12 @@ def _bind_sample_recovered_tokens(fn):
 class AscendRejectionSampler310(AscendRejectionSampler):
     """310P rejection sampler: PyTorch recovered-token path with CPU RNG (no Triton)."""
 
-    def try_uniform_greedy(
+    def can_sample_uniform_greedy(
         self,
         metadata: SpecDecodeMetadata,
-        logits: torch.Tensor,
         sampling: SamplingMetadata,
-        lanes: torch.Tensor,
-        vocab_size: int,
-    ) -> SamplerOutput | None:
-        width = lanes.numel()
-        k = width - 1
+        k: int,
+    ) -> bool:
         batch = len(metadata.num_draft_tokens)
         holder = sampling.thinking_budget_state_holder
         if (
@@ -69,14 +65,28 @@ class AscendRejectionSampler310(AscendRejectionSampler):
             or (holder is not None and holder.has_tracked_requests())
             or metadata.num_draft_tokens.count(k) != batch
             or metadata.draft_token_ids.numel() != batch * k
-            or logits.shape != (batch * width, vocab_size)
         ):
-            return None
+            return False
         for processor in sampling.logitsprocs.non_argmax_invariant:
             if type(processor) is MinTokensLogitsProcessor and not processor.min_toks:
                 continue
             if type(processor) is LogitBiasLogitsProcessor and not processor.biases:
                 continue
+            return False
+        return True
+
+    def try_uniform_greedy(
+        self,
+        metadata: SpecDecodeMetadata,
+        logits: torch.Tensor,
+        sampling: SamplingMetadata,
+        lanes: torch.Tensor,
+        vocab_size: int,
+    ) -> SamplerOutput | None:
+        width = lanes.numel()
+        if logits.shape != (len(metadata.num_draft_tokens) * width, vocab_size) or not self.can_sample_uniform_greedy(
+            metadata, sampling, width - 1
+        ):
             return None
         return SamplerOutput(uniform_greedy_from_logits(logits, metadata.draft_token_ids, lanes), None)
 
