@@ -23,6 +23,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 from vllm_ascend._310p.ops.fla.gdn_310 import (
     AscendGatedDeltaNetAttention310,
+    _chunk_query_start_loc,
     _mask_padded_recurrent_accepted_tokens,
     _zero_padded_tokens,
 )
@@ -31,6 +32,65 @@ from vllm_ascend._310p.ops.gdn_attn_builder_310 import (
     AscendGDNAttentionMetadataBuilder310,
 )
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+
+
+@pytest.mark.parametrize("tokens", [528, 1536])
+def test_mixed_gdn_chunk_offsets_own_step_storage(tokens):
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
+    builder.use_replayssm_sd = True
+    builder.num_spec = 5
+    builder.vllm_config = SimpleNamespace(
+        additional_config={"prefill_gdn_flat_cat": True},
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        speculative_config=SimpleNamespace(method="dflash"),
+    )
+    non_spec = torch.tensor([0, tokens], dtype=torch.int64)
+    device_offsets = non_spec.to(torch.int32)
+    metadata = SimpleNamespace(
+        num_prefills=1,
+        num_prefill_tokens=tokens,
+        num_spec_decodes=63,
+        num_spec_decode_tokens=63 * 6,
+        non_spec_query_start_loc=device_offsets,
+    )
+
+    builder._attach_mixed_prefill_host_offsets(metadata, non_spec)
+    first_offsets = _chunk_query_start_loc(metadata, True)
+    assert first_offsets.dtype == torch.int64
+    assert first_offsets.data_ptr() != non_spec.data_ptr()
+    non_spec[-1] = 1024
+    assert first_offsets.tolist() == [0, tokens]
+    assert metadata.non_spec_query_start_loc is device_offsets
+    assert _chunk_query_start_loc(metadata, False) is device_offsets
+
+
+@pytest.mark.parametrize(
+    "negative", ["disabled", "missing_config", "native", "async", "mtp", "short_spec", "three_prefills", "zero_row"]
+)
+def test_mixed_gdn_chunk_offsets_fall_back(negative):
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
+    builder.use_replayssm_sd = negative != "native"
+    builder.num_spec = 5
+    builder.vllm_config = SimpleNamespace(
+        additional_config={"prefill_gdn_flat_cat": negative != "disabled"},
+        scheduler_config=SimpleNamespace(async_scheduling=negative == "async"),
+        speculative_config=SimpleNamespace(method="mtp" if negative == "mtp" else "dflash"),
+    )
+    if negative == "missing_config":
+        del builder.vllm_config.additional_config
+    non_spec = torch.tensor([0, 528, 528] if negative == "zero_row" else [0, 528], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_prefills=3 if negative == "three_prefills" else 1,
+        num_prefill_tokens=528,
+        num_spec_decodes=63,
+        num_spec_decode_tokens=63 * 6 - int(negative == "short_spec"),
+        non_spec_query_start_loc=non_spec,
+    )
+
+    assert _chunk_query_start_loc(metadata, True) is non_spec
+    builder._attach_mixed_prefill_host_offsets(metadata, non_spec)
+    assert not hasattr(metadata, "non_spec_chunk_host_offsets")
+    assert _chunk_query_start_loc(metadata, True) is non_spec
 
 
 def test_ascend_gdn_attention_310_uses_310p_backend():

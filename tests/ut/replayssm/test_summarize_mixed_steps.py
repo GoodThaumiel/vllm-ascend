@@ -3,7 +3,6 @@ import unittest
 
 from experimental.dflash_310p_ascendc.summarize_mixed_steps import summarize
 
-
 EPOCH_NS = 1_790_000_000_000_000_000
 
 
@@ -171,6 +170,18 @@ class MixedStepsTest(unittest.TestCase):
         self.assertEqual(phases["full_decode"]["completed_intervals"], 0)
         self.assertEqual(phases["other_decode"]["completed_intervals"], 0)
         self.assertEqual(phases["unclassified"]["completed_intervals"], 1)
+
+    def test_two_call_groups_record_actual_hits_without_query_segmentation(self):
+        lines = stages(0, 1, 10, [6, 528], [0, 528], groups=[
+            {"columns": 72, "segments": 0, "layers": 5, "two_call_layers": 4},
+            {"columns": 72, "segments": 0, "layers": 5},
+        ])
+        lines += stages(0, 2, 35, [6], [0])
+        groups = summarize(lines)["by_rank"][0]["phases"]["mixed"]["attention_groups"]
+        self.assertEqual(groups["intervals_with_any_group_hit"], 1)
+        self.assertEqual((groups["hit_groups"], groups["miss_groups"], groups["two_call_groups"]), (1, 1, 1))
+        self.assertEqual(groups["two_call_layer_calls"], 4)
+        self.assertEqual(groups["wall_ms_with_any_group_hit"], 25)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 import torch_npu
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backends.registry import (  # type: ignore
     AttentionBackendEnum,
@@ -34,8 +35,11 @@ from vllm_ascend._310p.attention.metadata_builder import (
     get_query_lens_cpu,
 )
 from vllm_ascend._310p.attention.splitfuse_prefill import (
+    TWO_CALL_MIXED_TOKENS,
     UNDERFILLED_MIXED_TOKENS,
+    VERIFY_TOKENS,
     get_prefill_schedule,
+    get_two_call_schedule,
     is_underfilled_mixed_batch,
 )
 from vllm_ascend._310p.ops.prefill_gmm import supports_device, target_prefill
@@ -256,6 +260,22 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
         mask = attn_metadata.attn_mask
         return self._flash_attention(query, key, value, mask, seq_len, output)
 
+    def _compressed_splitfuse(self, query, output, mask, qlens, context_lens, block_table) -> None:
+        torch_npu._npu_paged_attention_splitfuse_v2(
+            query=query,
+            key_cache=self.key_cache,
+            value_cache=self.value_cache,
+            mask=mask,
+            block_table=block_table,
+            seq_len=qlens,
+            context_lens=context_lens,
+            num_kv_heads=self.num_kv_heads,
+            num_heads=self.num_heads,
+            scale_value=self.scale,
+            mask_type=MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION,
+            out=output,
+        )
+
     def forward_chunked_prefill_310(self, query, attn_metadata, output):
         """
         Executes SplitFuse (Chunked Prefill) attention on 310P.
@@ -308,10 +328,15 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
             # splitfuse_v2 requires fixed ND [2048, 2048]; parent build() may set FRACTAL_NZ mask.
             mask = AttentionMaskBuilder310.get_compressed_splitfuse_mask(query.device)
             context_lens = attn_metadata.seq_lens
+            two_call_shape = num_actual_tokens in TWO_CALL_MIXED_TOKENS
             if (
                 attn_metadata.attn_state in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit)
                 and attn_metadata.num_prefills > 0
-                and (4096 <= num_actual_tokens <= 8192 or num_actual_tokens in UNDERFILLED_MIXED_TOKENS)
+                and (
+                    4096 <= num_actual_tokens <= 8192
+                    or num_actual_tokens in UNDERFILLED_MIXED_TOKENS
+                    or two_call_shape
+                )
                 and attn_metadata.causal
                 and self.head_size == 256
                 and self.num_heads == 8
@@ -330,27 +355,46 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
                     num_actual_tokens >= 4096
                     or (
                         attn_metadata.attn_state == AscendAttentionState.ChunkedPrefill
-                        and is_underfilled_mixed_batch(attn_metadata, qlens, block_table)
+                        and (two_call_shape or is_underfilled_mixed_batch(attn_metadata, qlens, block_table))
                     )
                 )
             ):
-                schedule = get_prefill_schedule(get_forward_context(), attn_metadata, qlens, context_lens, block_table)
-                if schedule is not None:
-                    qlens, context_lens, block_table = schedule
-            torch_npu._npu_paged_attention_splitfuse_v2(
-                query=query,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                mask=mask,
-                block_table=block_table,
-                seq_len=qlens,
-                context_lens=context_lens,
-                num_kv_heads=self.num_kv_heads,
-                num_heads=self.num_heads,
-                scale_value=self.scale,
-                mask_type=MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION,
-                out=output_slice,
-            )
+                forward_context = get_forward_context()
+                if two_call_shape:
+                    if (
+                        getattr(forward_context, "cudagraph_runtime_mode", None) == CUDAGraphMode.NONE
+                        and query.is_contiguous()
+                        and output_slice.is_contiguous()
+                        and query.shape == (num_actual_tokens, self.num_heads, self.head_size)
+                        and output_slice.shape == query.shape
+                        and output_slice.dtype == query.dtype
+                        and output_slice.device == query.device
+                        and query.storage_offset() % (self.num_heads * self.head_size) == 0
+                        and output_slice.storage_offset() % (self.num_heads * self.head_size) == 0
+                    ):
+                        schedule = get_two_call_schedule(
+                            forward_context, attn_metadata, qlens, context_lens, block_table
+                        )
+                        if schedule is not None:
+                            verify, prefill = schedule
+                            self._compressed_splitfuse(
+                                query[:VERIFY_TOKENS], output_slice[:VERIFY_TOKENS], mask, *verify
+                            )
+                            self._compressed_splitfuse(
+                                query[VERIFY_TOKENS:], output_slice[VERIFY_TOKENS:], mask, *prefill
+                            )
+                            layers = getattr(forward_context, "splitfuse_two_call_layers", None)
+                            if layers is None:
+                                layers = {}
+                                forward_context.splitfuse_two_call_layers = layers
+                            key = id(attn_metadata)
+                            layers[key] = layers.get(key, 0) + 1
+                            return output
+                else:
+                    schedule = get_prefill_schedule(forward_context, attn_metadata, qlens, context_lens, block_table)
+                    if schedule is not None:
+                        qlens, context_lens, block_table = schedule
+            self._compressed_splitfuse(query, output_slice, mask, qlens, context_lens, block_table)
             return output
 
         # Generate the specific mask for splitfuse

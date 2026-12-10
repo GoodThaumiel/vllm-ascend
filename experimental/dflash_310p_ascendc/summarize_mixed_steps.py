@@ -8,7 +8,6 @@ from pathlib import Path
 
 from experimental.dflash_310p_ascendc.summarize_graph_gaps import STAGE, parse_stages, stats
 
-
 BEGIN = "target_input_begin"
 PROJECTION_PHASE = "target_forward_enqueued"
 ATTENTION_PHASE = "target_attention_groups"
@@ -187,8 +186,12 @@ def summarize(lines, *, ranks=None, start_step=None, stop_step=None, start_epoch
             any_hit = False
             for group in groups:
                 columns, segments, layers = group["columns"], group["segments"], group["layers"]
-                group_layouts[phase][columns, segments, layers] += 1
-                hit = segments > 0
+                two_call_layers = group.get("two_call_layers", 0)
+                group_layouts[phase][columns, segments, layers, two_call_layers] += 1
+                hit = segments > 0 or two_call_layers > 0
+                if two_call_layers:
+                    group_steps[phase]["two_call_groups"] += 1
+                    group_steps[phase]["two_call_layer_calls"] += two_call_layers
                 group_steps[phase]["hit_groups" if hit else "miss_groups"] += 1
                 any_hit |= hit
             if any_hit:
@@ -224,8 +227,9 @@ def summarize(lines, *, ranks=None, start_step=None, stop_step=None, start_epoch
                     **group_steps[phase],
                     "wall_ms_with_any_group_hit": round(hit_ms[phase], 3),
                     "layout_distribution": [
-                        {"columns": columns, "segments": segments, "layers": layers, "count": count}
-                        for (columns, segments, layers), count in group_layouts[phase].most_common()
+                        {"columns": columns, "segments": segments, "layers": layers, "count": count,
+                         **({"two_call_layers": two_call} if two_call else {})}
+                        for (columns, segments, layers, two_call), count in group_layouts[phase].most_common()
                     ],
                 },
                 "prefill_projections": {

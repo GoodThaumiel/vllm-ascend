@@ -11,10 +11,10 @@
 | 运行 | 代码与开关 | 目的 |
 |---|---|---|
 | A | `1a2f927`、实测 335 s 的原配置 | 同日重新建立绝对基线 |
-| B | 当前提交、A 的全部原配置，`prefill_output_proj_split=false` | 原开关 `prefill_splitfuse_query_split=true` 放行至 72 列，`prefill_qkvz_pad_row=true` 增加实测混批行数 |
+| B | 当前提交、A 的全部原配置，`prefill_output_proj_split=false` | `prefill_splitfuse_query_split=true` 支持已验证的 72 列混批和 906/1914 行分路；`prefill_qkvz_pad_row=true` 覆盖新增行数；`prefill_gdn_flat_cat=true` 在合格混批复用 GDN 的 CPU offsets |
 | C | B 加 `"prefill_output_proj_split": true` | 隔离输出投影收益 |
 
-把配置项合并到原有 `--additional-config`。需要单独归因时，在 B 的独立诊断中分别切换 `prefill_splitfuse_query_split` 和 `prefill_qkvz_pad_row`，记录实际命中行数；关掉旧开关也可能改变此前已支持的形状。比较 B/C 的时候保持其余开关相同。
+把配置项合并到原有 `--additional-config`。要隔离最后新增的两项，在 `dc5c229` 和当前提交使用同一份 B 配置；用下列两个设备探针分别归因。关闭原开关还会改变旧形状的分派。比较 B/C 时其余参数相同。
 
 ### 对照 1a2f927 的混批分派
 
@@ -37,6 +37,14 @@
      --warmup 3 --repeats 10 --output "$RESULTS/attention.json"
    python3 -m experimental.dflash_310p_ascendc.bench_underfilled_target_attention \
      --device 0 --warmup 5 --repeats 10 --output "$RESULTS/underfilled-attention.json"
+   python3 -m experimental.dflash_310p_ascendc.bench_two_call_target_attention \
+     --device 0 --output "$RESULTS/two-call-attention.json"
+   VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO=1 \
+     python3 -m experimental.chunk_gdr_310p_ascendc.bench_mixed_gdn_offsets \
+     --device 0 --cases tail prefix --layers 3 --queued-matmul 0 \
+     --wy-library vllm_ascend/_310p/_operator_libs/libreplayssm_310p_compute_wy.so \
+     --replay-library experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so \
+     --output "$RESULTS/gdn-offsets.json"
    python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
      --device 0 --pad-row --shape 7552 7600 7616 8000 --output "$RESULTS/qkvz.json"
    python3 -m experimental.qkv_matmul_310p_ascendc.probe_output_split \
@@ -62,6 +70,8 @@
 
 每个阶段的 `scheduled_work` 另汇总实际调度的 prefill token、decode 位置、抢占和恢复的请求事件。用覆盖完整窗口的一份 rank 数据与客户端 token 计数及 KV 指标对照。若平均 3600 和 41% 命中准确，192 条的新计算输入约为 407,808 token；实际值以本轮 tokenizer、命中和抢占为准。存在重算时，把重复执行的输入量和准入情况单列，再评估 KV 预算或并发配置。
 
+在 906/1914 行的小混批中，`two_call_layers` 记录连续短 verify 和末尾长 prefill 分别调用 attention 的实际层数。这条路径仍只写一次 KV。它与长 query 的分段计数 `segments` 各自独立。统计输出中的 `two_call_layer_calls` 是整个阶段的实际层调用数。
+
 启动期打开已有的 `VLLM_ASCEND_REPLAYSSM_MEMORY_PROBE=1` 时，查看 `REPLAYSSM_MEMORY_JSON` 中的 `cache_plan.groups[].sample_mamba_layout_by_kind`，保存 `block_size_tokens`、`num_prefill_checkpoint_blocks` 和 `prefill_checkpoint_alignment`。例如管理块为 768、内部 checkpoint 槽为 0 时，一条 3600-token prompt 命中 1536 token，预算充足也会先走到 3072，再处理尾部 528。配合 63 条六位置 verify，两轮的总行数分别为 1914 和 906。2442 是一个已测的单次补入形状，其真实出现次数须看调度记录。启动期的管理块大小与 target attention 的 64-token 物理页分别记录。
 
 ## 110 上的预期与反例
@@ -69,6 +79,8 @@
 | 路径 | 对照 → 候选 | 可用于服务归因的条件 |
 |---|---|---|
 | 十层 target attention，7600 / 8192 行 | 396.0 → 294.4 / 418.0 → 330.9 ms | 合成 TP2 单 rank，60 条 verify + 4 条 prefill，72 列，两个 KV metadata 组，长 query 的前缀对齐 |
+| 单层 target attention，906 / 1914 行 | 15.18 → 9.23 / 16.98 → 12.05 ms | 63 条六位置 verify + 一条 528 或 1536-token prefill，使用新建调度表；复用时为 9.18 / 12.01 ms。保留原 KV 写入、输出存储与 padding |
+| 三层 chunk GDN，528 / 1536 个 prefill token | 7.98 → 7.13 / 12.69 → 11.72 ms | 真实 builder 与 cursor 生成 offsets，同一输入和初始 state。计时为三个 chunk 调用合计的同步墙钟 p50，metadata 构建在计时外。服务仅放行同步调度、DFlash K5、ReplaySSM、63 条完整 verify 和 1 条相应长度的 prefill |
 | 单层 target attention，2442 行，缓存前缀 768 / 1536 | 17.41 → 15.14 / 21.70 → 19.29 ms | 63 条六位置 verify + 1 条 2064-token prefill，72 列；候选含新建 schedule，复用后为 14.47 / 18.62 ms |
 | 单层 target attention，3210 行，缓存前缀 768 | 24.89 → 21.33 ms | 同一布局，2832-token prefill；复用 schedule 为 20.78 ms。其它小批布局走已有分派 |
 | 单层 GDN QKVZ，7600 行 | 6.96 → 5.44 ms | 仅三个新增的混批行数 7552、7600、7616，匹配 TP2 FP16/NZ GEMM |

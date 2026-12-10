@@ -10,6 +10,11 @@ MAX_SEGMENTS = 192
 # A 4200-token target can use six 768-token manager blocks, each with 12 kernel pages.
 MAX_TABLE_COLUMNS = 72
 UNDERFILLED_MIXED_TOKENS = (2442, 3210)
+VERIFY_REQUESTS = 63
+VERIFY_WIDTH = 6
+VERIFY_TOKENS = VERIFY_REQUESTS * VERIFY_WIDTH
+TWO_CALL_PREFILLS = ((528, 3072), (1536, 1536))
+TWO_CALL_MIXED_TOKENS = tuple(VERIFY_TOKENS + prefill for prefill, _ in TWO_CALL_PREFILLS)
 
 
 class SplitFuseSchedule(NamedTuple):
@@ -18,8 +23,7 @@ class SplitFuseSchedule(NamedTuple):
     block_table: torch.Tensor
 
 
-def is_underfilled_mixed_batch(attn_metadata, query_lens, block_table) -> bool:
-    """Cover the measured 63 six-position verify rows and one aligned prefill."""
+def _matches_mixed_batch(attn_metadata, query_lens, block_table, prefill_prefix_pairs) -> bool:
     contexts = attn_metadata.seq_lens_list
     if (
         attn_metadata.num_prefills != 1
@@ -33,12 +37,45 @@ def is_underfilled_mixed_batch(attn_metadata, query_lens, block_table) -> bool:
         return False
     lengths = query_lens.tolist()
     prefill = lengths[-1]
-    if prefill != attn_metadata.num_actual_tokens - 63 * 6 or lengths[:-1] != [6] * 63:
+    if prefill != attn_metadata.num_actual_tokens - VERIFY_TOKENS or lengths[:-1] != [VERIFY_WIDTH] * VERIFY_REQUESTS:
         return False
     prefix = contexts[-1] - prefill
-    if (prefill, prefix) not in ((2064, 768), (2064, 1536), (2832, 768)):
+    if (prefill, prefix) not in prefill_prefix_pairs:
         return False
     return all(3606 <= context <= 4185 for context in contexts[:-1])
+
+
+def is_underfilled_mixed_batch(attn_metadata, query_lens, block_table) -> bool:
+    """Cover the measured 63 six-position verify rows and one aligned prefill."""
+    return _matches_mixed_batch(attn_metadata, query_lens, block_table, ((2064, 768), (2064, 1536), (2832, 768)))
+
+
+def get_two_call_schedule(forward_context, attn_metadata, query_lens, context_lens, block_table):
+    """Keep the measured verify-first layouts in their original request order."""
+    schedules = getattr(forward_context, "splitfuse_two_call_schedules", None)
+    key = id(attn_metadata)
+    if schedules is not None and key in schedules:
+        return schedules[key]
+    if (
+        context_lens.shape != query_lens.shape
+        or context_lens.dtype != torch.int32
+        or block_table.dtype != torch.int32
+        or block_table.device != context_lens.device
+        or not context_lens.is_contiguous()
+        or not block_table.is_contiguous()
+        or not query_lens.is_contiguous()
+        or not _matches_mixed_batch(attn_metadata, query_lens, block_table, TWO_CALL_PREFILLS)
+    ):
+        return None
+    schedule = (
+        SplitFuseSchedule(query_lens[:VERIFY_REQUESTS], context_lens[:VERIFY_REQUESTS], block_table[:VERIFY_REQUESTS]),
+        SplitFuseSchedule(query_lens[VERIFY_REQUESTS:], context_lens[VERIFY_REQUESTS:], block_table[VERIFY_REQUESTS:]),
+    )
+    if schedules is None:
+        schedules = {}
+        forward_context.splitfuse_two_call_schedules = schedules
+    schedules[key] = schedule
+    return schedule
 
 
 def prefill_schedule_groups(forward_context, draft_layers=()) -> list[dict[str, int]]:
@@ -48,6 +85,7 @@ def prefill_schedule_groups(forward_context, draft_layers=()) -> list[dict[str, 
         return []
     groups = {}
     schedules = getattr(forward_context, "splitfuse_prefill_schedules", {})
+    two_call_layers = getattr(forward_context, "splitfuse_two_call_layers", {})
     for name, layer in metadata.items():
         table = getattr(layer, "block_tables", None)
         if name in draft_layers or table is None or table.ndim != 2 or not getattr(layer, "num_prefills", 0):
@@ -60,6 +98,8 @@ def prefill_schedule_groups(forward_context, draft_layers=()) -> list[dict[str, 
                 "columns": table.shape[1],
                 "segments": schedule.query_lens.numel() if schedule is not None else 0,
             }
+            if key in two_call_layers:
+                groups[key]["two_call_layers"] = two_call_layers[key]
         groups[key]["layers"] += 1
     return list(groups.values())
 

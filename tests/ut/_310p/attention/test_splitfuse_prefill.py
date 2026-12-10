@@ -10,6 +10,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[4]
 OPS = run_path(str(ROOT / "vllm_ascend/_310p/attention/splitfuse_prefill.py"))
 get_prefill_schedule = OPS["get_prefill_schedule"]
+get_two_call_schedule = OPS["get_two_call_schedule"]
 make_query_schedule = OPS["make_query_schedule"]
 is_underfilled_mixed_batch = OPS["is_underfilled_mixed_batch"]
 
@@ -83,6 +84,50 @@ class TestSplitFusePrefill(unittest.TestCase):
             {"layers": 2, "columns": 72, "segments": 103},
             {"layers": 1, "columns": 64, "segments": 0},
         ])
+
+    def test_two_call_schedule_preserves_split_views_and_caches_within_forward(self):
+        table = torch.arange(64 * 72, dtype=torch.int32).reshape(64, 72)
+        for prefill, prefix in ((528, 3072), (1536, 1536)):
+            with self.subTest(prefill=prefill, prefix=prefix):
+                lens = torch.tensor([6] * 63 + [prefill], dtype=torch.int32)
+                contexts = torch.tensor([3606] * 63 + [prefix + prefill], dtype=torch.int32)
+                metadata = SimpleNamespace(num_prefills=1, num_actual_tokens=prefill + 378,
+                                           seq_lens_list=contexts.tolist(), block_tables=table)
+                scope = SimpleNamespace(attn_metadata={"a": metadata, "b": metadata})
+                schedule = get_two_call_schedule(scope, metadata, lens, contexts, table)
+                self.assertIs(schedule, get_two_call_schedule(scope, metadata, lens, contexts, table))
+                self.assertIsNot(schedule, get_two_call_schedule(SimpleNamespace(), metadata, lens, contexts, table))
+                verify, long = schedule
+                self.assertEqual(verify.query_lens.tolist(), [6] * 63)
+                self.assertEqual(long.query_lens.tolist(), [prefill])
+                self.assertEqual(long.context_lens.tolist(), [prefix + prefill])
+                self.assertEqual(long.context_lens.storage_offset(), 63)
+                self.assertEqual(long.block_table.storage_offset(), 63 * 72)
+                torch.testing.assert_close(long.block_table, table[63:])
+                self.assertFalse(hasattr(scope, "splitfuse_prefill_schedules"))
+                scope.splitfuse_two_call_layers = {id(metadata): 1}
+                self.assertEqual(OPS["prefill_schedule_groups"](scope), [
+                    {"layers": 2, "columns": 72, "segments": 0, "two_call_layers": 1},
+                ])
+
+    def test_two_call_rejects_unqualified_layouts(self):
+        lens = torch.tensor([6] * 63 + [528], dtype=torch.int32)
+        contexts = torch.tensor([3606] * 63 + [3600], dtype=torch.int32)
+        page_table = torch.zeros((64, 72), dtype=torch.int32)
+        for test_lens, test_contexts, table, token_count, prefill_count in (
+            (lens.roll(1), contexts.roll(1), page_table, 906, 1),
+            (lens, contexts + 1, page_table, 906, 1),
+            (lens, contexts, page_table[:, :66].contiguous(), 906, 1),
+            (lens, contexts, page_table.long(), 906, 1),
+            (lens, contexts, page_table, 905, 1),
+            (lens, contexts, page_table, 906, 2),
+            (lens, contexts - 1, page_table, 906, 1),
+        ):
+            scope = SimpleNamespace()
+            metadata = SimpleNamespace(num_prefills=prefill_count, num_actual_tokens=token_count,
+                                       seq_lens_list=test_contexts.tolist())
+            self.assertIsNone(get_two_call_schedule(scope, metadata, test_lens, test_contexts, table))
+            self.assertFalse(hasattr(scope, "splitfuse_two_call_schedules"))
 
     def test_underfilled_geometry_only_accepts_measured_prefill_and_prefix_pairs(self):
         table = torch.zeros((64, 72), dtype=torch.int32)

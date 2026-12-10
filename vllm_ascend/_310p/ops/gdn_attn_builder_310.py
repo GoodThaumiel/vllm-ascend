@@ -21,6 +21,7 @@ that are only consumed by the common GDN/KDA kernels.
 from __future__ import annotations
 
 import torch
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend._310p.ops.replayssm_sd import aligned_metadata_size, replay_token_gather, replayssm_sd_310p_dispatch
@@ -105,6 +106,29 @@ class GDNAttentionMetadataBuilder310(AscendGDNAttentionMetadataBuilder):
                 computed = seq_lens - torch.diff(m.query_start_loc_cpu)
                 m = m.replace(is_prefilling=m.is_prefilling | (computed < decode_base))
         return super().build(common_prefix_len, m, *args, **kwargs)
+
+    def _attach_mixed_prefill_host_offsets(
+        self, attn_metadata: GDNAttentionMetadata, non_spec_offsets: torch.Tensor | None
+    ) -> None:
+        config = self.vllm_config
+        if (
+            not self.use_replayssm_sd
+            or not (getattr(config, "additional_config", None) or {}).get("prefill_gdn_flat_cat", False)
+            or getattr(config.scheduler_config, "async_scheduling", False)
+            or getattr(config.speculative_config, "method", None) != "dflash"
+            or self.num_spec != 5
+            or attn_metadata.num_prefills != 1
+            or attn_metadata.num_prefill_tokens not in (528, 1536)
+            or attn_metadata.num_spec_decodes != 63
+            or non_spec_offsets is None
+            or non_spec_offsets.numel() != 2
+        ):
+            return
+        # The shared ReplaySSM builder already caps each active window at K+1.
+        if attn_metadata.num_spec_decode_tokens != attn_metadata.num_spec_decodes * (self.num_spec + 1):
+            return
+        # Own the CPU storage for this step. Chunk GDN treats the offsets as read-only.
+        attn_metadata.non_spec_chunk_host_offsets = non_spec_offsets.to(dtype=torch.int64, copy=True)
 
     def _can_pad_spec_decode(self, graph_request_count: int, num_spec_decode_tokens: int) -> bool:
         # MTP token buffers can hold (1 + K) tokens per request. Do not apply

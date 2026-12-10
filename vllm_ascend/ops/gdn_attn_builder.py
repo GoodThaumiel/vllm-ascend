@@ -740,6 +740,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     # 310P consumes top-level fields and only shares the spec conv wrapper.
     _USE_COMMON_KERNEL_METADATA = True
 
+    def _attach_mixed_prefill_host_offsets(
+        self, attn_metadata: GDNAttentionMetadata, non_spec_offsets: torch.Tensor | None
+    ) -> None:
+        """Allow the backend to consume the untrimmed CPU offsets from this build."""
+
     def _can_pad_spec_decode(self, graph_request_count: int, num_spec_decode_tokens: int) -> bool:
         return (
             graph_request_count <= self.decode_cudagraph_max_bs
@@ -1161,6 +1166,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # so the Ascend backend attaches graph-stable device tensors here.
         attn_metadata.replayssm_write_pos = replayssm_write_pos
         attn_metadata.replayssm_is_flush = replayssm_is_flush
+        if num_prefills > 0 and num_spec_decodes > 0:
+            self._attach_mixed_prefill_host_offsets(attn_metadata, non_spec_query_start_loc_cpu)
         if (
             self.use_full_cuda_graph
             and num_prefills == 0

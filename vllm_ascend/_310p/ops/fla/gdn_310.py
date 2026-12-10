@@ -44,6 +44,14 @@ from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.utils import enable_sp
 
 
+def _chunk_query_start_loc(attn_metadata, flat_varlen_padding):
+    if flat_varlen_padding:
+        offsets = getattr(attn_metadata, "non_spec_chunk_host_offsets", None)
+        if offsets is not None:
+            return offsets
+    return attn_metadata.non_spec_query_start_loc
+
+
 def _zero_padded_tokens(
     tensor: torch.Tensor,
     valid_tokens: torch.Tensor,
@@ -498,6 +506,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
 
             # 2.2: Process the remaining part
             if attn_metadata.num_prefills > 0:
+                flat_varlen_padding = prefill_config is not None and prefill_config.prefill_gdn_flat_cat
                 initial_state = load_prefill_checkpoint(
                     ssm_state,
                     non_spec_state_indices_tensor,
@@ -515,10 +524,10 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     beta=beta_non_spec,
                     initial_state=initial_state,
                     output_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc,
+                    cu_seqlens=_chunk_query_start_loc(attn_metadata, flat_varlen_padding),
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
-                    flat_varlen_padding=prefill_config is not None and prefill_config.prefill_gdn_flat_cat,
+                    flat_varlen_padding=flat_varlen_padding,
                 )
 
                 # Init cache
