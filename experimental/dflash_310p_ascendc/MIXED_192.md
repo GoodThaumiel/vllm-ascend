@@ -16,6 +16,14 @@
 
 把配置项合并到原有 `--additional-config`。需要单独归因时，在 B 的独立诊断中分别切换 `prefill_splitfuse_query_split` 和 `prefill_qkvz_pad_row`，记录实际命中行数；关掉旧开关也可能改变此前已支持的形状。比较 B/C 的时候保持其余开关相同。
 
+### 对照 1a2f927 的混批分派
+
+| 路径 | 混批里的实际行为 | 本帧设备统计 |
+|---|---|---:|
+| MoE GMM1 / GMM2 | target metadata 含 prefill 时，满足行数、权重和数据类型约束的整批共享 MoE 计算走 prefill 路径。K5 的 FULL B64 GMM2 特化要求 384 个均匀位置，在这个混批中走 prefill GMM2 | `prefill_gmm1_indexed` 159.740 ms，`prefill_gmm2` 171.465 ms |
+| ReplaySSM GDN verify | K5 解码行走 6 位置 Cube verify v2，compact 选择 v4。candidate-pairs 的 v5 另要求 64 条均匀 speculative 行且无 prefill。prefill 行按 chunk GDN 计算 | `replayssm_sd_310p_verify_cube` 41.081 ms；本表没有独立的 compact 耗时 |
+| Target / draft 交接 | 原有 FULL decode 和 mixed 分开统计；用同轮 phase marker 对齐 target 提交、draft 提交和下一轮输入 | 2.7 s 墙钟与 2416.746 ms task sum 的差额无法直接换算为图间等待 |
+
 ## 精度和实际分派
 
 1. 在同一设备和输入上复核单 rank 合成对照。Attention 的 `--max-len 4608` 生成 **72 列 × 64** 的物理表，服务仍配置 4200。十层依次调用实际 target 入口，两组合成 metadata，每次 forward 重建 schedule。投影探针覆盖未启用拆分的负例。
@@ -27,6 +35,8 @@
      --device 0 --page 64 --max-len 4608 --mask compressed \
      --cases mixed64_k5_7600 mixed64_k5_8192 --dispatch --dispatch-groups 2 \
      --warmup 3 --repeats 10 --output "$RESULTS/attention.json"
+   python3 -m experimental.dflash_310p_ascendc.bench_underfilled_target_attention \
+     --device 0 --warmup 5 --repeats 10 --output "$RESULTS/underfilled-attention.json"
    python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
      --device 0 --pad-row --shape 7552 7600 7616 8000 --output "$RESULTS/qkvz.json"
    python3 -m experimental.qkv_matmul_310p_ascendc.probe_output_split \
@@ -48,11 +58,15 @@
 
 完整 marker 的轮次另输出 `host_submission_timeline`，把本 rank 的区间依次分为 target 准备、target 提交、target 提交结束到 draft 提交开始、draft 提交、draft 提交结束到下一次 target 输入。它们可定位哪段 host 区间拉长。要计算 device idle，须再与同轮 NPU 时间线对齐。
 
+每个阶段的 `scheduled_work` 另汇总实际调度的 prefill token、decode 位置、抢占和恢复的请求事件。用覆盖完整窗口的一份 rank 数据与客户端 token 计数及 KV 指标对照。若平均 3600 和 41% 命中准确，192 条的新计算输入约为 407,808 token；实际值以本轮 tokenizer、命中和抢占为准。存在重算时，把重复执行的输入量和准入情况单列，再评估 KV 预算或并发配置。
+
 ## 110 上的预期与反例
 
 | 路径 | 对照 → 候选 | 可用于服务归因的条件 |
 |---|---|---|
 | 十层 target attention，7600 / 8192 行 | 396.0 → 294.4 / 418.0 → 330.9 ms | 合成 TP2 单 rank，60 条 verify + 4 条 prefill，72 列，两个 KV metadata 组，长 query 的前缀对齐 |
+| 单层 target attention，2442 行，缓存前缀 768 / 1536 | 17.41 → 15.14 / 21.70 → 19.29 ms | 63 条六位置 verify + 1 条 2064-token prefill，72 列；候选含新建 schedule，复用后为 14.47 / 18.62 ms |
+| 单层 target attention，3210 行，缓存前缀 768 | 24.89 → 21.33 ms | 同一布局，2832-token prefill；复用 schedule 为 20.78 ms。其它小批布局走已有分派 |
 | 单层 GDN QKVZ，7600 行 | 6.96 → 5.44 ms | 仅三个新增的混批行数 7552、7600、7616，匹配 TP2 FP16/NZ GEMM |
 | 单层输出投影，7600 / 7848 行 | 3.84 → 1.97 / 4.65 → 2.33 ms | FP16/NZ 2048×2048，支持的六个混批行数为 7600、7616、7824、7848、8000、8064；拼接后一次原规格 TP reduce |
 | 单层输出投影，7680 / 8192 行 | 强制拆分慢 8.3% / 10.4% | 服务使用原生调用 |

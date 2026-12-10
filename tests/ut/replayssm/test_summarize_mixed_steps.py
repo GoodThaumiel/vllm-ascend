@@ -146,6 +146,19 @@ class MixedStepsTest(unittest.TestCase):
         self.assertEqual(times["draft_enqueued_to_next_target_input"]["sum"], 50)
         self.assertEqual(times["target_enqueued_to_draft_begin"]["sum"], 0)
 
+    def test_scheduled_work_and_preemption_events_use_completed_intervals(self):
+        lines = stages(0, 1, 10, [2064, 6], [2064, 0])
+        lines[0] = phase(0, 1, "target_input_begin", 10, rows=2, tokens=2070, query_lens=[2064, 6],
+                         remaining_prompt_lens=[2064, 0], preempted=["a", "b"], resumed=[])
+        lines += stages(0, 2, 30, [2064, 6], [2064, 0])
+        lines += stages(0, 3, 40, [2064, 6], [2064, 0])
+        work = summarize(lines)["by_rank"][0]["phases"]["mixed"]["scheduled_work"]
+        self.assertEqual(work, {
+            "classified_intervals": 2, "scheduled_prefill_tokens": 4128, "scheduled_decode_positions": 12,
+            "preempted_reporting_intervals": 1, "preempted_request_events": 2,
+            "resumed_reporting_intervals": 1, "resumed_request_events": 0,
+        })
+
     def test_invalid_query_rows_are_unclassified_even_when_modes_are_full(self):
         lines = stages(0, 1, 10, [6, 6], [0], target="FULL", draft="FULL")
         lines += stages(0, 2, 20, [6, 6], [0, 0], target="FULL", draft="FULL")

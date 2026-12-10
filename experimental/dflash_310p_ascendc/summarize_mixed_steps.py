@@ -88,6 +88,7 @@ def summarize(lines, *, ranks=None, start_step=None, stop_step=None, start_epoch
         ambiguous = {step for step, phase in rank_duplicates if phase in CRITICAL}
         excluded = Counter()
         durations = defaultdict(list)
+        work = defaultdict(Counter)
         timelines = defaultdict(lambda: defaultdict(list))
         shapes = defaultdict(lambda: defaultdict(list))
         group_layouts = defaultdict(Counter)
@@ -139,6 +140,16 @@ def summarize(lines, *, ranks=None, start_step=None, stop_step=None, start_epoch
                 continue
             shape, phase = shape_and_phase(phases)
             durations[phase].append(duration)
+            phase_work = work[phase]
+            if shape[2] is not None:
+                phase_work["classified_intervals"] += 1
+                phase_work["scheduled_prefill_tokens"] += shape[2]
+                phase_work["scheduled_decode_positions"] += shape[3]
+            for field in ("preempted", "resumed"):
+                events = begin.get(field)
+                if isinstance(events, (tuple, list)):
+                    phase_work[field + "_reporting_intervals"] += 1
+                    phase_work[field + "_request_events"] += len(events)
             shapes[phase][shape].append(duration)
 
             if all(marker in phases and (step, marker) not in rank_duplicates for marker in SUBMISSION_MARKERS):
@@ -192,6 +203,7 @@ def summarize(lines, *, ranks=None, start_step=None, stop_step=None, start_epoch
                 "completed_intervals": len(values),
                 "wall_ms": round(sum(values), 3),
                 "wall_share": sum(values) / wall if wall else None,
+                "scheduled_work": dict(work[phase]),
                 "interval_ms": stats(values) if values else {},
                 "host_submission_timeline": {
                     "complete_intervals": len(timelines[phase]["target_submission"]),

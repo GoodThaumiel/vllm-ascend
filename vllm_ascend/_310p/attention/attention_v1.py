@@ -33,7 +33,11 @@ from vllm_ascend._310p.attention.metadata_builder import (
     AscendAttentionMetadataBuilder310,
     get_query_lens_cpu,
 )
-from vllm_ascend._310p.attention.splitfuse_prefill import get_prefill_schedule
+from vllm_ascend._310p.attention.splitfuse_prefill import (
+    UNDERFILLED_MIXED_TOKENS,
+    get_prefill_schedule,
+    is_underfilled_mixed_batch,
+)
 from vllm_ascend._310p.ops.prefill_gmm import supports_device, target_prefill
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
@@ -307,7 +311,7 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
             if (
                 attn_metadata.attn_state in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit)
                 and attn_metadata.num_prefills > 0
-                and 4096 <= num_actual_tokens <= 8192
+                and (4096 <= num_actual_tokens <= 8192 or num_actual_tokens in UNDERFILLED_MIXED_TOKENS)
                 and attn_metadata.causal
                 and self.head_size == 256
                 and self.num_heads == 8
@@ -322,6 +326,13 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
                 and supports_device(query.device)
                 and target_prefill()
                 and get_ascend_config().prefill_splitfuse_query_split
+                and (
+                    num_actual_tokens >= 4096
+                    or (
+                        attn_metadata.attn_state == AscendAttentionState.ChunkedPrefill
+                        and is_underfilled_mixed_batch(attn_metadata, qlens, block_table)
+                    )
+                )
             ):
                 schedule = get_prefill_schedule(get_forward_context(), attn_metadata, qlens, context_lens, block_table)
                 if schedule is not None:

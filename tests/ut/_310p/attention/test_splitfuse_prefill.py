@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[4]
 OPS = run_path(str(ROOT / "vllm_ascend/_310p/attention/splitfuse_prefill.py"))
 get_prefill_schedule = OPS["get_prefill_schedule"]
 make_query_schedule = OPS["make_query_schedule"]
+is_underfilled_mixed_batch = OPS["is_underfilled_mixed_batch"]
 
 
 class TestSplitFusePrefill(unittest.TestCase):
@@ -82,3 +83,33 @@ class TestSplitFusePrefill(unittest.TestCase):
             {"layers": 2, "columns": 72, "segments": 103},
             {"layers": 1, "columns": 64, "segments": 0},
         ])
+
+    def test_underfilled_geometry_only_accepts_measured_prefill_and_prefix_pairs(self):
+        table = torch.zeros((64, 72), dtype=torch.int32)
+        for prefill, prefix, expected in (
+            (2064, 768, True), (2064, 1536, True), (2832, 768, True),
+            (2064, 1024, False), (2064, 1537, False), (2832, 1536, False), (2048, 768, False),
+        ):
+            with self.subTest(prefill=prefill, prefix=prefix):
+                queries = torch.tensor([6] * 63 + [prefill], dtype=torch.int32)
+                metadata = SimpleNamespace(num_prefills=1, num_actual_tokens=prefill + 378,
+                                           seq_lens_list=[3606] * 63 + [prefix + prefill])
+                self.assertEqual(is_underfilled_mixed_batch(metadata, queries, table), expected)
+
+    def test_underfilled_geometry_rejects_other_layouts_and_verify_contexts(self):
+        prefill, prefix = 2064, 1536
+        queries = torch.tensor([6] * 63 + [prefill], dtype=torch.int32)
+        table = torch.zeros((64, 72), dtype=torch.int32)
+        metadata = SimpleNamespace(num_prefills=1, num_actual_tokens=prefill + 378,
+                                   seq_lens_list=[3606] * 63 + [prefix + prefill])
+        self.assertTrue(is_underfilled_mixed_batch(metadata, queries, table))
+        self.assertFalse(is_underfilled_mixed_batch(metadata, queries.roll(1), table))
+        self.assertFalse(is_underfilled_mixed_batch(metadata, queries, table[:, :66]))
+        self.assertFalse(is_underfilled_mixed_batch(metadata, queries.to(torch.int64), table))
+        metadata.seq_lens_list[0] = 3605
+        self.assertFalse(is_underfilled_mixed_batch(metadata, queries, table))
+        metadata.seq_lens_list[0] = 4186
+        self.assertFalse(is_underfilled_mixed_batch(metadata, queries, table))
+        metadata.seq_lens_list[0] = 4185
+        metadata.num_prefills = 2
+        self.assertFalse(is_underfilled_mixed_batch(metadata, queries, table))

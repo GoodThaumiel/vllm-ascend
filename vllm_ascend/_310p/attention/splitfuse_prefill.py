@@ -9,12 +9,36 @@ QUERY_CHUNK = 64
 MAX_SEGMENTS = 192
 # A 4200-token target can use six 768-token manager blocks, each with 12 kernel pages.
 MAX_TABLE_COLUMNS = 72
+UNDERFILLED_MIXED_TOKENS = (2442, 3210)
 
 
 class SplitFuseSchedule(NamedTuple):
     query_lens: torch.Tensor
     context_lens: torch.Tensor
     block_table: torch.Tensor
+
+
+def is_underfilled_mixed_batch(attn_metadata, query_lens, block_table) -> bool:
+    """Cover the measured 63 six-position verify rows and one aligned prefill."""
+    contexts = attn_metadata.seq_lens_list
+    if (
+        attn_metadata.num_prefills != 1
+        or query_lens.shape != (64,)
+        or query_lens.dtype != torch.int32
+        or query_lens.device.type != "cpu"
+        or block_table.shape != (64, MAX_TABLE_COLUMNS)
+        or contexts is None
+        or len(contexts) != 64
+    ):
+        return False
+    lengths = query_lens.tolist()
+    prefill = lengths[-1]
+    if prefill != attn_metadata.num_actual_tokens - 63 * 6 or lengths[:-1] != [6] * 63:
+        return False
+    prefix = contexts[-1] - prefill
+    if (prefill, prefix) not in ((2064, 768), (2064, 1536), (2832, 768)):
+        return False
+    return all(3606 <= context <= 4185 for context in contexts[:-1])
 
 
 def prefill_schedule_groups(forward_context, draft_layers=()) -> list[dict[str, int]]:
