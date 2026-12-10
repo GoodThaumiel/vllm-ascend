@@ -1,0 +1,216 @@
+--- a/experimental/gmm_310p_ascendc/CMakeLists.txt
++++ b/experimental/gmm_310p_ascendc/CMakeLists.txt
+@@ -19,6 +19,7 @@
+ set(GMM2_CUTOFF full CACHE STRING "GMM2 timing prefix: full, quant, cube, or layout")
+ option(REPLAYSSM_BUILD_PREFILL_ROUTE "Build the 310P prefill MoE routing metadata probe" OFF)
+ option(REPLAYSSM_GMM1_INDEXED_PROBE "Build GMM1 with indexed INT8 activation loads" OFF)
++option(REPLAYSSM_BUILD_GMM1_EXACT_PREQUANT "Build the 310P exact Phase X probe" OFF)
+ set(gmm2_cutoffs full quant cube layout)
+ set_property(CACHE GMM2_CUTOFF PROPERTY STRINGS ${gmm2_cutoffs})
+ list(FIND gmm2_cutoffs "${GMM2_CUTOFF}" gmm2_probe_stage)
+@@ -105,3 +106,23 @@
+   target_link_options(prefill_310p_route_torch PRIVATE
+     "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN/lib")
+ endif()
++
++if(REPLAYSSM_BUILD_GMM1_EXACT_PREQUANT)
++  ascendc_library(replayssm_310p_gmm1_exact_kernel SHARED exact_prequant_kernel.cpp)
++  ascendc_compile_options(replayssm_310p_gmm1_exact_kernel PRIVATE --cce-auto-sync=off)
++  add_library(replayssm_310p_gmm1_exact_torch SHARED exact_prequant_binding.cpp)
++  add_dependencies(replayssm_310p_gmm1_exact_torch replayssm_310p_gmm1_exact_kernel)
++  target_include_directories(replayssm_310p_gmm1_exact_torch PRIVATE
++    "${CMAKE_CURRENT_BINARY_DIR}/include"
++    "${CMAKE_CURRENT_BINARY_DIR}/include/replayssm_310p_gmm1_exact_kernel"
++    "${ASCEND_CANN_PACKAGE_PATH}/include" "${cann_arch_root}/include"
++    "${torch_npu_root}/include" "${torch_npu_root}/.." ${TORCH_INCLUDE_DIRS})
++  target_compile_options(replayssm_310p_gmm1_exact_torch PRIVATE ${torch_cxx_flags})
++  target_link_libraries(replayssm_310p_gmm1_exact_torch PRIVATE
++    replayssm_310p_gmm1_exact_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}")
++  set_target_properties(replayssm_310p_gmm1_exact_torch PROPERTIES
++    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:>"
++    BUILD_RPATH "$ORIGIN/lib" INSTALL_RPATH "$ORIGIN/lib" BUILD_RPATH_USE_ORIGIN TRUE)
++  target_link_options(replayssm_310p_gmm1_exact_torch PRIVATE
++    "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN/lib")
++endif()
+diff --git a/experimental/gmm_310p_ascendc/exact_prequant_binding.cpp b/experimental/gmm_310p_ascendc/exact_prequant_binding.cpp
+new file mode 100644
+--- /dev/null
++++ b/experimental/gmm_310p_ascendc/exact_prequant_binding.cpp
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <ATen/ops/empty.h>
++#include <acl/acl.h>
++#include <tiling/platform/platform_ascendc.h>
++#include <torch/library.h>
++#include <torch_npu/csrc/core/npu/NPUGuard.h>
++#include <torch_npu/csrc/core/npu/NPUStream.h>
++
++#include <algorithm>
++#include <tuple>
++
++#include "aclrtlaunch_replayssm_310p_gmm1_exact_prequant.h"
++#include "exact_prequant_layout.h"
++
++namespace {
++std::tuple<at::Tensor, at::Tensor> prequant(const at::Tensor& x, int64_t coreLimit)
++{
++    using namespace gmm1_exact;
++    TORCH_CHECK(x.is_privateuseone() && x.sizes() == at::IntArrayRef({kRows, kWidth}) &&
++                    x.scalar_type() == at::kHalf && x.is_contiguous() &&
++                    x.storage_offset() % kHalfBlock == 0,
++                "310P Phase X expects aligned contiguous NPU FP16 input [912, 2048]");
++    TORCH_CHECK(coreLimit >= 0 && coreLimit <= kTileCount, "invalid Phase X core limit");
++    const c10_npu::OptionalNPUGuard guard(x.device());
++    const auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
++    TORCH_CHECK(platform != nullptr && platform->GetCoreNumAiv() > 0, "could not query vector cores");
++    uint64_t ubBytes = 0;
++    platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
++    TORCH_CHECK(ubBytes >= kScratchBytes, "insufficient UB for 310P Phase X tile");
++    const uint32_t maxCores = coreLimit == 0 ? kTileCount : static_cast<uint32_t>(coreLimit);
++    const uint32_t cores = std::min<uint32_t>(platform->GetCoreNumAiv(), maxCores);
++    auto q = at::empty(x.sizes(), x.options().dtype(at::kChar));
++    auto scales = at::empty({kRows}, x.options().dtype(at::kFloat));
++    const auto stream = c10_npu::getCurrentNPUStream().stream();
++    const auto status = aclrtlaunch_replayssm_310p_gmm1_exact_prequant(
++        cores, stream, x.data_ptr(), q.data_ptr(), scales.data_ptr());
++    TORCH_CHECK(status == ACL_SUCCESS, "310P Phase X launch failed: ", status);
++    return {q, scales};
++}
++} // namespace
++
++TORCH_LIBRARY(replayssm_310p_gmm1_exact, m)
++{
++    m.def("prequant(Tensor x, int core_limit=0) -> (Tensor, Tensor)");
++}
++
++TORCH_LIBRARY_IMPL(replayssm_310p_gmm1_exact, PrivateUse1, m)
++{
++    m.impl("prequant", &prequant);
++}
+diff --git a/experimental/gmm_310p_ascendc/exact_prequant_kernel.cpp b/experimental/gmm_310p_ascendc/exact_prequant_kernel.cpp
+new file mode 100644
+--- /dev/null
++++ b/experimental/gmm_310p_ascendc/exact_prequant_kernel.cpp
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "kernel_operator.h"
++#include "exact_prequant_layout.h"
++
++using namespace AscendC;
++using namespace gmm1_exact;
++
++namespace {
++template <HardEvent Event>
++__aicore__ inline void Sync(TPipe& pipe)
++{
++    const auto id = static_cast<int32_t>(pipe.FetchEventID(Event));
++    SetFlag<Event>(id);
++    WaitFlag<Event>(id);
++}
++} // namespace
++
++extern "C" __global__ __aicore__ void replayssm_310p_gmm1_exact_prequant(
++    GM_ADDR x, GM_ADDR q, GM_ADDR tokenScale)
++{
++    GlobalTensor<half> xGm;
++    GlobalTensor<int8_t> qGm;
++    GlobalTensor<float> scaleGm;
++    xGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x), kRows * kWidth);
++    qGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(q), kRows * kWidth);
++    scaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(tokenScale), kRows);
++
++    TPipe pipe;
++    TBuf<TPosition::VECCALC> halvesBuf, fp32Buf, qBuf, reductionBuf, scaleBuf;
++    pipe.InitBuffer(halvesBuf, 2 * kTileElements * sizeof(half));
++    pipe.InitBuffer(fp32Buf, kTileElements * sizeof(float));
++    pipe.InitBuffer(qBuf, kTileElements * sizeof(int8_t));
++    pipe.InitBuffer(reductionBuf, (kReducedElements + kMaxElements) * sizeof(half));
++    pipe.InitBuffer(scaleBuf, kTileRows * sizeof(float));
++    auto raw = halvesBuf.Get<half>();
++    auto abs = raw[kTileElements];
++    auto fp32 = fp32Buf.Get<float>();
++    auto values = qBuf.Get<int8_t>();
++    auto folded = reductionBuf.Get<half>();
++    auto maxima = folded[kReducedElements];
++    auto scales = scaleBuf.Get<float>();
++
++    const uint32_t block = GetBlockIdx();
++    const uint32_t blocks = GetBlockNum();
++    const uint32_t first = kTileCount * block / blocks;
++    const uint32_t last = kTileCount * (block + 1) / blocks;
++    for (uint32_t tile = first; tile < last; ++tile) {
++        const uint32_t row = tile * kTileRows;
++        const uint32_t start = row * kWidth;
++        DataCopy(raw, xGm[start], kTileElements);
++        Sync<HardEvent::MTE2_V>(pipe);
++
++        Abs<half>(abs, raw, kTileElements);
++        PipeBarrier<PIPE_V>();
++        // Each repeat folds eight 32-byte blocks. All 128 maxima from
++        // one input row remain contiguous for the second reduction.
++        BlockReduceMax<half>(folded, abs, kTileElements / kHalfVector, kHalfVector, 1, 1, 8);
++        PipeBarrier<PIPE_V>();
++        WholeReduceMax<half>(maxima, folded, kFoldedWidth, kTileRows, 1, 1, 8,
++                             ReduceOrder::ORDER_VALUE_INDEX);
++        Sync<HardEvent::V_S>(pipe);
++
++        Cast<float, half>(fp32, raw, RoundMode::CAST_NONE, kTileElements);
++        PipeBarrier<PIPE_V>();
++        for (uint32_t i = 0; i < kTileRows; ++i) {
++            const float pts = static_cast<float>(maxima.GetValue(i * 2)) * (1.0f / 127.0f);
++            scales.SetValue(i, pts);
++            const float inverse = pts > 1e-7f ? 1.0f / pts : 0.0f;
++            auto fp32Row = fp32[i * kWidth];
++            Muls(fp32Row, fp32Row, inverse, kWidth);
++        }
++        Sync<HardEvent::S_MTE3>(pipe);
++        DataCopy(scaleGm[row], scales, kTileRows);
++        PipeBarrier<PIPE_V>();
++
++        // After quantization the released FP16 input and abs storage form
++        // one INT32 tile. Follow native Phase X's M200 conversion sequence.
++        auto roundedInt = raw.ReinterpretCast<int32_t>();
++        Cast<int32_t, float>(roundedInt, fp32, RoundMode::CAST_RINT, kTileElements);
++        SetDeqScale(static_cast<half>(1.0f));
++        PipeBarrier<PIPE_V>();
++        auto roundedHalf = fp32.ReinterpretCast<half>();
++        Cast<half, int32_t>(roundedHalf, roundedInt, RoundMode::CAST_ROUND, kTileElements);
++        PipeBarrier<PIPE_V>();
++        Cast<int8_t, half>(values, roundedHalf, RoundMode::CAST_TRUNC, kTileElements);
++        Sync<HardEvent::V_MTE3>(pipe);
++        DataCopy(qGm[start], values, kTileElements);
++        // Both writes finish before the next MTE2 -> V -> S chain reuses
++        // the quant and scale buffers.
++        Sync<HardEvent::MTE3_MTE2>(pipe);
++    }
++}
+diff --git a/experimental/gmm_310p_ascendc/exact_prequant_layout.h b/experimental/gmm_310p_ascendc/exact_prequant_layout.h
+new file mode 100644
+--- /dev/null
++++ b/experimental/gmm_310p_ascendc/exact_prequant_layout.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <cstdint>
++
++namespace gmm1_exact {
++constexpr uint32_t kRows = 912;
++constexpr uint32_t kWidth = 2048;
++constexpr uint32_t kDmaBlockBytes = 32;
++// Each tile owns a full DMA block of FP32 scales.
++constexpr uint32_t kTileRows = kDmaBlockBytes / sizeof(float);
++constexpr uint32_t kTileCount = kRows / kTileRows;
++constexpr uint32_t kTileElements = kTileRows * kWidth;
++constexpr uint32_t kHalfBytes = sizeof(uint16_t);
++constexpr uint32_t kHalfBlock = kDmaBlockBytes / kHalfBytes;
++constexpr uint32_t kHalfVector = 128;
++constexpr uint32_t kFoldedWidth = kWidth / kHalfBlock;
++constexpr uint32_t kReducedElements = kTileRows * kFoldedWidth;
++constexpr uint32_t kMaxElements = 2 * kTileRows;
++constexpr uint32_t kScratchBytes = kTileElements * (2 * kHalfBytes + sizeof(float) + sizeof(int8_t)) +
++                                   (kReducedElements + kMaxElements) * kHalfBytes +
++                                   kTileRows * sizeof(float);
++static_assert(kRows % kTileRows == 0 && kFoldedWidth == kHalfVector);
++static_assert(kScratchBytes % kDmaBlockBytes == 0);
++} // namespace gmm1_exact
