@@ -22,6 +22,10 @@ class MambaSpec:
     dtypes = (torch.bfloat16, torch.bfloat16, torch.float32)
     page_size_bytes = 256
     real_page_size_bytes = 68
+    block_size = 768
+    num_speculative_blocks = 0
+    num_prefill_checkpoint_blocks = 0
+    prefill_checkpoint_alignment = None
 
 
 def test_cache_plan_counts_components_and_physical_allocation_once():
@@ -38,6 +42,9 @@ def test_cache_plan_counts_components_and_physical_allocation_once():
         "MambaSpec.state_2": 320,
     }
     assert result["groups"][0]["page_bytes"] == 256
+    layout = result["groups"][0]["sample_mamba_layout_by_kind"]["MambaSpec"]
+    assert (layout["block_size_tokens"], layout["num_prefill_checkpoint_blocks"]) == (768, 0)
+    assert layout["prefill_checkpoint_alignment"] is None
 
 
 def test_cache_views_deduplicate_page_strided_backing():

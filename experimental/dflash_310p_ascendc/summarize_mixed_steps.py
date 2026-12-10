@@ -250,6 +250,16 @@ def summarize(lines, *, ranks=None, start_step=None, stop_step=None, start_epoch
             "observed_completed_interval_wall_ms": round(wall, 3),
             "phases": summaries,
         }
+        if start_epoch_ns is not None and stop_epoch_ns is not None:
+            window_ms = (stop_epoch_ns - start_epoch_ns) / 1_000_000
+            if window_ms <= 0:
+                raise ValueError("The client time window must have a positive duration")
+            result["by_rank"][rank]["client_window"] = {
+                "duration_ms": window_ms,
+                "observed_interval_fraction": wall / window_ms,
+                "window_minus_observed_ms": round(window_ms - wall, 3),
+                "phase_fraction": {phase: sum(durations[phase]) / window_ms for phase in PHASES},
+            }
     return result
 
 

@@ -58,7 +58,11 @@
 
 完整 marker 的轮次另输出 `host_submission_timeline`，把本 rank 的区间依次分为 target 准备、target 提交、target 提交结束到 draft 提交开始、draft 提交、draft 提交结束到下一次 target 输入。它们可定位哪段 host 区间拉长。要计算 device idle，须再与同轮 NPU 时间线对齐。
 
+同时传入客户端 epoch 起止时，每个 rank 的 `client_window.phase_fraction` 直接以该次客户端整场时长为分母。`window_minus_observed_ms` 保留首尾及缺记录的时间。若混批占该窗口的比例为 `f`，仅优化混批要实现整场降耗 30%，混批本身需缩短约 `0.30/f`。用同次诊断的起止时间算占比，正式 A/B 的总时长取各自关闭 tracing 的一轮。
+
 每个阶段的 `scheduled_work` 另汇总实际调度的 prefill token、decode 位置、抢占和恢复的请求事件。用覆盖完整窗口的一份 rank 数据与客户端 token 计数及 KV 指标对照。若平均 3600 和 41% 命中准确，192 条的新计算输入约为 407,808 token；实际值以本轮 tokenizer、命中和抢占为准。存在重算时，把重复执行的输入量和准入情况单列，再评估 KV 预算或并发配置。
+
+启动期打开已有的 `VLLM_ASCEND_REPLAYSSM_MEMORY_PROBE=1` 时，查看 `REPLAYSSM_MEMORY_JSON` 中的 `cache_plan.groups[].sample_mamba_layout_by_kind`，保存 `block_size_tokens`、`num_prefill_checkpoint_blocks` 和 `prefill_checkpoint_alignment`。例如管理块为 768、内部 checkpoint 槽为 0 时，一条 3600-token prompt 命中 1536 token，预算充足也会先走到 3072，再处理尾部 528。配合 63 条六位置 verify，两轮的总行数分别为 1914 和 906。2442 是一个已测的单次补入形状，其真实出现次数须看调度记录。启动期的管理块大小与 target attention 的 64-token 物理页分别记录。
 
 ## 110 上的预期与反例
 

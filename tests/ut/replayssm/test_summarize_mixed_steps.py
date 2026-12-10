@@ -93,6 +93,11 @@ class MixedStepsTest(unittest.TestCase):
                            stop_epoch_ns=EPOCH_NS + 55_000_000)["by_rank"][0]
         self.assertEqual(window["completed_intervals"], 1)
         self.assertEqual(window["excluded_intervals"]["crosses_window_end"], 1)
+        client = window["client_window"]
+        self.assertEqual(client["duration_ms"], 35)
+        self.assertEqual(client["window_minus_observed_ms"], 5)
+        self.assertAlmostEqual(client["phase_fraction"]["mixed"], 30 / 35)
+        self.assertAlmostEqual(client["observed_interval_fraction"], 30 / 35)
         phases = summarize(lines)["by_rank"][0]["phases"]
         self.assertEqual(phases["other_decode"]["completed_intervals"], 0)
         self.assertEqual(phases["unclassified"]["completed_intervals"], 1)
