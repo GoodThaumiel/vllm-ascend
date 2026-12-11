@@ -15,6 +15,7 @@ SAME_STEP = {
     "target_host_submit": ("target_forward_begin", "target_forward_enqueued"),
     "target_to_draft_submit": ("target_forward_enqueued", "draft_forward_begin"),
     "target_input_prep": ("target_input_begin", "target_input_end"),
+    "target_mrope_submit": ("target_mrope_begin", "target_mrope_enqueued"),
     "target_sample_submit": ("target_sample_begin", "target_sample_end"),
     "target_shard_argmax_submit": ("target_shard_argmax_begin", "target_shard_argmax_enqueued"),
     "draft_input_staging": ("draft_begin", "draft_forward_begin"),
@@ -22,6 +23,7 @@ SAME_STEP = {
     "draft_copy_submission": ("draft_copy_enqueued_begin", "draft_copy_enqueued_end"),
     "draft_id_publish": ("draft_take_begin", "draft_take_end"),
     "sampled_token_host_wait": ("sampled_token_host_wait_begin", "sampled_token_host_wait_end"),
+    "sampled_bookkeeping": ("sampled_bookkeeping_begin", "sampled_bookkeeping_end"),
     "deferred_draft_id_wait": ("draft_deferred_readback_begin", "draft_deferred_readback_end"),
     "target_graph_update_wait": ("target_graph_update_wait_begin", "target_graph_update_wait_end"),
 }
@@ -58,6 +60,7 @@ def summarize_ranks(ranks):
         paths = Counter()
         draft_preparation = Counter()
         target_preparation = Counter()
+        target_mrope = Counter()
 
         def record(name, start, end):
             if start and end and start["host_ns"] <= end["host_ns"]:
@@ -76,6 +79,9 @@ def summarize_ranks(ranks):
             if "target_input_end" in phases:
                 route = "device" if "target_input_device_prepare" in phases else "host"
                 target_preparation[f"{target_mode}:{route}"] += 1
+            if "target_mrope_enqueued" in phases:
+                route = "text_kernel" if phases["target_mrope_enqueued"].get("device_kernel") else "framework"
+                target_mrope[f"{target_mode}:{route}"] += 1
             record("target_layout_change_wait", phases.get("target_layout_change_wait_begin"),
                    phases.get("target_layout_change_wait_end"))
             if (target_mode, draft_mode) != ("FULL", "FULL"):
@@ -88,12 +94,16 @@ def summarize_ranks(ranks):
                 record("draft_to_next_target_submit", phases.get("draft_forward_enqueued"), next_begin)
                 next_input = following.get("target_input_begin")
                 record("draft_submit_to_next_target_input", phases.get("draft_forward_enqueued"), next_input)
+                ready = phases.get("sampled_result_ready")
+                record("draft_submit_to_result_ready", phases.get("draft_forward_enqueued"), ready)
+                record("result_ready_to_next_target_input", ready, next_input)
                 record("next_target_input_to_submit", next_input, next_begin)
 
         result[rank] = {
             "batch_modes": dict(paths),
             "draft_preparation": dict(draft_preparation),
             "target_preparation": dict(target_preparation),
+            "target_mrope": dict(target_mrope),
             "host_intervals_us": {name: stats(values) for name, values in durations.items()},
         }
     return result
@@ -142,6 +152,12 @@ def host_rounds(ranks, expected_ranks):
                     point.get("epoch_ns", 0) / 1000 for point in (draft_submit, target_start)
                 ] if draft_submit.get("epoch_ns") and target_start.get("epoch_ns") else None,
             }
+            ready = current.get("sampled_result_ready", {}).get("host_ns")
+            if ready is not None and draft_submit["host_ns"] <= ready <= target_input["host_ns"]:
+                per_rank[rank].update(
+                    draft_submit_to_result_ready_us=(ready - draft_submit["host_ns"]) / 1000,
+                    result_ready_to_input_us=(target_input["host_ns"] - ready) / 1000,
+                )
         if len(per_rank) != len(expected_ranks) or len(shape_keys) != 1:
             incomplete += 1
             continue

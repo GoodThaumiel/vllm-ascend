@@ -150,9 +150,9 @@ class KernelComputeWy {
       if (halfBytes < cScratchBytes) halfBytes = cScratchBytes;
       pipe_->InitBuffer(halfBuf_, halfBytes);
     }
-    pipe_->InitBuffer(rhsBuf_, FIXED_CHUNK_SIZE * maxAlign * sizeof(float));
+    pipe_->InitBuffer(rhsBuf_, FIXED_CHUNK_SIZE * (maxAlign + REPLAYSSM_WY_RHS_PAD_FLOATS) * sizeof(float));
 #ifdef REPLAYSSM_WY_PAIRED
-    pipe_->InitBuffer(pairedRhsBuf_, FIXED_CHUNK_SIZE * maxAlign * sizeof(float));
+    pipe_->InitBuffer(pairedRhsBuf_, FIXED_CHUNK_SIZE * (maxAlign + REPLAYSSM_WY_RHS_PAD_FLOATS) * sizeof(float));
 #endif
     // Dedicated output staging: W/U casts land here so their MTE3 stores drain
     // underneath the next phase instead of serializing on halfBuf_.
@@ -184,6 +184,17 @@ class KernelComputeWy {
     }
 #else
     (void)chunkRows;
+#endif
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (chunkRows != nullptr) {
+      const uint32_t bytes = AlignUp(numChunks_ * sizeof(WyRawChunk), WY_RAW_TABLE_ALIGNMENT);
+      pipe_->InitBuffer(rawChunksBuf_, bytes);
+      GlobalTensor<uint32_t> table;
+      table.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(chunkRows), bytes / sizeof(uint32_t));
+      DataCopy(rawChunksBuf_.Get<uint32_t>(), table, bytes / sizeof(uint32_t));
+      SyncEvent<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+      rawInput_ = true;
+    }
 #endif
     BuildLambdaTable();
     BuildColumnGatherTables();
@@ -276,9 +287,35 @@ class KernelComputeWy {
   }
 
  private:
+  __aicore__ inline uint32_t ReadRows() const {
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    return currentReadRows_;
+#else
+    return FIXED_CHUNK_SIZE;
+#endif
+  }
+  __aicore__ inline uint32_t InputTokenStart(uint32_t paddedTokenStart) const {
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (rawInput_) {
+      return currentInputStart_;
+    }
+#endif
+    return paddedTokenStart;
+  }
+  template <typename T>
+  __aicore__ inline void PadInputRows(LocalTensor<T> dst, uint32_t rowWidth) const {
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (currentReadRows_ < FIXED_CHUNK_SIZE) {
+      SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+      Duplicate(dst[currentReadRows_ * rowWidth], static_cast<T>(0),
+                (FIXED_CHUNK_SIZE - currentReadRows_) * rowWidth);
+      PipeBarrier<PIPE_V>();
+    }
+#endif
+  }
   __aicore__ inline uint64_t BthdOffset(uint32_t b, uint32_t t, uint32_t h, uint32_t d, uint32_t numHeads,
                                         uint32_t headDim) const {
-    return ((static_cast<uint64_t>(b) * seqlen_ + t) * numHeads + h) * headDim + d;
+    return ((static_cast<uint64_t>(b) * seqlen_ + InputTokenStart(t)) * numHeads + h) * headDim + d;
   }
   __aicore__ inline uint64_t BhtdOffset(uint32_t b, uint32_t h, uint32_t t, uint32_t d, uint32_t numHeads,
                                         uint32_t headDim) const {
@@ -296,9 +333,10 @@ class KernelComputeWy {
     const uint64_t base = BthdOffset(b, tokenStart, headIdx, 0, numHeads, headDim);
     const uint16_t dstStrideBlocks =
         (alignDim > headDim) ? BytesToBlocks(dstRowStrideBytes - rowBytes) : static_cast<uint16_t>(0);
-    DataCopyParams copyParams{FIXED_CHUNK_SIZE, BytesToBlocks(rowBytes), BytesToBlocks(srcRowStrideBytes - rowBytes),
+    DataCopyParams copyParams{static_cast<uint16_t>(ReadRows()), BytesToBlocks(rowBytes), BytesToBlocks(srcRowStrideBytes - rowBytes),
                               dstStrideBlocks};
     DataCopy(dstLocal, srcGm[base], copyParams);
+    PadInputRows(dstLocal, alignDim);
     if (alignDim > headDim) {
       SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
       for (uint32_t row = 0; row < FIXED_CHUNK_SIZE; ++row) {
@@ -315,10 +353,16 @@ class KernelComputeWy {
     const uint32_t srcRowStrideBytes = numHeads * headDim * sizeof(half);
     const uint32_t dstRowStrideBytes = alignDim * sizeof(half);
     const uint64_t base = BthdOffset(b, tokenStart, headIdx, d0, numHeads, headDim);
-    DataCopyParams copyParams{FIXED_CHUNK_SIZE, BytesToBlocks(rowBytes),
+    DataCopyParams copyParams{static_cast<uint16_t>(ReadRows()), BytesToBlocks(rowBytes),
                               BytesToBlocks(srcRowStrideBytes - rowBytes),
                               BytesToBlocks(dstRowStrideBytes - rowBytes)};
     DataCopy(dstLocal[d0], srcGm[base], copyParams);
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    // Both feature slices share the same tail rows. Initialize those only once.
+    if (d0 == 0) {
+      PadInputRows(dstLocal, alignDim);
+    }
+#endif
   }
 
   __aicore__ inline void StoreBhtdChunk(GlobalTensor<half> dstGm, LocalTensor<half> srcLocal, uint32_t b,
@@ -336,11 +380,12 @@ class KernelComputeWy {
                                              LocalTensor<float> scratch, uint32_t scratchElems, uint32_t b,
                                              uint32_t tokenStart, uint32_t headIdx, uint32_t numHeads) {
     const uint32_t span = FIXED_CHUNK_SIZE * numHeads;
-    const uint64_t chunkBase = (static_cast<uint64_t>(b) * seqlen_ + tokenStart) * numHeads;
+    const uint64_t chunkBase = (static_cast<uint64_t>(b) * seqlen_ + InputTokenStart(tokenStart)) * numHeads;
     // Gather table is built for vNumHead_; fall back to the scalar path otherwise.
     if (span <= scratchElems && numHeads == vNumHead_) {
-      DataCopyParams copyParams{1, BytesToBlocks(span * sizeof(float)), 0, 0};
+      DataCopyParams copyParams{1, BytesToBlocks(ReadRows() * numHeads * sizeof(float)), 0, 0};
       DataCopy(scratch, srcGm[chunkBase], copyParams);
+      PadInputRows(scratch, numHeads);
       SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
       Gather(dstLocal, scratch, gOffBuf_.Get<uint32_t>(),
              headIdx * static_cast<uint32_t>(sizeof(float)), FIXED_CHUNK_SIZE);
@@ -357,10 +402,11 @@ class KernelComputeWy {
   __aicore__ inline void LoadBetaChunk(LocalTensor<float> dstLocal, LocalTensor<half> scratch, uint32_t scratchElems,
                                        uint32_t b, uint32_t tokenStart, uint32_t vHeadIdx) {
     const uint32_t span = FIXED_CHUNK_SIZE * vNumHead_;
-    const uint64_t chunkBase = (static_cast<uint64_t>(b) * seqlen_ + tokenStart) * vNumHead_;
+    const uint64_t chunkBase = (static_cast<uint64_t>(b) * seqlen_ + InputTokenStart(tokenStart)) * vNumHead_;
     if (span <= scratchElems) {
-      DataCopyParams copyParams{1, BytesToBlocks(span * sizeof(half)), 0, 0};
+      DataCopyParams copyParams{1, BytesToBlocks(ReadRows() * vNumHead_ * sizeof(half)), 0, 0};
       DataCopy(scratch, betaGm_[chunkBase], copyParams);
+      PadInputRows(scratch, vNumHead_);
       SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
       LocalTensor<half> betaHalf = betaHalfBuf_.Get<half>();
       Gather(betaHalf, scratch, betaOffBuf_.Get<uint32_t>(),
@@ -386,12 +432,22 @@ class KernelComputeWy {
                                        LocalTensor<half> qHalf) const {
     LoadBthdChunk(qGm_, qHalf, b, tokenStart, kHeadIdx, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (currentReadRows_ < FIXED_CHUNK_SIZE) {
+      SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    }
+#endif
     StoreBhtdChunk(qKernelGm_, qHalf, b, kHeadIdx, tokenStart, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
 
 #ifndef REPLAYSSM_WY_EARLY_K_STORE
     LoadBthdChunk(kGm_, qHalf, b, tokenStart, kHeadIdx, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (currentReadRows_ < FIXED_CHUNK_SIZE) {
+      SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    }
+#endif
     StoreBhtdChunk(kKernelGm_, qHalf, b, kHeadIdx, tokenStart, kNumHead_, kHeadDim_, alignK_);
     SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
 #endif
@@ -713,8 +769,10 @@ class KernelComputeWy {
   __aicore__ inline void SolvePair(
       const LocalTensor<float> matrix, LocalTensor<float> w, LocalTensor<float> u,
       LocalTensor<float> coefficients, LocalTensor<float> broadcast, uint32_t solveRows, uint32_t firstCol = 0) {
-    const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(alignK_ / FLOAT_PER_BLOCK), 0, 1};
-    const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(alignV_ / FLOAT_PER_BLOCK), 0, 1};
+    const uint32_t wLda = alignK_ + REPLAYSSM_WY_RHS_PAD_FLOATS;
+    const uint32_t uLda = alignV_ + REPLAYSSM_WY_RHS_PAD_FLOATS;
+    const BinaryRepeatParams wParams{1, 1, 0, static_cast<uint8_t>(wLda / FLOAT_PER_BLOCK), 0, 1};
+    const BinaryRepeatParams uParams{1, 1, 0, static_cast<uint8_t>(uLda / FLOAT_PER_BLOCK), 0, 1};
     for (uint32_t col = firstCol; col + 1 < solveRows; ++col) {
       const uint32_t colInBatch = col % SOLVE_COLUMN_BATCH;
 #ifdef REPLAYSSM_WY_SOLVE_SUFFIX
@@ -743,11 +801,11 @@ class KernelComputeWy {
       auto scales = broadcast[(colInBatch * gatheredRows + col + 1 - firstRowInGroup) * FLOAT_PER_BLOCK];
       const uint8_t rows = static_cast<uint8_t>(solveRows - col - 1);
       for (uint32_t offset = 0; offset < kHeadDim_; offset += FLOAT_VEC_LEN) {
-        MulAddDst(w[(col + 1) * alignK_ + offset], w[col * alignK_ + offset],
+        MulAddDst(w[(col + 1) * wLda + offset], w[col * wLda + offset],
                   scales, static_cast<uint64_t>(FLOAT_VEC_LEN), rows, wParams);
       }
       for (uint32_t offset = 0; offset < vHeadDim_; offset += FLOAT_VEC_LEN) {
-        MulAddDst(u[(col + 1) * alignV_ + offset], u[col * alignV_ + offset],
+        MulAddDst(u[(col + 1) * uLda + offset], u[col * uLda + offset],
                   scales, static_cast<uint64_t>(FLOAT_VEC_LEN), rows, uParams);
       }
       // Column col + 1 consumes the result of column col in each RHS.
@@ -815,6 +873,13 @@ class KernelComputeWy {
     if (tokenStart + FIXED_CHUNK_SIZE > seqlen_ || kHeadIdx >= kNumHead_ || vHeadIdx >= vNumHead_) {
       return;
     }
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (rawInput_) {
+      const auto rawChunks = rawChunksBuf_.Get<uint32_t>();
+      currentInputStart_ = rawChunks.GetValue(2 * chunkIdx);
+      currentReadRows_ = rawChunks.GetValue(2 * chunkIdx + 1);
+    }
+#endif
     LocalTensor<half> halfLocal = halfBuf_.Get<half>();
     LocalTensor<half> qHalf = qHalfBuf_.Get<half>();
     LocalTensor<float> rhs = rhsBuf_.Get<float>();
@@ -825,6 +890,8 @@ class KernelComputeWy {
     LocalTensor<float> attnLocal = attnBuf_.Get<float>();
     LocalTensor<float> scratch = tmpBuf_.Get<float>();
     LocalTensor<half> betaScratch = reuseGram ? halfLocal : qHalf;
+    const uint32_t wLda = alignK_ + REPLAYSSM_WY_RHS_PAD_FLOATS;
+    const uint32_t uLda = alignV_ + REPLAYSSM_WY_RHS_PAD_FLOATS;
 
     // ---- Stage 1: K → halfLocal (half, full width) + Kβ → rhs, one 64-wide
     // slice at a time so the fp32 staging (scratch) stays 64x64. ----
@@ -857,7 +924,7 @@ class KernelComputeWy {
             static_cast<uint8_t>(alignK_ * sizeof(half) / BLOCK_BYTES)});
       PipeBarrier<PIPE_V>();
       // attnLocal doubles as the Brcb workspace (needs 64*8 floats) while free.
-      BroadcastMulRowsFloat<true>(rhs[k0], scratch, betaLocal, attnLocal, FIXED_CHUNK_SIZE, kCur, alignK_,
+      BroadcastMulRowsFloat<true>(rhs[k0], scratch, betaLocal, attnLocal, FIXED_CHUNK_SIZE, kCur, wLda,
                                   FIXED_CHUNK_SIZE);
     }
     // reduceScratch holds gRaw; attnLocal is the g-load scratch
@@ -904,15 +971,22 @@ class KernelComputeWy {
     ApplyLambdaNegStrictLower(attnLocal, gLocal, scratch);
 
     // Pass-1 RHS: rhs already holds βK; apply γ = exp(a) in place → W RHS.
-    BroadcastMulRowsFloat(rhs, rhs, expGLocal, scratch, FIXED_CHUNK_SIZE, kHeadDim_, alignK_, alignK_);
+    BroadcastMulRowsFloat(rhs, rhs, expGLocal, scratch, FIXED_CHUNK_SIZE, kHeadDim_, wLda, wLda);
 #ifdef REPLAYSSM_WY_PAIRED
     auto u = pairedRhsBuf_.Get<float>();
     SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
     LoadBthdChunk(vGm_, halfLocal, b, tokenStart, vHeadIdx, vNumHead_, vHeadDim_, alignV_);
     SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+#if REPLAYSSM_WY_RHS_PAD_FLOATS > 0
+    for (uint32_t c = 0; c < alignV_; c += FLOAT_VEC_LEN) {
+      Cast(u[c], halfLocal[c], RoundMode::CAST_NONE, static_cast<uint64_t>(FLOAT_VEC_LEN), FIXED_CHUNK_SIZE,
+           {1, 1, static_cast<uint8_t>(uLda / FLOAT_PER_BLOCK), static_cast<uint8_t>(alignV_ / HALF_PER_BLOCK)});
+    }
+#else
     Cast(u, halfLocal, RoundMode::CAST_NONE, chunkVElems_);
+#endif
     PipeBarrier<PIPE_V>();
-    BroadcastMulRowsFloat<true>(u, u, betaLocal, scratch, FIXED_CHUNK_SIZE, vHeadDim_, alignV_, alignV_);
+    BroadcastMulRowsFloat<true>(u, u, betaLocal, scratch, FIXED_CHUNK_SIZE, vHeadDim_, uLda, uLda);
 #ifdef REPLAYSSM_WY_STOP_RHS
     PipeBarrier<PIPE_ALL>();
     return;
@@ -944,7 +1018,13 @@ class KernelComputeWy {
 #endif
 
     auto store = storeBuf_.Get<half>();
+#if REPLAYSSM_WY_RHS_PAD_FLOATS > 0
+    for (uint32_t c = 0; c < alignK_; c += FLOAT_VEC_LEN) {
+      CastFloatRowsToHalfStrided(store[c], rhs[c], FIXED_CHUNK_SIZE, FLOAT_VEC_LEN, wLda, alignK_);
+    }
+#else
     Cast(store, rhs, RoundMode::CAST_NONE, chunkKElems_);
+#endif
     SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     StoreBhtdChunk(wKernelGm_, store, b, vHeadIdx, tokenStart, vNumHead_, kHeadDim_, alignK_);
 #ifdef REPLAYSSM_WY_OVERLAP_OUTPUT_CAST
@@ -955,7 +1035,13 @@ class KernelComputeWy {
     SyncEvent<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     auto uStore = store;
 #endif
+#if REPLAYSSM_WY_RHS_PAD_FLOATS > 0
+    for (uint32_t c = 0; c < alignV_; c += FLOAT_VEC_LEN) {
+      CastFloatRowsToHalfStrided(uStore[c], u[c], FIXED_CHUNK_SIZE, FLOAT_VEC_LEN, uLda, alignV_);
+    }
+#else
     Cast(uStore, u, RoundMode::CAST_NONE, chunkVElems_);
+#endif
     SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     StoreBhtdChunk(uKernelGm_, uStore, b, vHeadIdx, tokenStart, vNumHead_, vHeadDim_, alignV_);
 #else
@@ -1028,6 +1114,11 @@ class KernelComputeWy {
   uint32_t batch_{0}, seqlen_{0}, kNumHead_{0}, vNumHead_{0}, kHeadDim_{0}, vHeadDim_{0};
   uint32_t chunkSize_{0}, numChunks_{0}, headGroups_{0}, alignK_{0}, alignV_{0}, chunkKElems_{0}, chunkVElems_{0};
   uint32_t maxAlign_{0};
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  bool rawInput_{false};
+  uint32_t currentInputStart_{0}, currentReadRows_{FIXED_CHUNK_SIZE};
+  TBuf<TPosition::VECCALC> rawChunksBuf_;
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
   bool trimPaddedSolve_{false};
   TBuf<TPosition::VECCALC> chunkRowsBuf_;

@@ -76,6 +76,18 @@ def test_set_mrope_apply_rotary_slices_reuses_buffer_address():
     assert first_ptr == second_ptr
 
 
+def test_text_mrope_request_on_cpu_keeps_three_axis_fallback():
+    _reset_mrope_globals()
+    cache = torch.arange(16 * 64, dtype=torch.float16).view(16, 64)
+    positions = torch.tensor([[1, 2], [3, 4], [5, 6]])
+    assert not set_mrope_apply_rotary_slices(
+        cache, positions, mrope_section=[11, 11, 10], shared_positions=True
+    )
+
+    half = torch.cat((cache[positions[0], :11], cache[positions[1], 11:22], cache[positions[2], 22:32]), dim=-1)
+    torch.testing.assert_close(rotary_310._mrope_cos_slice.view(2, 64), half.repeat(1, 2), rtol=0, atol=0)
+
+
 def test_ascend_rotary_embedding_310_drafting_flag():
     assert hasattr(AscendRotaryEmbedding310, "_is_drafting_update_enabled")
     assert AscendRotaryEmbedding310._is_drafting_update_enabled is False

@@ -19,6 +19,7 @@ set_property(CACHE GMM2_ABLATION PROPERTY STRINGS
 set(GMM2_CUTOFF full CACHE STRING "GMM2 timing prefix: full, quant, cube, or layout")
 option(REPLAYSSM_BUILD_PREFILL_ROUTE "Build the 310P prefill MoE routing metadata probe" OFF)
 option(REPLAYSSM_GMM1_INDEXED_PROBE "Build GMM1 with indexed INT8 activation loads" OFF)
+option(REPLAYSSM_BUILD_GMM1_EXACT_PREQUANT "Build the 310P exact Phase X probe" OFF)
 set(gmm2_cutoffs full quant cube layout)
 set_property(CACHE GMM2_CUTOFF PROPERTY STRINGS ${gmm2_cutoffs})
 list(FIND gmm2_cutoffs "${GMM2_CUTOFF}" gmm2_probe_stage)
@@ -103,5 +104,25 @@ if(REPLAYSSM_BUILD_PREFILL_ROUTE)
   set_target_properties(prefill_310p_route_torch PROPERTIES
     BUILD_RPATH "$ORIGIN/lib" INSTALL_RPATH "$ORIGIN/lib" BUILD_RPATH_USE_ORIGIN TRUE)
   target_link_options(prefill_310p_route_torch PRIVATE
+    "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN/lib")
+endif()
+
+if(REPLAYSSM_BUILD_GMM1_EXACT_PREQUANT)
+  ascendc_library(replayssm_310p_gmm1_exact_kernel SHARED exact_prequant_kernel.cpp)
+  ascendc_compile_options(replayssm_310p_gmm1_exact_kernel PRIVATE --cce-auto-sync=off)
+  add_library(replayssm_310p_gmm1_exact_torch SHARED exact_prequant_binding.cpp)
+  add_dependencies(replayssm_310p_gmm1_exact_torch replayssm_310p_gmm1_exact_kernel)
+  target_include_directories(replayssm_310p_gmm1_exact_torch PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/include/replayssm_310p_gmm1_exact_kernel"
+    "${ASCEND_CANN_PACKAGE_PATH}/include" "${cann_arch_root}/include"
+    "${torch_npu_root}/include" "${torch_npu_root}/.." ${TORCH_INCLUDE_DIRS})
+  target_compile_options(replayssm_310p_gmm1_exact_torch PRIVATE ${torch_cxx_flags})
+  target_link_libraries(replayssm_310p_gmm1_exact_torch PRIVATE
+    replayssm_310p_gmm1_exact_kernel ${TORCH_LIBRARIES} "${TORCH_NPU_LIB}" "${ASCENDCL_LIB}")
+  set_target_properties(replayssm_310p_gmm1_exact_torch PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:>"
+    BUILD_RPATH "$ORIGIN/lib" INSTALL_RPATH "$ORIGIN/lib" BUILD_RPATH_USE_ORIGIN TRUE)
+  target_link_options(replayssm_310p_gmm1_exact_torch PRIVATE
     "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN/lib")
 endif()

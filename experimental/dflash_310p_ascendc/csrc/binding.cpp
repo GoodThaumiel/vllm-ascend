@@ -12,6 +12,8 @@
 #include "aclrtlaunch_dflash_310p_mask_copy.h"
 #include "aclrtlaunch_dflash_310p_prepare.h"
 #include "aclrtlaunch_dflash_310p_prepare_target.h"
+#include "aclrtlaunch_dflash_310p_patch_draft_ids.h"
+#include "aclrtlaunch_dflash_310p_text_mrope.h"
 
 namespace dflash310 {
 namespace {
@@ -174,6 +176,83 @@ void prepare_target(const at::Tensor& headers, const at::Tensor& drafts, at::Ten
   TORCH_CHECK(result == ACL_SUCCESS, "DFlash Target preparation launch failed: ", result);
 }
 
+void check_patch_draft_ids(const at::Tensor& candidates, const at::Tensor& tiles,
+                           const at::Tensor& ids, int64_t cores) {
+  constexpr auto max_index = std::numeric_limits<int32_t>::max();
+  TORCH_CHECK(candidates.scalar_type() == at::kLong && candidates.numel() > 0 &&
+                   candidates.numel() <= max_index / 2 && tiles.scalar_type() == at::kInt &&
+                   tiles.dim() == 2 && tiles.size(1) == 2 * kDmaLanes &&
+                   tiles.numel() > 0 && tiles.numel() <= max_index &&
+                   ids.scalar_type() == at::kInt && ids.dim() == 1 &&
+                   ids.numel() >= kDmaLanes && ids.numel() <= max_index &&
+                   cores >= 1 && cores <= 8,
+              "Invalid DFlash candidate, tile descriptor, ID buffer, or block count");
+  for (const auto& tensor : {candidates, tiles, ids}) {
+    TORCH_CHECK(tensor.device() == ids.device() && tensor.is_contiguous() &&
+                    tensor.storage_offset() % (32 / tensor.element_size()) == 0,
+                "DFlash candidate scatter requires same-device contiguous 32B-aligned buffers");
+  }
+}
+
+void patch_draft_ids(const at::Tensor& candidates, const at::Tensor& tiles, const at::Tensor& ids, int64_t cores) {
+  check_patch_draft_ids(candidates, tiles, ids, cores);
+  TORCH_CHECK(ids.device().type() == c10::DeviceType::PrivateUse1 &&
+                  !ids.is_alias_of(candidates) && !ids.is_alias_of(tiles),
+              "DFlash candidate scatter requires disjoint NPU output");
+  for (const auto& tensor : {candidates, tiles, ids}) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 32 == 0,
+                "DFlash candidate scatter buffers must be 32B aligned");
+  }
+  const c10_npu::OptionalNPUGuard guard(ids.device());
+  const auto result = aclrtlaunch_dflash_310p_patch_draft_ids(
+      static_cast<uint32_t>(cores), c10_npu::getCurrentNPUStream().stream(),
+      candidates.data_ptr(), tiles.data_ptr(), ids.data_ptr(), static_cast<uint32_t>(candidates.numel()),
+      static_cast<uint32_t>(tiles.size(0)), static_cast<uint32_t>(ids.numel()));
+  TORCH_CHECK(result == ACL_SUCCESS, "DFlash candidate scatter launch failed: ", result);
+}
+
+void check_text_mrope(const at::Tensor& cache, const at::Tensor& positions,
+                      const at::Tensor& cos, const at::Tensor& sin, int64_t cores) {
+  constexpr auto max_rows = std::numeric_limits<int32_t>::max() / kTextMropeWidth;
+  const auto rows = positions.numel();
+  TORCH_CHECK(cache.dim() == 2 && cache.size(0) > 0 && cache.size(0) <= max_rows &&
+                  cache.size(1) == kTextMropeWidth && positions.dim() == 1 &&
+                  rows > 0 && rows <= max_rows && rows % kTextMropeTile == 0 &&
+                  cos.sizes() == at::IntArrayRef({1, rows, 1, kTextMropeWidth}) &&
+                  sin.sizes() == cos.sizes() && cores >= 1 && cores <= 8,
+              "Expected aligned FP16 MRoPE-64 cache, int64 positions in multiples of eight and matching outputs");
+  TORCH_CHECK(positions.scalar_type() == at::kLong && positions.device() == cache.device() &&
+                  positions.is_contiguous() && positions.storage_offset() % 4 == 0,
+              "Text MRoPE positions must be 32B aligned and contiguous");
+  for (const auto& tensor : {cache, cos, sin}) {
+    TORCH_CHECK(tensor.device() == cache.device() && tensor.scalar_type() == at::kHalf &&
+                    tensor.is_contiguous() && tensor.storage_offset() % 16 == 0,
+                "Text MRoPE cache and outputs must be 32B aligned and contiguous FP16");
+  }
+}
+
+void text_mrope(const at::Tensor& cache, const at::Tensor& positions,
+                const at::Tensor& cos, const at::Tensor& sin, int64_t cores) {
+  check_text_mrope(cache, positions, cos, sin, cores);
+  TORCH_CHECK(cache.device().type() == c10::DeviceType::PrivateUse1 &&
+                  !cos.is_alias_of(sin) && !cos.is_alias_of(cache) && !sin.is_alias_of(cache) &&
+                  !cos.is_alias_of(positions) && !sin.is_alias_of(positions),
+              "Text MRoPE requires NPU tensors and disjoint outputs");
+  using at_npu::native::custom_ops::get_npu_format;
+  for (const auto& tensor : {cache, positions, cos, sin}) {
+    const auto format = get_npu_format(tensor);
+    TORCH_CHECK((format == ACL_FORMAT_ND || format == ACL_FORMAT_NCHW) &&
+                    reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 32 == 0,
+                "Text MRoPE requires 32B aligned ND storage");
+  }
+  const c10_npu::OptionalNPUGuard guard(cache.device());
+  const auto result = aclrtlaunch_dflash_310p_text_mrope(
+      static_cast<uint32_t>(cores), c10_npu::getCurrentNPUStream().stream(),
+      cache.data_ptr(), positions.data_ptr(), cos.data_ptr(), sin.data_ptr(),
+      static_cast<uint32_t>(positions.numel()), static_cast<int32_t>(cache.size(0)));
+  TORCH_CHECK(result == ACL_SUCCESS, "DFlash text MRoPE launch failed: ", result);
+}
+
 }  // namespace
 }  // namespace dflash310
 
@@ -185,6 +264,8 @@ TORCH_LIBRARY(dflash_310p, m) {
         "Tensor(a!) query, Tensor(b!) context, int spec, int max_model_len, int mask_id, int vocab_size) -> ()");
   m.def("prepare_target_(Tensor headers, Tensor drafts, Tensor[] tables, int[] pages, "
         "Tensor(a!) ids, Tensor(b!) positions, Tensor(c!) lengths, Tensor(d!)[] slots, int cores) -> ()");
+  m.def("text_mrope_(Tensor cache, Tensor positions, Tensor(a!) cos, Tensor(b!) sin, int cores) -> ()");
+  m.def("patch_draft_ids_(Tensor candidates, Tensor tiles, Tensor(a!) ids, int cores) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(dflash_310p, PrivateUse1, m) {
@@ -192,6 +273,8 @@ TORCH_LIBRARY_IMPL(dflash_310p, PrivateUse1, m) {
   m.impl("prepare_", &dflash310::prepare);
   m.impl("prepare_sampled_", &dflash310::prepare_sampled);
   m.impl("prepare_target_", &dflash310::prepare_target);
+  m.impl("text_mrope_", &dflash310::text_mrope);
+  m.impl("patch_draft_ids_", &dflash310::patch_draft_ids);
 }
 
 TORCH_LIBRARY_IMPL(dflash_310p, Meta, m) {
@@ -199,4 +282,6 @@ TORCH_LIBRARY_IMPL(dflash_310p, Meta, m) {
   m.impl("prepare_", &dflash310::check_requests_layout);
   m.impl("prepare_sampled_", &dflash310::check_sampled_layout);
   m.impl("prepare_target_", &dflash310::check_target);
+  m.impl("text_mrope_", &dflash310::check_text_mrope);
+  m.impl("patch_draft_ids_", &dflash310::check_patch_draft_ids);
 }

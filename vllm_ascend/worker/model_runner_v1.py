@@ -3006,6 +3006,7 @@ class NPUModelRunner(GPUModelRunner):
             return True
 
         output_spec_token_ids = None
+        trace_dflash = getattr(self, "_trace_dflash", None)
         use_padded_batch = False
         early_padded_drafter = False
         sampled_tokens_host = None
@@ -3052,7 +3053,6 @@ class NPUModelRunner(GPUModelRunner):
 
         bookkeeping_output = sampler_output
         if sampled_tokens_event is not None:
-            trace_dflash = getattr(self, "_trace_dflash", None)
             if trace_dflash is not None:
                 trace_dflash("sampled_token_host_wait_begin")
             sampled_tokens_event.synchronize()
@@ -3069,6 +3069,8 @@ class NPUModelRunner(GPUModelRunner):
         if copy_drafts_after_validation:
             copy_draft_token_ids()
 
+        if trace_dflash is not None:
+            trace_dflash("sampled_bookkeeping_begin")
         (
             num_nans_in_logits,
             num_nans_device,
@@ -3086,6 +3088,8 @@ class NPUModelRunner(GPUModelRunner):
             scheduler_output.total_num_scheduled_tokens,
             spec_decode_metadata,
         )
+        if trace_dflash is not None:
+            trace_dflash("sampled_bookkeeping_end")
 
         with record_function_or_nullcontext("draft_token"):
             if self.speculative_config:
@@ -3158,6 +3162,8 @@ class NPUModelRunner(GPUModelRunner):
                 self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
 
         if not self.use_async_scheduling:
+            if trace_dflash is not None:
+                trace_dflash("sampled_result_ready")
             return model_runner_output
 
         # R3 is served by the V2 runner through vLLM's AuxOutput connector.

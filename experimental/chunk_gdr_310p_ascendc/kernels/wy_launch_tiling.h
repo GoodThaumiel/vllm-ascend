@@ -5,6 +5,15 @@
 
 constexpr int64_t WY_CHUNK_SIZE = 64;
 constexpr int64_t WY_MAX_HEAD_DIM = 128;
+#ifdef REPLAYSSM_WY_RAW_INPUT
+constexpr uint32_t WY_RAW_TABLE_ALIGNMENT = 32;
+constexpr uint32_t WY_MAX_RAW_CHUNKS = 256;
+struct WyRawChunk {
+  uint32_t inputStart;
+  uint32_t rows;
+};
+static_assert(sizeof(WyRawChunk) == 8);
+#endif
 constexpr uint32_t WY_LOCAL_WORKSPACE_BYTES = 32 * 1024;
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
 constexpr uint32_t WY_MAX_TRIM_CHUNKS = 512;
@@ -31,12 +40,15 @@ struct WyLaunchTiling {
   uint32_t perCoreWorkspaceBytes;
   uint32_t usedCoreNum;
   uint64_t workspaceOffset;
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  uint32_t rawChunkOffset;
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
   uint32_t chunkRowsOffset;
 #endif
 };
 #pragma pack(pop)
-#ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
+#if defined(REPLAYSSM_WY_TRIM_PADDED_SOLVE) || defined(REPLAYSSM_WY_RAW_INPUT)
 static_assert(sizeof(WyLaunchTiling) == 104);
 #else
 static_assert(sizeof(WyLaunchTiling) == 100);

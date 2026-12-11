@@ -24,6 +24,41 @@ def packed_chunk_rows(seq_ranges, batch_size, chunk_size):
     return [rows for batch_rows in rows_by_batch for rows in batch_rows]
 
 
+def compute_raw_wy_for_prefill(q, k, v, g, beta, chunk_size, offsets):
+    """Run the bounded 310P varlen ABI before making padded Torch tensors."""
+    tokens = q.shape[1]
+    if (
+        q.device.type != "npu"
+        or chunk_size != 64
+        or q.shape != (1, tokens, 8, 128)
+        or k.shape != q.shape
+        or v.shape != (1, tokens, 16, 128)
+        or g.shape != (1, tokens, 16)
+        or beta.shape != g.shape
+        or q.dtype != torch.float16
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+        or beta.dtype != q.dtype
+        or g.dtype != torch.float32
+        or not 0 < tokens <= 8192
+        or not offsets
+        or offsets[0] != 0
+        or offsets[-1] != tokens
+        or not operators_registered("replayssm_310p_compute_wy", "prepare_raw")
+    ):
+        return None
+    lengths = [end - start for start, end in zip(offsets, offsets[1:])]
+    if any(length < 0 for length in lengths) or not any(length % chunk_size for length in lengths):
+        return None
+    if sum((length + chunk_size - 1) // chunk_size for length in lengths) > 256:
+        return None
+    tensors = tuple(tensor.contiguous() for tensor in (q, k, v, g, beta))
+    if any(tensor.device != q.device or tensor.storage_offset() % (32 // tensor.element_size()) for tensor in tensors):
+        return None
+    logger.info_once("Using fused ragged-input WY preparation on 310P")
+    return torch.ops.replayssm_310p_compute_wy.prepare_raw(*tensors, chunk_size, lengths)
+
+
 def compute_wy_for_prefill(q, k, v, g, beta, chunk_size, *, seq_ranges=None):
     """Return BHTD kernel inputs for supported shapes, otherwise defer to Torch."""
     if not operators_registered("replayssm_310p_compute_wy", "prepare"):

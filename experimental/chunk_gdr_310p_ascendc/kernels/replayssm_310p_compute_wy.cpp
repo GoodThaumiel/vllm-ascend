@@ -27,6 +27,11 @@ extern "C" __global__ __aicore__ void replayssm_310p_compute_wy(
     TPipe pipe;
     ChunkGatedDeltaRuleComputeWy::KernelComputeWy op;
     GM_ADDR chunkRows = nullptr;
+#ifdef REPLAYSSM_WY_RAW_INPUT
+    if (tilingData.launch.rawChunkOffset != 0) {
+        chunkRows = tiling + tilingData.launch.rawChunkOffset;
+    }
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
     if (tilingData.launch.chunkRowsOffset != 0) {
         chunkRows = tiling + tilingData.launch.chunkRowsOffset;

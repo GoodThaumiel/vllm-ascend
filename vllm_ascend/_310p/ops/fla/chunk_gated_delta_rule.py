@@ -20,7 +20,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend._310p.ops.compute_wy import compute_wy_for_prefill
+from vllm_ascend._310p.ops.compute_wy import compute_raw_wy_for_prefill, compute_wy_for_prefill
 from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
 
 CHUNK_SIZE = 64
@@ -317,9 +317,7 @@ def _pad_varlen_to_chunk(
     return q_padded, k_padded, v_padded, g_padded, beta_padded, seq_ranges, cu_padded
 
 
-def _pad_varlen_to_chunk_flat(q, k, v, g, beta, cu_seqlens, chunk_size):
-    """Pack all padded spans with one concatenation per input tensor."""
-    offsets = cu_seqlens.tolist() or [0]
+def _flat_varlen_layout(offsets, chunk_size):
     padded_offsets = [0]
     ranges = []
     segments = []
@@ -331,6 +329,13 @@ def _pad_varlen_to_chunk_flat(q, k, v, g, beta, cu_seqlens, chunk_size):
         output_cursor += length
         padded_offsets.append(padded_offsets[-1] + length + padding)
         segments.append((start, end, padding))
+    return ranges, segments, padded_offsets
+
+
+def _pad_varlen_to_chunk_flat(q, k, v, g, beta, cu_seqlens, chunk_size):
+    """Pack all padded spans with one concatenation per input tensor."""
+    offsets = cu_seqlens.tolist() or [0]
+    ranges, segments, padded_offsets = _flat_varlen_layout(offsets, chunk_size)
     max_padding = max((p for _, _, p in segments), default=0)
     inputs = (q, k, v, g, beta)
     packed_cu = cu_seqlens.new_tensor(padded_offsets)
@@ -532,6 +537,7 @@ def chunk_gated_delta_rule_310(
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
     flat_varlen_padding: bool = False,
+    raw_varlen_wy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """310P chunk GDN path backed by AscendC fwd_h/fwd_o kernels.
 
@@ -557,21 +563,7 @@ def chunk_gated_delta_rule_310(
     k = _maybe_l2norm(k, use_qk_l2norm_in_kernel)
 
     original_tokens = v.shape[1]
-    if cu_seqlens is None:
-        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
-        cu_list = None
-        chunk_indices_list = None
-        num_states = q.shape[0]
-    else:
-        pad_varlen = _pad_varlen_to_chunk_flat if flat_varlen_padding else _pad_varlen_to_chunk
-        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = pad_varlen(
-            q, k, v, g, beta, cu_seqlens.to(torch.int64).cpu(), CHUNK_SIZE
-        )
-        assert cu_kernel is not None
-        cu_list = cu_kernel.tolist()
-        chunk_indices_list = _prepare_chunk_indices_list(cu_kernel, CHUNK_SIZE)
-        num_states = cu_seqlens.numel() - 1
-
+    num_states = q.shape[0] if cu_seqlens is None else cu_seqlens.numel() - 1
     expected_state_shape = (num_states, v.shape[2], v.shape[-1], k.shape[-1])
     if initial_state is not None:
         if initial_state.device != q.device:
@@ -579,14 +571,34 @@ def chunk_gated_delta_rule_310(
         if tuple(initial_state.shape) != expected_state_shape:
             raise ValueError(f"initial_state must have shape {expected_state_shape}, got {tuple(initial_state.shape)}.")
 
-    if q_pad.shape[1] == 0:
+    wy = None
+    if cu_seqlens is None:
+        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
+        cu_list = None
+        chunk_indices_list = None
+    else:
+        cu_cpu = cu_seqlens.to(torch.int64).cpu()
+        if flat_varlen_padding and raw_varlen_wy:
+            offsets = cu_cpu.tolist()
+            wy = compute_raw_wy_for_prefill(q, k, v, g, beta, CHUNK_SIZE, offsets)
+        if wy is None:
+            pad_varlen = _pad_varlen_to_chunk_flat if flat_varlen_padding else _pad_varlen_to_chunk
+            q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = pad_varlen(q, k, v, g, beta, cu_cpu, CHUNK_SIZE)
+        else:
+            seq_ranges, _, padded_offsets = _flat_varlen_layout(offsets, CHUNK_SIZE)
+            cu_kernel = cu_cpu.new_tensor(padded_offsets)
+        assert cu_kernel is not None
+        cu_list = cu_kernel.tolist()
+        chunk_indices_list = _prepare_chunk_indices_list(cu_kernel, CHUNK_SIZE)
+    if wy is None and q_pad.shape[1] == 0:
         empty_out = v.new_empty((0, *v.shape[2:])) if input_was_tnd else v.new_empty(v.shape)
         final_state = initial_state if output_final_state else None
         return empty_out, final_state
 
     scale = k.shape[-1] ** -0.5 if scale is None else scale
     fwd_h, fwd_o = _select_chunk_ho_ops(torch.ops._C_ascend, k.shape[-1], v.shape[-1], initial_state, cu_list)
-    wy = compute_wy_for_prefill(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE, seq_ranges=seq_ranges)
+    if wy is None:
+        wy = compute_wy_for_prefill(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE, seq_ranges=seq_ranges)
     if wy is None:
         wy = _compute_kernel_inputs_from_torch_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
     q_kernel, k_kernel, w_kernel, u_kernel, g_kernel = wy

@@ -3,7 +3,6 @@
 
 import argparse
 import json
-from contextlib import ExitStack
 from hashlib import sha256
 from itertools import accumulate
 from pathlib import Path
@@ -34,8 +33,6 @@ def run_case(name, dim, device, args):
     lengths = LENGTHS[name]
     starts = (0, *accumulate(lengths))
     cu = torch.tensor(starts, dtype=torch.int64)
-    spans = list(zip(starts[:-1], starts[1:], strict=True))
-    ranges = [(0, first, last) for first, last in spans]
     packed_cu = torch.tensor(
         [0, *accumulate((size + CHUNK - 1) // CHUNK * CHUNK for size in lengths)]
     )
@@ -54,21 +51,6 @@ def run_case(name, dim, device, args):
         )
     ]
 
-    def delay_pack(q, k, v, g, beta, _cu, _chunk_size):
-        return q, k, v, g, beta, ranges, packed_cu
-
-    def prepare_raw(q, k, v, g, beta, chunk_size, *, seq_ranges):
-        assert seq_ranges == ranges
-        return torch.ops.replayssm_310p_compute_wy.prepare_raw(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            g.contiguous(),
-            beta.contiguous(),
-            chunk_size,
-            lengths,
-        )
-
     def call():
         return chunk.chunk_gated_delta_rule_310(
             *data,
@@ -77,21 +59,29 @@ def run_case(name, dim, device, args):
             cu_seqlens=cu,
             use_qk_l2norm_in_kernel=True,
             flat_varlen_padding=True,
+            raw_varlen_wy=args.raw,
         )
 
-    with ExitStack() as context:
-        if args.raw:
-            context.enter_context(
-                patch.object(chunk, "_pad_varlen_to_chunk_flat", delay_pack)
-            )
-            context.enter_context(
-                patch.object(chunk, "compute_wy_for_prefill", prepare_raw)
-            )
+    original_raw = chunk.compute_raw_wy_for_prefill
+    dispatch = []
+
+    def check_raw(*inputs):
+        output = original_raw(*inputs)
+        dispatch.append(output is not None)
+        return output
+
+    with patch.object(chunk, "compute_raw_wy_for_prefill", check_raw):
         results = call()
-        assert all(torch.isfinite(result.cpu()).all() for result in results)
-        hashes = [fingerprint(result) for result in results]
-        torch.npu.synchronize()
-        times = [bench(call, args.warmup, args.repeats) for _ in range(2)]
+    expects_raw = (
+        dim == 128
+        and any(length % CHUNK for length in lengths)
+        and hasattr(torch.ops.replayssm_310p_compute_wy, "prepare_raw")
+    )
+    assert dispatch == ([expects_raw] if args.raw else [])
+    assert all(torch.isfinite(result.cpu()).all() for result in results)
+    hashes = [fingerprint(result) for result in results]
+    torch.npu.synchronize()
+    times = [bench(call, args.warmup, args.repeats) for _ in range(2)]
     assert fingerprint(state) == state_hash
     return {
         "case": name,
@@ -99,6 +89,7 @@ def run_case(name, dim, device, args):
         "lengths": lengths,
         "padded": int(packed_cu[-1]),
         "ops": ho_names,
+        "raw_dispatch": bool(dispatch and dispatch[0]),
         "sha256": hashes,
         "time": times,
     }
@@ -112,7 +103,7 @@ def main():
     parser.add_argument(
         "--cases", nargs="+", choices=tuple(LENGTHS), default=tuple(LENGTHS)
     )
-    parser.add_argument("--dim", type=int, choices=(64, 128), nargs="+", default=(128,))
+    parser.add_argument("--dim", type=int, choices=(128,), nargs="+", default=(128,))
     parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=12)
     parser.add_argument("--output", type=Path, required=True)

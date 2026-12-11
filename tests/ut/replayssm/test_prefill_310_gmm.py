@@ -19,6 +19,9 @@ class GraphMode(Enum):
 class Prefill310GmmTest(unittest.TestCase):
     def setUp(self):
         self.context = SimpleNamespace(attn_metadata={"layer": SimpleNamespace(num_prefills=1)}, is_draft_model=False)
+        self.config = SimpleNamespace(
+            prefill_moe_route_metadata=True, decode_probe_gmm1=False, prefill_moe_exact_small_mixed=False
+        )
         bundle = run_path(str(ROOT / "vllm_ascend/_310p/operator_libraries.py"))
         self.npu = SimpleNamespace(npu_dynamic_quant=Mock(), npu_moe_init_routing_v2=Mock())
         with patch.dict(
@@ -27,8 +30,9 @@ class Prefill310GmmTest(unittest.TestCase):
                 "torch_npu": self.npu,
                 "vllm_ascend._310p.operator_libraries": SimpleNamespace(**bundle),
                 "vllm_ascend.ascend_config": SimpleNamespace(
-                    get_ascend_config=lambda: SimpleNamespace(prefill_moe_route_metadata=True)
+                    get_ascend_config=lambda: self.config
                 ),
+                "vllm.logger": SimpleNamespace(logger=Mock()),
                 "vllm.forward_context": SimpleNamespace(
                     get_forward_context=lambda: self.context, is_forward_context_available=lambda: True
                 ),
@@ -164,3 +168,72 @@ class Prefill310GmmTest(unittest.TestCase):
         self.context.is_draft_model = False
         self.context.cudagraph_runtime_mode = GraphMode.NONE
         self.assertFalse(probe(384, enabled=True))
+
+    def test_decode_gmm1_uses_phase_x_and_sorted_maps(self):
+        rows = 384
+        self.context.cudagraph_runtime_mode = GraphMode.FULL
+        self.context.batch_descriptor = SimpleNamespace(uniform=True, num_reqs=64, num_tokens=rows)
+        x = torch.tensor([[0.5, -0.25], [2**-17, -2**-17]], dtype=torch.float16).repeat(rows // 2, 1)
+        ids = torch.zeros((rows, 8), dtype=torch.int32)
+        reverse = torch.arange(rows * 8, dtype=torch.int32).flip((0,))
+        forward = (reverse // 8).contiguous()
+        groups = torch.full((256,), rows * 8, dtype=torch.int32)
+        kernels = SimpleNamespace(gmm1_indexed=Mock())
+        router = SimpleNamespace(stable_maps=Mock(return_value=(reverse, groups, None, forward)))
+        enabled = self.ops["decode_gmm1_enabled"]
+        with (
+            patch.object(torch.ops, "replayssm_310p_prefill_gmm", kernels),
+            patch.object(torch.ops, "prefill_310p_route", router),
+        ):
+            self.assertFalse(enabled(ids))
+            self.config.decode_probe_gmm1 = True
+            self.assertTrue(enabled(ids))
+            self.assertFalse(enabled(ids[: rows - 1]))
+            self.assertFalse(enabled(ids.to(torch.int64)))
+            self.context.is_draft_model = True
+            self.assertFalse(enabled(ids))
+            self.context.is_draft_model = False
+            with patch.object(torch.ops, "prefill_310p_route", SimpleNamespace()):
+                self.assertFalse(enabled(ids))
+            q, scales, returned_reverse, ends, source = self.ops["prepare_prequantized"](x, ids)
+        torch.testing.assert_close(q[0], torch.tensor([127, -64], dtype=torch.int8), rtol=0, atol=0)
+        torch.testing.assert_close(q[1], torch.zeros(2, dtype=torch.int8), rtol=0, atol=0)
+        torch.testing.assert_close(scales, (x.float().abs().amax(dim=1) / 127).index_select(0, forward))
+        self.assertIs(returned_reverse, reverse)
+        self.assertIs(ends, groups)
+        self.assertIs(source, forward)
+        router.stable_maps.assert_called_once_with(ids)
+        self.npu.npu_dynamic_quant.assert_not_called()
+
+    def test_small_mixed_gmm1_quantizes_only_the_exact_batch(self):
+        rows = 906
+        self.config.prefill_moe_exact_small_mixed = True
+        metadata = self.context.attn_metadata["layer"]
+        metadata.num_spec_decodes = 63
+        metadata.num_spec_decode_tokens = 378
+        metadata.num_prefill_tokens = 528
+        ids = torch.zeros((rows, 8), dtype=torch.int32)
+        x = torch.ones((rows, 2048), dtype=torch.float16)
+        reverse = torch.arange(rows * 8, dtype=torch.int32)
+        source = reverse // 8
+        groups = torch.full((256,), rows * 8, dtype=torch.int32)
+        exact = Mock(return_value=(torch.zeros((912, 2048), dtype=torch.int8), torch.ones(912)))
+        with (
+            patch.object(torch.ops, "replayssm_310p_prefill_gmm", SimpleNamespace(gmm1_indexed=Mock())),
+            patch.object(
+                torch.ops,
+                "prefill_310p_route",
+                SimpleNamespace(stable_maps=Mock(return_value=(reverse, groups, None, source))),
+            ),
+            patch.object(torch.ops, "replayssm_310p_gmm1_exact", SimpleNamespace(prequant=exact)),
+            patch.dict(self.ops["target_prefill"].__globals__, {"target_prefill": lambda: True}),
+        ):
+            self.assertTrue(self.ops["small_mixed_gmm1_enabled"](ids))
+            q, scales, _, _, _ = self.ops["prepare_prequantized"](x, ids)
+            self.assertEqual(q.shape, x.shape)
+            self.assertEqual(scales.shape, (rows * 8,))
+            pad_input = exact.call_args.args[0]
+            torch.testing.assert_close(pad_input[:rows], x)
+            self.assertFalse(pad_input[rows:].any())
+            metadata.num_spec_decode_tokens = 377
+            self.assertFalse(self.ops["small_mixed_gmm1_enabled"](ids))

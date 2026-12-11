@@ -959,6 +959,7 @@ def target_input_case(batch, k, device, args, report):
     import numpy as np
     from vllm.v1.utils import CpuGpuBuffer
 
+    from vllm_ascend._310p.block_table import BlockTable, MultiGroupBlockTable
     from vllm_ascend._310p.model_runner_310p import _DEVICE_DRAFT_PLACEHOLDER, _ResidentDraftBatch, NPUModelRunner310
     from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
@@ -968,11 +969,16 @@ def target_input_case(batch, k, device, args, report):
     tokens = batch * width
     pages = (640, 64, 128, 64)
     columns = (8, 72, 40, 72)
-    hosts = [
-        (np.arange(batch * count, dtype=np.int32).reshape(batch, count) + 1)
-        for count in columns
-    ]
-    tables = [torch.from_numpy(table).to(device) for table in hosts]
+    block_table = object.__new__(MultiGroupBlockTable)
+    block_table.block_tables = []
+    for page, count in zip(pages, columns, strict=True):
+        table = object.__new__(BlockTable)
+        table.block_size = page
+        table.block_table = CpuGpuBuffer(batch, count, dtype=torch.int32, device=device, pin_memory=True)
+        table.block_table.np[:] = np.arange(1, batch * count + 1, dtype=np.int32).reshape(batch, count)
+        block_table.block_tables.append(table)
+    tables = [table.get_device_tensor(batch) for table in block_table.block_tables]
+    hosts = [table.get_numpy_array() for table in block_table.block_tables]
     header_host = torch.empty((2, batch), dtype=torch.int32, pin_memory=True)
     header = torch.empty_like(header_host, device=device)
     draft_host = torch.arange(batch * k, dtype=torch.int32).view(batch, k) + 71
@@ -993,6 +999,8 @@ def target_input_case(batch, k, device, args, report):
     positions = output(tokens, torch.int64)
     lengths = output(batch, torch.int32)
     slots = [output(tokens, torch.int32) for _ in pages]
+    for table, slot in zip(block_table.block_tables, slots, strict=True):
+        table.slot_mapping = SimpleNamespace(gpu=slot)
     result = (ids, positions, lengths, *slots)
     staging = [torch.empty(t.shape, dtype=t.dtype, pin_memory=True) for t in result]
 
@@ -1009,8 +1017,7 @@ def target_input_case(batch, k, device, args, report):
             draft_host[1, 0] = -2
             hosts[1][2, int(header_host[0, 2]) // pages[1]] = -1
         drafts.copy_(draft_host)
-        for table, host in zip(tables, hosts):
-            table.copy_(torch.from_numpy(host))
+        block_table.commit_block_table(batch)
         header.copy_(header_host, non_blocking=True)
         torch.npu.synchronize()
 
@@ -1062,11 +1069,15 @@ def target_input_case(batch, k, device, args, report):
     runner = object.__new__(NPUModelRunner310)
     runner.device, runner.pin_memory = device, True
     runner._dflash_prepare_target_inputs = runner._keep_dflash_drafts_on_device = True
+    runner._dflash_target_handoff = True
     runner._dflash_target_headers = None
+    runner._dflash_spec_indices = None
     runner._dflash_trace_limit = runner._dflash_trace_step = 0
     runner.dcp_size = 1
     runner.use_async_scheduling = runner.uses_mrope = runner.enable_prompt_embeds = False
     runner.num_spec_tokens = k
+    runner.speculative_config = SimpleNamespace(method="dflash")
+    runner.max_num_reqs = batch
     runner.attn_state = AscendAttentionState.SpecDecoding
     runner.positions, runner.seq_lens = positions, lengths
     runner.input_ids = SimpleNamespace(gpu=ids, np=staging[0].numpy())
@@ -1079,19 +1090,103 @@ def target_input_case(batch, k, device, args, report):
     runner._drafts_pending_readback = snapshot
     runner._resident_dflash_drafts = {req_id: (snapshot, row) for row, req_id in enumerate(req_ids)}
     runner._consumed_dflash_drafts = {}
-    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={req_id: [_DEVICE_DRAFT_PLACEHOLDER] * k for req_id in req_ids})
-    block_table = SimpleNamespace(block_tables=[
-        SimpleNamespace(block_size=page, get_device_tensor=lambda n, table=table: table[:n],
-                        slot_mapping=SimpleNamespace(gpu=slot))
-        for page, table, slot in zip(pages, tables, slots)
-    ])
-    selected = runner._select_resident_target_inputs(scheduler, np.full(batch, width, np.int32), block_table)
+    schedule = np.full(batch, width, np.int32)
+    scheduler = SimpleNamespace(
+        scheduled_spec_decode_tokens={req_id: [_DEVICE_DRAFT_PLACEHOLDER] * k for req_id in req_ids},
+        num_scheduled_tokens=dict.fromkeys(req_ids, width),
+    )
+    selected = runner._select_resident_target_inputs(scheduler, schedule, block_table)
     assert selected is snapshot
     runner._prepare_resident_target_inputs(selected, block_table)
     check(expected)
     assert not runner._resident_dflash_drafts and len(runner._consumed_dflash_drafts) == batch
-    assert runner._select_resident_target_inputs(scheduler, np.full(batch, width, np.int32), block_table) is None
+    assert runner._select_resident_target_inputs(scheduler, schedule, block_table) is None
     report["runner_adapter_bitwise"] = True
+
+    def upload_tables_and_stage():
+        block_table.commit_block_table(batch)
+        return device_stage()
+
+    def stage_with_resident_tables():
+        block_table.commit_resident_rows(batch)
+        return device_stage()
+
+    report["all_page_tables_and_target_kernel"] = measure(upload_tables_and_stage, args.repeats)
+    assert block_table.commit_resident_rows(batch) == len(pages)
+    assert block_table.commit_resident_rows(batch) == 0
+    report["resident_page_tables_and_target_kernel"] = measure(stage_with_resident_tables, args.repeats)
+    check(expected)
+    column = int(header_host[0, 0]) // pages[1]
+    hosts[1][0, column] += 1
+    assert block_table.commit_resident_rows(batch) == 1
+    assert block_table.commit_resident_rows(batch) == 0
+    expected = tuple(t.cpu().clone() for t in legacy())
+    graph.replay()
+    check(expected)
+    report["resident_page_table_updates"] = {"first": len(pages), "steady": 0, "one_group_changed": 1}
+
+    # Qwen's MRoPE uses separate three-axis buffers. The device kernel must
+    # still address KV slots with linear positions even for nonzero deltas.
+    runner.uses_mrope = True
+    runner.is_multimodal_pruning_enabled = False
+    runner.input_batch.num_prompt_tokens = np.ones(batch, dtype=np.int32)
+    runner.mrope_positions = runner._make_buffer(3, 8193, dtype=torch.int64)
+    runner.requests = {
+        rid: SimpleNamespace(
+            mrope_position_delta=row % 9 - 4,
+            mrope_positions=torch.zeros((3, 1), dtype=torch.int64),
+            prompt_token_ids=[17],
+            prompt_embeds=None,
+        )
+        for row, rid in enumerate(req_ids)
+    }
+    draft_lengths = np.full(batch, k, dtype=np.int32)
+    ends = np.cumsum(schedule, dtype=np.int32)
+    for offset in (7, 23):
+        update(offset)
+        starts = header_host[0].numpy()
+        linear_positions = starts[:, None].astype(np.int64) + lanes
+        mrope_expected = linear_positions + (rows % 9 - 4)
+        linear_positions = linear_positions.ravel()
+        expected = tuple(t.cpu().clone() for t in legacy())
+        runner._resident_dflash_drafts = {rid: (snapshot, row) for row, rid in enumerate(req_ids)}
+        selected = runner._select_resident_target_inputs(scheduler, schedule, block_table)
+        assert selected is snapshot
+        runner._prepare_resident_target_inputs(selected, block_table)
+        assert runner._stage_target_mrope_positions(scheduler, linear_decode_positions=linear_positions)
+        metadata = runner._calc_spec_decode_metadata(draft_lengths, ends, selected.token_ids)
+        assert metadata.draft_token_ids.data_ptr() == drafts.data_ptr()
+        torch.testing.assert_close(metadata.draft_token_ids.cpu(), draft_host.view(-1), rtol=0, atol=0)
+        check(expected)
+        positions.fill_(canary)
+        graph.replay()
+        check(expected)
+        mrope_gold = torch.from_numpy(mrope_expected.reshape(-1)).repeat(3, 1)
+        assert_tensors((runner.mrope_positions.gpu[:, :tokens],), (mrope_gold,))
+    report["mrope_runner_adapter_bitwise"] = True
+
+    def host_handoff_with_mrope():
+        block_table.commit_block_table(batch)
+        legacy()
+        runner._stage_target_mrope_positions(scheduler)
+        return runner._calc_spec_decode_metadata(draft_lengths, ends)
+
+    def device_handoff_with_mrope():
+        stage_with_resident_tables()
+        runner._stage_target_mrope_positions(scheduler, linear_decode_positions=linear_positions)
+        return runner._calc_spec_decode_metadata(draft_lengths, ends, drafts)
+
+    report["mrope_host_handoff"] = measure(host_handoff_with_mrope, args.repeats)
+    report["mrope_device_handoff"] = measure(device_handoff_with_mrope, args.repeats)
+    report["mrope_legacy_coordinates_and_upload"] = measure(
+        lambda: runner._stage_target_mrope_positions(scheduler), args.repeats
+    )
+    report["mrope_vectorized_coordinates_and_upload"] = measure(
+        lambda: runner._stage_target_mrope_positions(scheduler, linear_decode_positions=linear_positions),
+        args.repeats,
+    )
+    check(expected)
+    assert_tensors((runner.mrope_positions.gpu[:, :tokens],), (mrope_gold,))
 
     update(31, invalid=True)
     start, anchor = header_host.numpy()
@@ -1113,6 +1208,114 @@ def target_input_case(batch, k, device, args, report):
                   bitwise_dynamic_bulk=True, padding_and_invalid_bitwise=True, canaries_intact=True)
 
 
+def target_mrope_case(batch, k, device, args, report):
+    from vllm_ascend._310p.ops import rotary_embedding as rope
+
+    tokens = batch * (k + 1)
+    if (batch, k) != (64, 5):
+        raise ValueError("The text MRoPE probe requires B64/K5")
+    capacity, cache_rows = 8192, 262144
+    torch.manual_seed(42)
+    cache_cpu = torch.randn(cache_rows, 64, dtype=torch.float16)
+    cache = cache_cpu.to(device)
+    positions = torch.empty((3, capacity + 1), dtype=torch.int64, device=device)[:, :tokens]
+    q_source = torch.randn(1, tokens, 8, 64, dtype=torch.float16).to(device)
+    k_source = torch.randn(1, tokens, 1, 64, dtype=torch.float16).to(device)
+    q, key = q_source.clone(), k_source.clone()
+    canary = -29
+
+    def prepare(pos, *, shared=False):
+        return rope.set_mrope_apply_rotary_slices(
+            cache, pos, mrope_section=[11, 11, 10], mrope_interleaved=True,
+            capacity_tokens=capacity, shared_positions=shared,
+        )
+
+    def outputs():
+        return rope._mrope_cos_slice[:, :tokens], rope._mrope_sin_slice[:, :tokens]
+
+    def apply():
+        return torch_npu.npu_apply_rotary_pos_emb(q, key, *outputs(), rotary_mode="half")
+
+    def reset_qk():
+        # Model layers supply fresh Q/K projections on each replay.
+        # Match those input bytes in both eager and captured invocations.
+        q.copy_(q_source)
+        key.copy_(k_source)
+
+    def update(shift):
+        start = torch.arange(batch, dtype=torch.int64) * 19 + 3030 + shift
+        pos = (start[:, None] + torch.arange(k + 1)).flatten()
+        pos[:4] = torch.tensor([0, 1, -1, cache_rows - 1])
+        # Use a contiguous input copy, then fill the three independently
+        # strided runner axes with the same positions.
+        row = pos.to(device)
+        for axis in positions:
+            axis.copy_(row)
+        return pos
+
+    def expected(pos):
+        cos, sin = cache_cpu[pos].split(32, dim=-1)
+        return tuple(t.repeat(1, 2).view(1, tokens, 1, 64) for t in (cos, sin))
+
+    pos = update(0)
+    prepare(positions)
+    ptrs = tuple(out.data_ptr() for out in outputs())
+    rope._mrope_cos_slice[:, tokens:].fill_(canary)
+    rope._mrope_sin_slice[:, tokens:].fill_(canary)
+    assert_tensors(outputs(), expected(pos))
+    apply()
+    torch.npu.synchronize()
+    consumer = torch.npu.NPUGraph()
+    with torch.npu.graph(consumer):
+        result = apply()
+
+    for shift in (0, 27):
+        pos = update(shift)
+        assert not prepare(positions)
+        reset_qk()
+        legacy = tuple(t.cpu().clone() for t in apply())
+        reset_qk()
+        consumer.replay()
+        torch.npu.synchronize()
+        assert_tensors(result, legacy)
+        assert not prepare(positions[0])
+        assert_tensors(outputs(), expected(pos))
+        if not prepare(positions, shared=True):
+            raise RuntimeError("The AscendC text MRoPE path did not dispatch")
+        assert tuple(out.data_ptr() for out in outputs()) == ptrs
+        assert_tensors(outputs(), expected(pos))
+        reset_qk()
+        consumer.replay()
+        torch.npu.synchronize()
+        assert_tensors(result, legacy)
+
+    # Capture the same producer as well to validate that replay reads live
+    # positions, and guard reads for device indices beyond cache bounds.
+    producer = torch.npu.NPUGraph()
+    with torch.npu.graph(producer):
+        prepare(positions, shared=True)
+    pos = update(42)
+    positions[0, :4].copy_(torch.tensor([cache_rows, 2**32 + 2, -cache_rows - 1, -(2**63)]).to(device))
+    pos[:4] = 0
+    producer.replay()
+    assert_tensors(outputs(), expected(pos))
+    pos = update(61)
+    producer.replay()
+    assert_tensors(outputs(), expected(pos))
+    for tensor in (rope._mrope_cos_slice, rope._mrope_sin_slice):
+        assert bool(torch.all(tensor[:, tokens:].cpu() == canary))
+
+    report["three_axis"] = measure(lambda: prepare(positions), args.repeats)
+    report["one_axis_torch"] = measure(lambda: prepare(positions[0]), args.repeats)
+    report["one_kernel"] = measure(lambda: prepare(positions, shared=True), args.repeats)
+    report["one_kernel_graph"] = measure(producer.replay, args.repeats)
+    report.update(
+        rotary_width=64, tokens=tokens, cache_rows=cache_rows, bitwise_mrope=True,
+        output_graph_dynamic_bitwise=True, producer_graph_dynamic_bitwise=True,
+        invalid_indices_guarded=True, canaries_intact=True,
+    )
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1120,7 +1323,7 @@ def main():
         "--suite",
         choices=(
             "greedy", "metadata", "mask", "draft_return", "target_sampler", "target_replay",
-            "device_draft_ids", "block_table_reuse", "context_staging", "target_input",
+            "device_draft_ids", "block_table_reuse", "context_staging", "target_input", "target_mrope",
         ),
         required=True,
     )
@@ -1146,7 +1349,7 @@ def main():
         "versions": {name: metadata.version(name) for name in ("torch", "torch-npu", "vllm", "vllm-ascend")},
     }
     try:
-        if args.suite in ("metadata", "mask", "target_input"):
+        if args.suite in ("metadata", "mask", "target_input", "target_mrope"):
             if not args.library or not args.library.is_file():
                 raise ValueError("metadata probes require --library pointing to the DFlash prepare binding")
             torch.ops.load_library(str(args.library.resolve()))
@@ -1161,6 +1364,7 @@ def main():
             "mask": mask_case,
             "draft_return": draft_return_case,
             "target_input": target_input_case,
+            "target_mrope": target_mrope_case,
         }
         cases[args.suite](args.batch, args.k, device, args, report)
         report["status"] = "PASSED"

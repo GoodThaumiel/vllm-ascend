@@ -8,6 +8,7 @@ import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 
 from vllm_ascend._310p.operator_libraries import load_operator_library, operators_registered
 from vllm_ascend.ascend_config import get_ascend_config
@@ -18,6 +19,14 @@ MIN_ROWS = 1024
 MAX_ROWS = 65536
 FRACTAL_NZ = 29
 ROUTING_PAYLOAD_WIDTH = 32
+DECODE_VERIFY_ROWS = 384
+# 63 six-position verify requests plus a 528-token prefill tail.
+SMALL_MIXED_VERIFY_REQUESTS = 63
+SMALL_MIXED_VERIFY_ROWS = SMALL_MIXED_VERIFY_REQUESTS * 6
+SMALL_MIXED_PREFILL_ROWS = 528
+SMALL_MIXED_ROWS = SMALL_MIXED_VERIFY_ROWS + SMALL_MIXED_PREFILL_ROWS
+# The exact quantization kernel assigns each core whole blocks of eight FP32 scales.
+SMALL_MIXED_PAD_ROWS = -SMALL_MIXED_ROWS % 8
 # The measured pre-routing quantization and permutation cost amortizes at >=1024 tokens.
 GMM1_MIN_PREFILL_TOKENS = 1024
 
@@ -46,7 +55,7 @@ def target_prefill() -> bool:
 
 def target_full_decode_b64(rows: int, *, enabled: bool) -> bool:
     """Allow the tested B64 target FULL shape with six verify positions."""
-    if not enabled or rows != 384 or torch.compiler.is_compiling() or not is_forward_context_available():
+    if not enabled or rows != DECODE_VERIFY_ROWS or torch.compiler.is_compiling() or not is_forward_context_available():
         return False
     context = get_forward_context()
     descriptor = context.batch_descriptor
@@ -84,12 +93,58 @@ def load_prefill_route_library() -> Path | None:
     return load_operator_library("libprefill_310p_route_torch.so", "prefill_310p_route", "stable_reverse")
 
 
+def load_small_mixed_prequant_library() -> Path | None:
+    return load_operator_library("libreplayssm_310p_gmm1_exact_torch.so", "replayssm_310p_gmm1_exact", "prequant")
+
+
 def prefill_gmm_available() -> bool:
     return operators_registered("replayssm_310p_prefill_gmm", "gmm1", "gmm2")
 
 
 def prefill_gmm_ops():
     return torch.ops.replayssm_310p_prefill_gmm
+
+
+def decode_gmm1_enabled(topk_ids: torch.Tensor) -> bool:
+    return (
+        topk_ids.shape == (DECODE_VERIFY_ROWS, TOP_K)
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and target_full_decode_b64(DECODE_VERIFY_ROWS, enabled=get_ascend_config().decode_probe_gmm1)
+        and topk_ids.storage_offset() % TOP_K == 0
+        and operators_registered("replayssm_310p_prefill_gmm", "gmm1_indexed")
+        and operators_registered("prefill_310p_route", "stable_maps")
+    )
+
+
+def small_mixed_gmm1_enabled(topk_ids: torch.Tensor) -> bool:
+    if (
+        topk_ids.shape != (SMALL_MIXED_ROWS, TOP_K)
+        or topk_ids.dtype != torch.int32
+        or not topk_ids.is_contiguous()
+        or topk_ids.storage_offset() % TOP_K != 0
+        or not get_ascend_config().prefill_moe_exact_small_mixed
+        or not operators_registered("replayssm_310p_prefill_gmm", "gmm1_indexed")
+        or not operators_registered("prefill_310p_route", "stable_maps")
+        or not operators_registered("replayssm_310p_gmm1_exact", "prequant")
+        or not target_prefill()
+    ):
+        return False
+    return any(
+        getattr(metadata, "num_spec_decodes", 0) == SMALL_MIXED_VERIFY_REQUESTS
+        and getattr(metadata, "num_spec_decode_tokens", 0) == SMALL_MIXED_VERIFY_ROWS
+        and getattr(metadata, "num_prefills", 0) == 1
+        and getattr(metadata, "num_prefill_tokens", 0) == SMALL_MIXED_PREFILL_ROWS
+        for metadata in get_forward_context().attn_metadata.values()
+    )
+
+
+def quantize_gmm1_activations(hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # Match CANN 9.2.1 PhaseXDynamicQuant's FP32 scale and RINT order.
+    values = hidden_states.float()
+    scales = values.abs().amax(dim=1) * (1.0 / 127.0)
+    inv_scales = scales.reciprocal().masked_fill(scales <= 1e-7, 0)
+    return (values * inv_scales[:, None]).round().to(torch.int8), scales
 
 
 def source_tokens_by_sorted_row(expanded_row_idx: torch.Tensor) -> torch.Tensor:
@@ -103,6 +158,22 @@ def prepare_prequantized(
     topk_ids: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return unique quantized tokens, sorted scales, and both routing maps."""
+    decode_exact = decode_gmm1_enabled(topk_ids)
+    mixed_exact = small_mixed_gmm1_enabled(topk_ids)
+    if decode_exact or mixed_exact:
+        if decode_exact:
+            logger.info_once("310P decode GMM1 exact prequant and indexed routing active", scope="process")
+            q, scales = quantize_gmm1_activations(hidden_states)
+        else:
+            logger.info_once("310P mixed GMM1 exact prequant and indexed routing active", scope="process")
+            pad = hidden_states.new_zeros((SMALL_MIXED_PAD_ROWS, hidden_states.shape[1]))
+            q, scales = torch.ops.replayssm_310p_gmm1_exact.prequant(torch.cat((hidden_states, pad)))
+            q = q[:SMALL_MIXED_ROWS]
+        reverse, groups, _, sorted_tokens = torch.ops.prefill_310p_route.stable_maps(topk_ids)
+        if sorted_tokens is None:
+            sorted_tokens = source_tokens_by_sorted_row(reverse)
+        return q, scales.index_select(0, sorted_tokens), reverse, groups, sorted_tokens
+
     q, scales = torch_npu.npu_dynamic_quant(hidden_states)
     tokens = hidden_states.shape[0]
     sorted_tokens = None

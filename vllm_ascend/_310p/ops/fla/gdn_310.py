@@ -528,6 +528,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
                     flat_varlen_padding=flat_varlen_padding,
+                    raw_varlen_wy=getattr(prefill_config, "prefill_wy_raw_input", False),
                 )
 
                 # Init cache

@@ -17,6 +17,7 @@
 import vllm.v1.engine.core as _engine_core_mod
 from vllm.v1.engine.core import EngineCoreProc
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
@@ -52,6 +53,14 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
         _apply_profiling_patches()
 
     _patch_dp_engine_core_proc(vllm_config, dp_rank)
+
+    if (
+        envs.VLLM_ASCEND_310P_DFLASH_HANDOFF_MSTX
+        and getattr(vllm_config.speculative_config, "method", None) == "dflash"
+    ):
+        from vllm_ascend._310p.dflash_handoff_profile import install_engine_trace
+
+        install_engine_trace()
 
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 

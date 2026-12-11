@@ -92,6 +92,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Number of initial 310P DFlash scheduler steps to log per TP rank.
     # Default 0; valid values >=0. Diagnostic only and not sensitive.
     "VLLM_ASCEND_310P_DFLASH_STAGE_TRACE": lambda: int(os.getenv("VLLM_ASCEND_310P_DFLASH_STAGE_TRACE") or 0),
+    # Emit host/device MSTX ranges for 310P DFlash handoff. Default: 0; valid: 0 or 1.
+    # Diagnostic only, not sensitive. Enable together with the stage trace limit.
+    "VLLM_ASCEND_310P_DFLASH_HANDOFF_MSTX": lambda: _strict_binary_env("VLLM_ASCEND_310P_DFLASH_HANDOFF_MSTX"),
     # Override the Unified Buffer (UB) size in KB for Triton kernel tile sizing.
     # 0 (default): auto-detect from device properties, falling back to 192 KB
     # (safe for Ascend 910B/A3). Set to a positive value to override when

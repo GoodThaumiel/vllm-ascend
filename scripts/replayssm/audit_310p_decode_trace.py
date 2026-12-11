@@ -9,6 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 
 INVALID_IDS = {"", "0", "-1", "4294967295", "18446744073709551615"}
+TRACE_TIME_TOLERANCE_US = 1
 RECORD_TYPES = {
     "event": ("eventrecord", "recordevent"),
     "notify": ("notifyrecord", "recordnotify", "notifysend"),
@@ -28,16 +29,33 @@ def connection_id(event):
     return str(value) if value is not None and str(value) not in INVALID_IDS else None
 
 
+def notify_id(event):
+    value = str(get_args(event).get("notifyid", "")).strip()
+    if not value.isdecimal():
+        return None
+    value = int(value)
+    return value if value not in (4294967295, 18446744073709551615) else None
+
+
 def task_type(event):
     return normalize(get_args(event).get("tasktype") or event["name"])
 
 
 def wait_kind(event):
-    name = task_type(event)
-    if "wait" in name and "notify" in name:
-        return "notify"
-    if "wait" in name and "event" in name:
-        return "event"
+    for label in (task_type(event), normalize(event["name"])):
+        if "wait" in label:
+            if "notify" in label:
+                return "notify"
+            if "event" in label:
+                return "event"
+    return None
+
+
+def record_kind(event):
+    labels = (task_type(event), normalize(event["name"]))
+    for kind, aliases in RECORD_TYPES.items():
+        if any(label in aliases for label in labels):
+            return kind
     return None
 
 
@@ -120,7 +138,7 @@ def read_trace_events(stream, block_size=1024 * 1024):
 def inspect(trace, *, start, end, min_duration, limit, op_rows=()):
     raw = trace["traceEvents"] if isinstance(trace, dict) else trace
     process_names, process_labels, thread_names = {}, {}, {}
-    events, by_connection, by_track = [], defaultdict(list), defaultdict(list)
+    events, by_connection, by_notify, by_track = [], defaultdict(list), defaultdict(list), defaultdict(list)
     needles = []
     for event in raw:
         pid, tid = event.get("pid"), event.get("tid")
@@ -139,6 +157,9 @@ def inspect(trace, *, start, end, min_duration, limit, op_rows=()):
         connection = connection_id(event)
         if connection is not None:
             by_connection[connection].append(event)
+        notify = notify_id(event)
+        if notify is not None:
+            by_notify[notify].append(event)
         by_track[pid, tid].append(event)
         events.append(event)
 
@@ -192,35 +213,48 @@ def inspect(trace, *, start, end, min_duration, limit, op_rows=()):
             }
             for row in op_index.get(op_key(event), ())
             # Graph replay can reuse the same task and stream IDs.
-            if abs(float(row["Task Start Time(us)"]) - float(event["ts"])) <= 1
+            if abs(float(row["Task Start Time(us)"]) - float(event["ts"])) <= TRACE_TIME_TOLERANCE_US
         ]
 
     def records_for_wait(event, linked):
         kind = wait_kind(event)
         if not kind or not hardware(event):
-            return []
+            return [], False
+        notify = notify_id(event) if kind == "notify" else None
+        connection = connection_id(event)
+        peers = by_notify.get(notify, ()) if notify is not None else linked
         records = [
-            peer for peer in linked
-            if peer.get("pid") == event.get("pid") and task_type(peer) in RECORD_TYPES[kind]
+            peer for peer in peers
+            if peer.get("pid") == event.get("pid")
+            and str(device_id(peer)) == str(device_id(event))
+            and connection_id(peer) == connection
+            and record_kind(peer) == kind
         ]
-        records.sort(key=lambda peer: abs(float(peer["ts"]) - end_time(event)))
+        wait_end = end_time(event)
+
+        def distance(peer):
+            return abs(float(peer["ts"]) - wait_end)
+
+        records.sort(key=distance)
+        # Similar distances to wait completion leave the producer ambiguous.
+        ambiguous = len(records) > 1 and distance(records[1]) - distance(records[0]) <= TRACE_TIME_TOLERANCE_US
         result = []
         for peer in records[:3]:
             producer = max(
                 (
                     task for task in by_track[peer.get("pid"), peer.get("tid")]
                     if task_type(task) in ("aicore", "aivectorcore", "aicpu", "kernelaicpu", "aivsqe")
-                    and end_time(task) <= float(peer["ts"]) + 1
+                    and end_time(task) <= float(peer["ts"]) + TRACE_TIME_TOLERANCE_US
                 ),
                 key=end_time,
                 default=None,
             )
             result.append({
                 "record": describe(peer),
-                "record_start_minus_wait_end_us": round(float(peer["ts"]) - end_time(event), 3),
+                "record_start_minus_wait_end_us": round(float(peer["ts"]) - wait_end, 3),
                 "preceding_compute_on_record_stream": describe(producer) if producer else None,
             })
-        return result
+        return result, ambiguous
 
     report = []
     for event in selected:
@@ -246,11 +280,13 @@ def inspect(trace, *, start, end, min_duration, limit, op_rows=()):
             overlap = min(hi, peer_hi) - max(lo, peer_lo)
             if overlap > 0:
                 concurrent.append((overlap, peer))
+        record_candidates, record_ambiguous = records_for_wait(event, linked)
         report.append({
             "event": describe(event),
             "same_connection_id": [describe(peer) for peer in linked[:limit]],
             "matching_op_summary_rows": matching_ops(event),
-            "same_device_wait_record_candidates": records_for_wait(event, linked),
+            "same_device_wait_record_candidates": record_candidates,
+            "wait_record_ambiguous": record_ambiguous,
             "same_track_before": [describe(e) for e in before[-3:]],
             "same_track_after": [describe(e) for e in after[:3]],
             "overlapping_collective_topk_or_sync": [
@@ -270,7 +306,7 @@ def inspect(trace, *, start, end, min_duration, limit, op_rows=()):
                 interval = max(start, float(event["ts"])), min(end, end_time(event))
                 tasks.append(interval)
                 kind = task_type(event)
-                if not wait_kind(event) and kind not in ("eventrecord", "eventreset", "notifyrecord", "notifysend"):
+                if not wait_kind(event) and not record_kind(event) and kind != "eventreset":
                     work.append(interval)
             busy = union_duration(tasks)
             coverage.append({

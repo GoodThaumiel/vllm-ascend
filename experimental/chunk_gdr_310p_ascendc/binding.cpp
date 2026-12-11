@@ -8,6 +8,7 @@
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -45,6 +46,19 @@ struct PlatformTiling {
 PlatformTiling get_platform_tiling() {
   auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
   TORCH_CHECK(platform != nullptr, "compute WY could not query the Ascend platform");
+#if REPLAYSSM_WY_RHS_PAD_FLOATS > 0
+  // The explicit paired vector workspace includes the Cube library's 32 KiB
+  // shared scratch, four 64x64 float buffers, and the full 128-wide staging.
+  constexpr uint64_t matrix = WY_CHUNK_SIZE * WY_CHUNK_SIZE * sizeof(float);
+  constexpr uint64_t rhs = WY_CHUNK_SIZE * (WY_MAX_HEAD_DIM + REPLAYSSM_WY_RHS_PAD_FLOATS) * sizeof(float);
+  constexpr uint64_t halfTile = WY_CHUNK_SIZE * WY_MAX_HEAD_DIM * sizeof(uint16_t);
+  constexpr uint64_t offsets = WY_CHUNK_SIZE * (WY_CHUNK_SIZE + 8) / 2 * sizeof(uint32_t);
+  constexpr uint64_t aux = (WY_CHUNK_SIZE * 7 + 8) * sizeof(float);
+  constexpr uint64_t required = WY_LOCAL_WORKSPACE_BYTES + 3 * halfTile + 3 * matrix + 2 * rhs + offsets + aux;
+  uint64_t available = 0;
+  platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, available);
+  TORCH_CHECK(available >= required, "compute WY RHS layout exceeds the available Unified Buffer");
+#endif
   PlatformTiling result{platform->GetCoreNumAic(), platform->GetLibApiWorkSpaceSize(), {}};
   TORCH_CHECK(result.cores > 0 && result.system_workspace_bytes != std::numeric_limits<uint32_t>::max(),
               "compute WY could not query Cube cores or system workspace");
@@ -64,8 +78,8 @@ PlatformTiling get_platform_tiling() {
   return result;
 }
 
-Outputs make_outputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-                     const at::Tensor& g, const at::Tensor& beta, int64_t chunk_size) {
+Outputs make_outputs_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                     const at::Tensor& g, const at::Tensor& beta, int64_t chunk_size, int64_t packed_tokens) {
   TORCH_CHECK(q.dim() == 4 && q.sizes() == k.sizes(), "q and k must share [B,T,Hk,Dk]");
   TORCH_CHECK(v.dim() == 4 && v.size(0) == q.size(0) && v.size(1) == q.size(1),
               "v must be [B,T,Hv,Dv] with the same B and T as q");
@@ -79,7 +93,7 @@ Outputs make_outputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor&
               "g and beta must be [B,T,Hv]");
   TORCH_CHECK(b > 0 && b <= 32 && hk > 0 && hv > 0 && hv <= 64 && hv % hk == 0,
               "compute WY requires 1<=B<=32, 1<=Hv<=64 and Hv divisible by Hk");
-  TORCH_CHECK(chunk_size == WY_CHUNK_SIZE && t > 0 && t % chunk_size == 0,
+  TORCH_CHECK(chunk_size == WY_CHUNK_SIZE && t > 0 && packed_tokens >= t && packed_tokens % chunk_size == 0,
               "compute WY requires T padded to a multiple of 64");
   TORCH_CHECK((dk == 64 || dk == 128) && (dv == 64 || dv == 128),
               "compute WY head dimensions must be 64 or 128");
@@ -91,20 +105,64 @@ Outputs make_outputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor&
                   v.scalar_type() == at::kHalf && beta.scalar_type() == at::kHalf &&
                   g.scalar_type() == at::kFloat,
               "compute WY requires float16 q/k/v/beta and float32 g");
-  return {at::empty({b, hk, t, dk}, q.options()), at::empty({b, hk, t, dk}, k.options()),
-          at::empty({b, hv, t, dk}, k.options()), at::empty({b, hv, t, dv}, v.options()),
-          at::empty({b, hv, t}, g.options())};
+  return {at::empty({b, hk, packed_tokens, dk}, q.options()), at::empty({b, hk, packed_tokens, dk}, k.options()),
+          at::empty({b, hv, packed_tokens, dk}, k.options()), at::empty({b, hv, packed_tokens, dv}, v.options()),
+          at::empty({b, hv, packed_tokens}, g.options())};
 }
+
+Outputs make_outputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                     const at::Tensor& g, const at::Tensor& beta, int64_t chunk_size) {
+  return make_outputs_impl(q, k, v, g, beta, chunk_size, q.size(1));
+}
+
+#ifdef REPLAYSSM_WY_RAW_INPUT
+std::vector<WyRawChunk> make_raw_chunks(const at::Tensor& q, const at::Tensor& v, at::IntArrayRef seq_lengths) {
+  TORCH_CHECK(q.dim() == 4 && v.dim() == 4 && q.size(0) == 1 && v.size(0) == 1 &&
+                  q.size(2) == 8 && v.size(2) == 16 && q.size(3) == 128 && v.size(3) == 128 &&
+                  q.size(1) > 0 && q.size(1) <= 8192,
+              "raw-input WY probe expects [1,T,8,128] FP16 Q/K and [1,T,16,128] FP16 V");
+  std::vector<WyRawChunk> chunks;
+  int64_t start = 0;
+  for (const int64_t length : seq_lengths) {
+    TORCH_CHECK(length >= 0 && length <= q.size(1) - start, "invalid raw-input WY sequence length");
+    for (int64_t row = 0; row < length; row += WY_CHUNK_SIZE) {
+      chunks.push_back({static_cast<uint32_t>(start + row),
+                        static_cast<uint32_t>(std::min<int64_t>(WY_CHUNK_SIZE, length - row))});
+    }
+    start += length;
+  }
+  TORCH_CHECK(start == q.size(1) && !chunks.empty() && chunks.size() <= WY_MAX_RAW_CHUNKS,
+              "raw-input WY sequence lengths must cover all input tokens within the chunk limit");
+  return chunks;
+}
+
+Outputs make_raw_outputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                         const at::Tensor& g, const at::Tensor& beta, int64_t chunk_size,
+                         at::IntArrayRef seq_lengths) {
+  const auto chunks = make_raw_chunks(q, v, seq_lengths);
+  return make_outputs_impl(q, k, v, g, beta, chunk_size, chunks.size() * WY_CHUNK_SIZE);
+}
+#endif
 
 Outputs prepare_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
                      const at::Tensor& g, const at::Tensor& beta, int64_t chunk_size,
-                     at::IntArrayRef chunk_rows) {
+                     at::IntArrayRef chunk_rows
+#ifdef REPLAYSSM_WY_RAW_INPUT
+                     , const std::vector<WyRawChunk>& raw_chunks = {}
+#endif
+                     ) {
   const c10_npu::OptionalNPUGuard guard(q.device());
-  auto outputs = make_outputs(q, k, v, g, beta, chunk_size);
+  int64_t packed_tokens = q.size(1);
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  if (!raw_chunks.empty()) {
+    packed_tokens = WY_CHUNK_SIZE * static_cast<int64_t>(raw_chunks.size());
+  }
+#endif
+  auto outputs = make_outputs_impl(q, k, v, g, beta, chunk_size, packed_tokens);
   auto& [q_out, k_out, w_out, u_out, g_out] = outputs;
 
   static const auto platform = get_platform_tiling();
-  const auto num_chunks = q.size(1) / chunk_size;
+  const auto num_chunks = packed_tokens / chunk_size;
   const size_t tiling_data_bytes = sizeof(WyLaunchTiling) + platform.cube_tiling.size();
   // The device tiling struct is rounded up to an eight-byte boundary.
   size_t tiling_bytes = (tiling_data_bytes + 7) & ~size_t{7};
@@ -118,11 +176,22 @@ Outputs prepare_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor&
 #else
   (void)chunk_rows;
 #endif
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  uint32_t raw_offset = 0;
+  if (!raw_chunks.empty()) {
+    constexpr size_t mask = WY_RAW_TABLE_ALIGNMENT - 1;
+    raw_offset = static_cast<uint32_t>((tiling_data_bytes + mask) & ~mask);
+    tiling_bytes = (raw_offset + raw_chunks.size() * sizeof(WyRawChunk) + mask) & ~mask;
+  }
+#endif
   const WyLaunchTiling launch{
-      q.size(0), q.size(1), q.size(2), v.size(2), q.size(3), v.size(3),
+      q.size(0), packed_tokens, q.size(2), v.size(2), q.size(3), v.size(3),
       chunk_size, num_chunks, v.size(2) / q.size(2), q.size(0) * v.size(2) * num_chunks,
       WY_LOCAL_WORKSPACE_BYTES, WY_PER_CORE_WORKSPACE_BYTES, platform.cores,
       0,  // HAVE_WORKSPACE passes the already-offset user workspace.
+#ifdef REPLAYSSM_WY_RAW_INPUT
+      raw_offset,
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
       row_offset,
 #endif
@@ -138,6 +207,11 @@ Outputs prepare_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor&
     for (const auto count : chunk_rows) {
       *rows++ = static_cast<uint32_t>(count);
     }
+  }
+#endif
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  if (raw_offset != 0) {
+    std::memcpy(bytes + raw_offset, raw_chunks.data(), raw_chunks.size() * sizeof(WyRawChunk));
   }
 #endif
   auto device_tiling = host_tiling.to(q.device(), /*non_blocking=*/true);
@@ -181,11 +255,25 @@ Outputs make_padded_outputs(const at::Tensor& q, const at::Tensor& k, const at::
   return make_outputs(q, k, v, g, beta, chunk_size);
 }
 #endif
+#ifdef REPLAYSSM_WY_RAW_INPUT
+Outputs prepare_raw(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                    const at::Tensor& g, const at::Tensor& beta, int64_t chunk_size, at::IntArrayRef seq_lengths) {
+  for (const auto& tensor : {q, k, v, g, beta}) {
+    TORCH_CHECK(tensor.storage_offset() % (WY_RAW_TABLE_ALIGNMENT / tensor.element_size()) == 0,
+                "raw-input WY requires 32-byte aligned input views");
+  }
+  return prepare_impl(q, k, v, g, beta, chunk_size, {}, make_raw_chunks(q, v, seq_lengths));
+}
+#endif
 }  // namespace
 
 TORCH_LIBRARY(replayssm_310p_compute_wy, m) {
   m.def("prepare(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, int chunk_size) "
         "-> (Tensor, Tensor, Tensor, Tensor, Tensor)");
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  m.def("prepare_raw(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, int chunk_size, int[] seq_lengths) "
+        "-> (Tensor, Tensor, Tensor, Tensor, Tensor)");
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
   m.def("prepare_padded(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, int chunk_size, int[] chunk_rows) "
         "-> (Tensor, Tensor, Tensor, Tensor, Tensor)");
@@ -193,12 +281,18 @@ TORCH_LIBRARY(replayssm_310p_compute_wy, m) {
 }
 TORCH_LIBRARY_IMPL(replayssm_310p_compute_wy, PrivateUse1, m) {
   m.impl("prepare", &prepare);
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  m.impl("prepare_raw", &prepare_raw);
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
   m.impl("prepare_padded", &prepare_padded);
 #endif
 }
 TORCH_LIBRARY_IMPL(replayssm_310p_compute_wy, Meta, m) {
   m.impl("prepare", &make_outputs);
+#ifdef REPLAYSSM_WY_RAW_INPUT
+  m.impl("prepare_raw", &make_raw_outputs);
+#endif
 #ifdef REPLAYSSM_WY_TRIM_PADDED_SOLVE
   m.impl("prepare_padded", &make_padded_outputs);
 #endif

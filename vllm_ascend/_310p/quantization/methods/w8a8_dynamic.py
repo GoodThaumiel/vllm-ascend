@@ -28,8 +28,10 @@ from vllm_ascend._310p.ops.prefill_gmm import (
     EXPERTS,
     GMM1_MIN_PREFILL_TOKENS,
     TOP_K,
+    decode_gmm1_enabled,
     prefill_gmm_available,
     prefill_gmm_ops,
+    small_mixed_gmm1_enabled,
     supports_device,
     supports_rows,
     supports_weights,
@@ -127,7 +129,6 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
             and layer.ascend_pertoken_scale is None
             and not layer.apply_router_weight_on_input
             and x.ndim == 2
-            and x.shape[0] >= GMM1_MIN_PREFILL_TOKENS
             and x.shape[1] == 2048
             and x.dtype == torch.float16
             and x.is_contiguous()
@@ -138,7 +139,11 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
             and topk_ids.is_contiguous()
             and supports_rows(x.shape[0] * TOP_K)
             and supports_device(x.device)
-            and target_prefill()
+            and (
+                (x.shape[0] >= GMM1_MIN_PREFILL_TOKENS and target_prefill())
+                or decode_gmm1_enabled(topk_ids)
+                or small_mixed_gmm1_enabled(topk_ids)
+            )
             and supports_weights(layer.w13_weight, layer.w13_weight_scale, k=2048, n=512)
         )
 

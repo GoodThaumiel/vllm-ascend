@@ -12,6 +12,8 @@ constexpr int32_t kPadSlot = -1;
 constexpr uint32_t kTargetRows = 64;
 constexpr uint32_t kTargetWidth = 6;
 constexpr uint32_t kTargetGroups = 4;
+constexpr uint32_t kTextMropeWidth = 64;
+constexpr uint32_t kTextMropeTile = 8;
 
 enum RequestLane : uint32_t { ContextStart, ContextEnd, Rejected, BonusId };
 enum GroupLane : uint32_t { PageSize, PageCount, NullPage };

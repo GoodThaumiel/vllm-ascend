@@ -110,6 +110,24 @@ class TestBlockTable310(TestBase):
         np.testing.assert_array_equal(block_table.slot_mapping.np[:4], expected)
         np.testing.assert_array_equal(block_table.slot_mapping.gpu[:4].cpu().numpy(), expected)
 
+    def test_resident_page_tables_only_upload_changed_groups(self):
+        groups = self._create_multi_group_block_table(1, 0, 1, block_sizes=[128, 128])
+        for table in groups.block_tables:
+            self._setup_block_table_data(table)
+
+        assert groups.commit_resident_rows(2) == 2
+        assert groups.commit_resident_rows(2) == 0
+        groups[1].append_row([29], 0)
+        assert groups.commit_resident_rows(2) == 1
+        assert groups[1].get_device_tensor()[0, 4].item() == 29
+        groups.swap_row(0, 1)
+        assert groups.commit_resident_rows(2) == 2
+        assert all(table.get_device_tensor()[0, 0].item() == 4 for table in groups.block_tables)
+
+        groups.commit_block_table(1)
+        assert groups.commit_resident_rows(2) == 2
+        assert groups.commit_resident_rows(2) == 0
+
     def test_multi_group_compute_slot_mapping_accepts_none_compressed_args(self):
         multi_group_block_table = self._create_multi_group_block_table(
             dcp_world_size=1,

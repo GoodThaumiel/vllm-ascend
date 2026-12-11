@@ -6,7 +6,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 requested_profile=${3:-baseline}
 prefill_profile=$requested_profile
 case "$requested_profile" in
-    mnbt8192-gdn-prefetch|mnbt8192-direct-qkv) prefill_profile=mnbt8192-indexed-conv ;;
+    mnbt8192-gdn-prefetch|mnbt8192-direct-qkv|mixed192-serve) prefill_profile=mnbt8192-indexed-conv ;;
 esac
 wy_flags=(-DREPLAYSSM_WY_PAIRED=ON -DREPLAYSSM_BUILD_PREFILL_CONV=ON)
 gmm_flags=()
@@ -71,10 +71,14 @@ if [[ "$prefill_profile" == mnbt8192-indexed-conv ]]; then
     wy_flags+=(-DREPLAYSSM_CONV_INDEXED_INPUT=ON)
 fi
 case "$requested_profile" in
-    mnbt8192-gdn-prefetch|mnbt8192-direct-qkv) wy_flags+=(-DREPLAYSSM_GATED_NORM_PREFETCH=ON) ;;
+    mnbt8192-gdn-prefetch|mnbt8192-direct-qkv|mixed192-serve) wy_flags+=(-DREPLAYSSM_GATED_NORM_PREFETCH=ON) ;;
 esac
-if [[ "$requested_profile" == mnbt8192-direct-qkv ]]; then
+if [[ "$requested_profile" == mnbt8192-direct-qkv || "$requested_profile" == mixed192-serve ]]; then
     wy_flags+=(-DREPLAYSSM_CONV_SPLIT_OUTPUT=ON)
+fi
+if [[ "$requested_profile" == mixed192-serve ]]; then
+    wy_flags+=(-DREPLAYSSM_WY_RAW_INPUT=ON -DREPLAYSSM_WY_RHS_PAD_FLOATS=8)
+    gmm_flags+=(-DREPLAYSSM_BUILD_GMM1_EXACT_PREQUANT=ON)
 fi
 
 cann=$(realpath "${1:-/usr/local/Ascend/cann-9.2.1}")
@@ -157,6 +161,10 @@ stage_library gmm_310p_ascendc libreplayssm_310p_prefill_gmm_torch.so libreplays
 if "$build_route"; then
     cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target prefill_310p_route_torch
     stage_library gmm_310p_ascendc libprefill_310p_route_torch.so libprefill_310p_route_kernel.so
+fi
+if [[ "$requested_profile" == mixed192-serve ]]; then
+    cmake --build "$build/gmm_310p_ascendc" --parallel "$jobs" --target replayssm_310p_gmm1_exact_torch
+    stage_library gmm_310p_ascendc libreplayssm_310p_gmm1_exact_torch.so libreplayssm_310p_gmm1_exact_kernel.so
 fi
 
 mkdir -p "$bundle/lib"

@@ -383,6 +383,8 @@ def test_dflash_device_target_inputs_require_full_ordered_resident_batch() -> No
 
     with patch("vllm_ascend._310p.model_runner_310p.is_rc_device", return_value=False):
         assert runner._select_resident_target_inputs(schedule, lengths, tables) is snapshot
+        runner.uses_mrope = True
+        assert runner._select_resident_target_inputs(schedule, lengths, tables) is snapshot
         runner.input_batch.req_ids = req_ids[::-1]
         assert runner._select_resident_target_inputs(schedule, lengths, tables) is None
         runner.input_batch.req_ids = req_ids
@@ -391,6 +393,66 @@ def test_dflash_device_target_inputs_require_full_ordered_resident_batch() -> No
         lengths[0] = 6
         slots["0"] = [0] * 5
         assert runner._select_resident_target_inputs(schedule, lengths, tables) is None
+
+
+@pytest.mark.parametrize("starts, pruning, fast", [([3, 9], False, True), ([1, 9], False, False), ([3, 9], True, False)])
+def test_dflash_mrope_positions_match_upstream(starts, pruning, fast) -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner.is_multimodal_pruning_enabled = pruning
+    req_ids = ["b", "a"]
+    runner.input_batch = SimpleNamespace(
+        req_ids=req_ids, num_computed_tokens_cpu=np.array(starts), num_prompt_tokens=np.array([3, 5])
+    )
+    runner.requests = {
+        req_id: SimpleNamespace(
+            prompt_token_ids=[0] * prompt_len,
+            prompt_embeds=None,
+            mrope_positions=torch.arange(3 * prompt_len).view(3, prompt_len),
+            mrope_position_delta=delta,
+        )
+        for req_id, prompt_len, delta in [("a", 5, -4), ("b", 3, 0)]
+    }
+    # Real rows are strided by max_num_tokens + 1. Check the live prefix
+    # and the unused graph tail.
+    cpu = torch.full((3, 17), -1, dtype=torch.int64)
+    gpu = torch.empty_like(cpu)
+    runner.mrope_positions = SimpleNamespace(cpu=cpu, gpu=gpu, np=cpu.numpy())
+    scheduler = SimpleNamespace(num_scheduled_tokens=dict.fromkeys(req_ids, 6))
+    linear = (np.asarray(starts)[:, None] + np.arange(6)).ravel()
+    runner._calc_mrope_positions(scheduler)
+    expected = cpu.clone()
+    cpu.fill_(-1)
+
+    assert runner._stage_target_mrope_positions(scheduler, linear_decode_positions=linear) is fast
+    torch.testing.assert_close(gpu, expected, rtol=0, atol=0)
+
+
+def test_uniform_dflash_metadata_reuses_resident_draft_ids() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner._dflash_target_handoff = True
+    runner._dflash_spec_indices = None
+    runner.speculative_config = SimpleNamespace(method="dflash")
+    runner.use_async_scheduling = False
+    runner.device = torch.device("cpu")
+    runner.num_spec_tokens, runner.max_num_reqs = 5, 64
+    packed = torch.arange(384, dtype=torch.int32).view(64, 6)
+    runner.input_ids = SimpleNamespace(gpu=packed.view(-1))
+    resident_drafts = packed[:, 1:].contiguous()
+    lengths = np.full(64, 5, dtype=np.int32)
+    ends = np.arange(1, 65, dtype=np.int32) * 6
+    previous = runner._calc_spec_decode_metadata(lengths, ends)
+    current = runner._calc_spec_decode_metadata(lengths, ends, resident_drafts)
+    assert current.draft_token_ids.data_ptr() == resident_drafts.data_ptr()
+    assert current.num_draft_tokens == previous.num_draft_tokens
+    for name in (
+        "draft_token_ids",
+        "cu_num_draft_tokens",
+        "cu_num_sampled_tokens",
+        "target_logits_indices",
+        "bonus_logits_indices",
+        "logits_indices",
+    ):
+        torch.testing.assert_close(getattr(previous, name), getattr(current, name), rtol=0, atol=0)
 
 
 def test_310p_runner_does_not_advertise_standardized_shared_kv_backing() -> None:

@@ -30,7 +30,12 @@ from vllm_ascend._310p.kv_cache_sharing import get_310p_dflash_private_page_byte
 from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
 from vllm_ascend._310p.ops.compute_wy import load_compute_wy_library
 from vllm_ascend._310p.ops.gdn_prefill import load_prefill_conv_library
-from vllm_ascend._310p.ops.prefill_gmm import load_prefill_gmm_library, load_prefill_route_library, supports_device
+from vllm_ascend._310p.ops.prefill_gmm import (
+    load_prefill_gmm_library,
+    load_prefill_route_library,
+    load_small_mixed_prequant_library,
+    supports_device,
+)
 from vllm_ascend._310p.ops.prefill_q_norm import (
     load_prefill_gated_norm_library,
     load_prefill_hidden_norm_library,
@@ -118,6 +123,11 @@ class NPUWorker310(NPUWorker):
         self.device = self._init_device()
         torch_npu.npu.set_compile_mode(jit_compile=False)
         if supports_device(self.device):
+            if (self.vllm_config.additional_config or {}).get("prefill_moe_exact_small_mixed", False):
+                if (library := load_small_mixed_prequant_library()) is not None:
+                    logger.info("310P exact mixed GMM1 enabled rank=%d library=%s", self.rank, library)
+                else:
+                    logger.warning("310P exact mixed GMM1 library missing; rank=%d uses native GMM1", self.rank)
             for name, load in (
                 ("AscendC compute WY", load_compute_wy_library),
                 ("tiled prefill Conv1d", load_prefill_conv_library),

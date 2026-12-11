@@ -426,12 +426,14 @@ class AscendConfig:
             "dflash_device_handoff": false,
             "dflash_target_handoff": false,
             "dflash_device_draft_ids": false,
+            "dflash_mixed_device_draft_ids": false,
             "dflash_inline_draft_slots": false,
             "dflash_fuse_sampled_prepare": false,
             "dflash_prepare_target_inputs": false,
             "dflash_sharded_target_argmax": false,
             "dflash_probe_screened_topk": false,
             "dflash_timing_trace": false,
+            "decode_probe_gmm1": false,
             "decode_probe_gmm2": false,
             "decode_probe_moe_router": false,
             "decode_probe_replayssm_cube_history": false,
@@ -441,7 +443,9 @@ class AscendConfig:
             "prefill_output_proj_split": false,
             "prefill_attn_q_norm": false,
             "prefill_moe_route_metadata": false,
+            "prefill_moe_exact_small_mixed": false,
             "prefill_gdn_flat_cat": false,
+            "prefill_wy_raw_input": false,
             "prefill_gdn_index_ops": false,
             "prefill_splitfuse_query_split": false,
             "multistream_dsv4_dsa_overlap": true,
@@ -594,12 +598,14 @@ class AscendConfig:
     dflash_device_handoff: StrictBool = False
     dflash_target_handoff: StrictBool = False
     dflash_device_draft_ids: StrictBool = False
+    dflash_mixed_device_draft_ids: StrictBool = False
     dflash_inline_draft_slots: StrictBool = False
     dflash_fuse_sampled_prepare: StrictBool = False
     dflash_prepare_target_inputs: StrictBool = False
     dflash_sharded_target_argmax: StrictBool = False
     dflash_probe_screened_topk: StrictBool = False
     dflash_timing_trace: StrictBool = False
+    decode_probe_gmm1: StrictBool = False
     decode_probe_gmm2: StrictBool = False
     decode_probe_moe_router: StrictBool = False
     decode_probe_replayssm_cube_history: StrictBool = False
@@ -610,7 +616,9 @@ class AscendConfig:
     prefill_output_proj_split: StrictBool = False
     prefill_attn_q_norm: bool = False
     prefill_moe_route_metadata: bool = False
+    prefill_moe_exact_small_mixed: StrictBool = False
     prefill_gdn_flat_cat: bool = False
+    prefill_wy_raw_input: StrictBool = False
     prefill_gdn_index_ops: bool = False
     prefill_splitfuse_query_split: bool = False
     multistream_dsv4_dsa_overlap: bool = True
