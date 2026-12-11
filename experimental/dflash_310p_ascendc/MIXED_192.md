@@ -1,12 +1,12 @@
 # 310P3 持续补入混批验证
 
-[以 `1a2f927` 为基线的增量验收与独立候选构建](mixed_192_increment/README.md)
+[以 `1a2f927` 为基线的完整服务配置](mixed_192_increment/README.md)
 
 验收同一批 192 条请求从第一条发出到最后一条完成的时长。`1a2f927` 的实测基线约为 335 s，缩短 30% 对应 234.5 s。用户采集的一次混批约 2.7 s，列出的设备任务累计 2416.746 ms。整场、单次 forward 和单算子分别报告。
 
 ## 固定服务和请求
 
-使用两张相同的 310P3、CANN 9.2.1、torch_npu 2.10.0.post7、0.30.0、MRv1，沿用原 35B-A3B W8A8 权重和匹配的 DFlash2 drafter、TP2/DTP2、K5、greedy、max-model-len 4200、MNBT 8192、max-num-seqs 64、相同的 `FULL_DECODE_ONLY` capture 档及 KV 字节预算。保留原 prefill 优化、ReplaySSM SD 独立 ring、`--enable-prefix-caching --mamba-cache-mode align` 和 `--replayssm-buffer-len 16`。记录 effective config、镜像、提交及每卡 KV blocks。Python 分派改动可复用基线的 310P 算子库。容器启动示例见[服务清单](LEVEL3_K5_SERVE.md)。
+使用两张相同的 310P3、CANN 9.2.1、torch_npu 2.10.0.post7、0.30.0、MRv1，沿用原 35B-A3B W8A8 权重和匹配的 DFlash2 drafter、TP2/DTP2、K5、greedy、max-model-len 4200、MNBT 8192、max-num-seqs 64、相同的 `FULL_DECODE_ONLY` capture 档及 KV 字节预算。保留原 prefill 优化、ReplaySSM SD 独立 ring、`--enable-prefix-caching --mamba-cache-mode align` 和 `--replayssm-buffer-len 16`。记录 effective config、镜像、提交及每卡 KV blocks。仅比较 B/C 时可复用基线库。累计服务使用对应的增量 bundle。容器启动示例见[服务清单](LEVEL3_K5_SERVE.md)。
 
 每次启动使用同一条公共前缀请求 warmup，完成后再计时。使用原始 192 条请求和相同发送顺序，保持客户端并发 64，已有请求结束即补入。平均输入约 3600，目标输出 400。若原 335 s 的客户端或 EOS 策略不同，用原客户端重跑两侧，并同时记录实际总输出 token。
 
@@ -16,7 +16,7 @@
 | B | 当前提交、A 的全部原配置，`prefill_output_proj_split=false` | `prefill_splitfuse_query_split=true` 支持已验证的 72 列混批和 906/1914 行分路；`prefill_qkvz_pad_row=true` 覆盖新增行数；`prefill_gdn_flat_cat=true` 在合格混批复用 GDN 的 CPU offsets |
 | C | B 加 `"prefill_output_proj_split": true` | 隔离输出投影收益 |
 
-把配置项合并到原有 `--additional-config`。要隔离最后新增的两项，在 `dc5c229` 和当前提交使用同一份 B 配置；用下列两个设备探针分别归因。关闭原开关还会改变旧形状的分派。比较 B/C 时其余参数相同。
+把配置项合并到原有 `--additional-config`。要隔离最后新增的两项，在 `dc5c229` 和当前提交使用同一份 B 配置；关闭原开关还会改变旧形状的分派。比较 B/C 时其余参数相同。
 
 ### 对照 1a2f927 的混批分派
 
@@ -28,35 +28,9 @@
 
 ## 精度和实际分派
 
-1. 在同一设备和输入上复核单 rank 合成对照。Attention 的 `--max-len 4608` 生成 **72 列 × 64** 的物理表，服务仍配置 4200。十层依次调用实际 target 入口，两组合成 metadata，每次 forward 重建 schedule。投影探针覆盖未启用拆分的负例。
+1. 用[服务精度对照](LEVEL3_K5_SERVE.md#2-服务启动与路径校验)运行相同 C1 和长短持续补入，对比输出、accepted count、ring 槽复用及两 rank 设备错误。保持原 KV 预算和 prefix warmup。
 
-   ```bash
-   export RESULTS=/data/dflash-mixed-192
-   mkdir -p "$RESULTS"
-   python3 -m experimental.dflash_310p_ascendc.bench_target_attention \
-     --device 0 --page 64 --max-len 4608 --mask compressed \
-     --cases mixed64_k5_7600 mixed64_k5_8192 --dispatch --dispatch-groups 2 \
-     --warmup 3 --repeats 10 --output "$RESULTS/attention.json"
-   python3 -m experimental.dflash_310p_ascendc.bench_underfilled_target_attention \
-     --device 0 --warmup 5 --repeats 10 --output "$RESULTS/underfilled-attention.json"
-   python3 -m experimental.dflash_310p_ascendc.bench_two_call_target_attention \
-     --device 0 --output "$RESULTS/two-call-attention.json"
-   VLLM_ASCEND_310P_PREFILL_LEGACY_GDN_HO=1 \
-     python3 -m experimental.chunk_gdr_310p_ascendc.bench_mixed_gdn_offsets \
-     --device 0 --cases tail prefix --layers 3 --queued-matmul 0 \
-     --wy-library vllm_ascend/_310p/_operator_libs/libreplayssm_310p_compute_wy.so \
-     --replay-library experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so \
-     --output "$RESULTS/gdn-offsets.json"
-   python3 -m experimental.qkv_matmul_310p_ascendc.probe_dispatch \
-     --device 0 --pad-row --shape 7552 7600 7616 8000 --output "$RESULTS/qkvz.json"
-   python3 -m experimental.qkv_matmul_310p_ascendc.probe_output_split \
-     --device 0 --service-dispatch --rows 7552 7600 7616 7824 7848 8000 8064 8192 \
-     --output "$RESULTS/output-split.json"
-   ```
-
-2. 先用[已有精度清单](LEVEL3_K5_SERVE.md)跑相同输入的 C1 与长短请求持续补入，比较固定 history 下首个 token/logprob 差异、KV/ring 复用、checkpoint/status 和双 rank 错误。新增投影路径只处理指定 FP16/NZ 权重和真实混批。长 prefill 的 cached prefix 对齐到 64 才启用分段。110 的 +1 偏移样本在原生路径与 CPU 参考之间已有超差，保留回退并单列该用例。
-
-3. 独立诊断运行在原有 JSON 中加 `"dflash_timing_trace": true` 并设置 `VLLM_ASCEND_310P_DFLASH_STAGE_TRACE=1024`。保存服务输出。客户端开始/结束时记录墙钟 epoch ns，并从同一轮日志截取相应区间。服务器与客户端独立时先校时，或改用同一次运行的 `--start-step`/`--stop-step`。
+2. 独立诊断运行在原有 JSON 中加 `"dflash_timing_trace": true` 并设置 `VLLM_ASCEND_310P_DFLASH_STAGE_TRACE=1024`。保存服务输出。客户端开始/结束时记录墙钟 epoch ns，并从同一轮日志截取相应区间。服务器与客户端独立时先校时，或改用同一次运行的 `--start-step`/`--stop-step`。
 
    ```bash
    python3 -m experimental.dflash_310p_ascendc.summarize_mixed_steps "$RESULTS/serve.log" \

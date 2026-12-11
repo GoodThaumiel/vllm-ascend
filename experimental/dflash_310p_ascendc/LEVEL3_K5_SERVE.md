@@ -42,16 +42,7 @@ sha256sum "$lib" "$grouped" | tee "$RESULTS/libraries.sha256"
 ldd "$lib" | tee "$RESULTS/replay.ldd"
 ```
 
-若 `build/` 是旧库，保留旧目录并链接此次验证通过的构建。首次构建见
-[K5 算子清单](../replayssm_sd_310p_ascendc/CUBE_GROUPED_REDESIGN.md#dflash-k5-容量批次复测)。
-确认 `ldd` 能找到 `libreplayssm_sd_310p_kernel.so`。沿用干净的收束镜像环境。
-若此前只测过 compact v2，用这一组确认服务要加载的变体。
-
-```bash
-python3 "$op/run.py" --library "$lib" --device 0 --stage smoke --mtp 5 --batch 2 \
-  --cores 7 --tile-v 64 --status-variant 2 --compact-variant 4 \
-  --output "$RESULTS/k5-v2-v4-smoke.json"
-```
+在服务启动前选择已验证的 ReplaySSM binding 和对应 kernel。改动后的累计服务配置见[增量服务验收](mixed_192_increment/README.md)。
 
 ## 2. 服务启动与路径校验
 
@@ -63,18 +54,31 @@ python3 "$op/run.py" --library "$lib" --device 0 --stage smoke --mtp 5 --batch 2
 run_serve() {
   local route="$1" label="$2"
   shift 2
+  local k="${DRAFT_K:-5}"
+  local replay_config='{"replayssm_sd":true}'
   local -a replay_args=() cache_args=(--no-enable-prefix-caching --mamba-cache-mode none)
   case "$route" in
     grouped) ;;
-    replay) replay_args=(--additional-config '{"replayssm_sd":true}' --replayssm-buffer-len 16) ;;
+    replay) replay_args=(--additional-config "${REPLAY_ADDITIONAL_CONFIG:-$replay_config}" --replayssm-buffer-len 16) ;;
     *) return 2 ;;
   esac
   if [[ "${PREFIX_CACHE:-0}" == 1 ]]; then
     cache_args=(--enable-prefix-caching --mamba-cache-mode align --enable-prompt-tokens-details)
   fi
   local spec comp
-  spec=$(python3 -c 'import json,sys; print(json.dumps(dict(method="dflash", model=sys.argv[1], num_speculative_tokens=5, draft_tensor_parallel_size=2, draft_sample_method="greedy")))' "$DRAFT") || return
-  comp=$(python3 -c 'import json,sys; sizes=[6*n for n in (*range(1,11),16,24,32,40,48,52,64,72,80,88,96) if n<=int(sys.argv[1])]; print(json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=sizes)))' "${MAX_SEQS:-96}") || return
+  spec=$(python3 -c 'import json,sys; k=int(sys.argv[2]); assert 1 <= k <= 7; print(json.dumps(dict(method="dflash", model=sys.argv[1], num_speculative_tokens=k, draft_tensor_parallel_size=2, draft_sample_method="greedy")))' "$DRAFT" "$k") || return
+  comp=$(python3 - "${MAX_SEQS:-96}" "$k" "${CAPTURE_REQUESTS:-1,2,3,4,5,6,7,8,9,10,16,24,32,40,48,52,64,72,80,88,96}" <<'PY'
+import json
+import sys
+
+max_seqs, k = map(int, sys.argv[1:3])
+batches = sorted({int(batch) for batch in sys.argv[3].split(",")})
+sizes = [(k + 1) * batch for batch in batches if 0 < batch <= max_seqs]
+if not sizes:
+    raise SystemExit("CAPTURE_REQUESTS produced no capture sizes")
+print(json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=sizes)))
+PY
+  ) || return
   VLLM_ASCEND_REPLAYSSM_MEMORY_PROBE=1 \
   VLLM_ASCEND_310P_DFLASH_STAGE_TRACE="${TRACE_STEPS:-0}" \
   vllm serve "$TARGET" --host 0.0.0.0 --port 18083 --served-model-name dflash310 \
@@ -193,3 +197,53 @@ python3 scripts/replayssm/validate_sd_serve.py --model dflash310 \
 4. **容量** 通过以上检查后，按 §3 同预算比较 grouped+align 和 Replay+align。
    每轮从干净缓存开始，等待一次同样的公共前缀预热完成，之后才计时。记录实际
    cached tokens、有效并发、TTFT、TPOT 和吞吐。
+
+## 5. 192 请求持续补入的配置对照
+
+用 `1a2f927`、同一对卡、同一套 TP2 W8A8 target 和 **实际在用的 DFlash2**
+checkpoint。沿用 §2 函数，先验证 K5 的 MNBT 选择，再单独比较 K7。
+每组输入约 3.6k token、强制输出 400 token，固定 C64、192 条请求的顺序和 KV
+预算。每次重启后用同一公共前缀预热一次。记录命中的 prompt token 数，
+并用同一次压测的实际 running 峰值区分图宽变化和容量变化。
+
+| 组 | K | MNBT | B64 capture token 数 | 用途 |
+| --- | ---: | ---: | ---: | --- |
+| A | 5 | 8192 | 384 | 当前基线 |
+| B | 5 | 6144 | 384 | 测短 chunk 对 TTFT、混批 ITL 和整场吞吐的影响 |
+| C | 7 | 8192 | 512 | 测增加两个候选是否抵消 verify、draft 和 compact 的额外成本 |
+
+为三组共用一组请求数档位。脚本按 `(K+1) × 请求数` 生成 token 档。
+准备 `$RESULTS/additional-config.json`，内容为当前服务完整的
+`additional_config` 对象，含 `"replayssm_sd": true`。保留已有 prefill 和
+稳态开关，性能测量关掉 `dflash_timing_trace`。固定预算用当前服务的
+`--kv-cache-memory-bytes` 原值。以下三条启动命令分别执行。
+
+```bash
+export PREFIX_CACHE=1 MAX_SEQS=64 MAX_LEN=4200 TRACE_STEPS=0
+export CAPTURE_REQUESTS=1,2,3,4,8,12,16,32,48,54,64
+export REPLAY_ADDITIONAL_CONFIG="$(cat "$RESULTS/additional-config.json")"
+# KV_CACHE_BYTES 在当前服务的启动配置中取值。
+: "${KV_CACHE_BYTES:?set the current per-rank KV cache budget in bytes}"
+
+DRAFT_K=5 MNBT=8192 run_serve replay mix-A --kv-cache-memory-bytes "$KV_CACHE_BYTES"
+# DRAFT_K=5 MNBT=6144 run_serve replay mix-B --kv-cache-memory-bytes "$KV_CACHE_BYTES"
+# DRAFT_K=7 MNBT=8192 run_serve replay mix-C --kv-cache-memory-bytes "$KV_CACHE_BYTES"
+```
+
+K7 先跑小批精度和双图 smoke，再跑 C64。检查 drafter 配置允许 K7，
+以及 Replay 启动日志显示 `logical_width=8 physical_width=8`、
+`verify=2/tile64 compact=2/tile32 cores=7`。K5 为六位置的 compact v4，
+稳态 B64 另外可用 candidate-pairs verify 等专项优化。K7 的 cursor
+在每次正数提交后都会达到 flush 条件，需同时记录两档的实际 flush 行数
+和 compact 时间。
+
+性能轮按 §3 送同一份 `prompts.jsonl`，只跑 `c=64`，每组使用独立
+结果文件名。记录整场时间、输出 tokens/s、TTFT/TPOT/ITL 分位数、实际
+running/waiting、抢占、接受长度、per-position 接受率和两 rank 的 FULL
+覆盖率。用一条短诊断轮取两张卡同一批的 query/context 长度和 device
+时间线，对齐 target 混批、draft、采样和下一轮 target 起点。
+
+K5 平均每轮确认 3.9 token、完整一轮约 430 ms 时，稳态比较用
+`T7 / MAL7 < 430 ms / 3.9`。例如 K7 整轮若为 500 ms，平均确认长度
+需超过 4.53 token，等价于七个位置的平均接受率超过 50.5%。
+最终按 192 请求的整场时间和 TTFT/ITL 选配置。

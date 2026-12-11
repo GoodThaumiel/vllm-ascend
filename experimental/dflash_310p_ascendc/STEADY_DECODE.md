@@ -7,45 +7,7 @@ B64 对应捕获档 384 tokens，Top-8 MoE 路由扩展到 3072 行。
 
 ## TP2 服务复测
 
-保留上一轮的 35B-A3B W8A8、DFlash2 权重、KV 预算和 prefill 配置。
-用 CANN 9.2.1 在容器中重编本轮修改过的两个库。GMM2 复用原镜像
-已安装的 310P GMM bundle。
-
-```bash
-(
-set -e
-cann=/usr/local/Ascend/cann-9.2.1
-set +o pipefail
-source "$cann/set_env.sh"
-set -o pipefail
-for op in dflash_310p_ascendc replayssm_sd_310p_ascendc; do
-  cmake -S "experimental/$op" -B "experimental/$op/build" \
-    -DCMAKE_BUILD_TYPE=Release -DSOC_VERSION=Ascend310P3 \
-    -DASCEND_CANN_PACKAGE_PATH="$cann" \
-    -DPython3_EXECUTABLE="$(command -v python3)"
-  cmake --build "experimental/$op/build" --parallel 1
-done
-
-dflash_build=experimental/dflash_310p_ascendc/build
-bundle=vllm_ascend/_310p/_operator_libs
-mkdir -p "$bundle/lib"
-kernel="$dflash_build/lib/libdflash_310p_kernel.so"
-if [[ ! -f "$kernel" ]]; then
-  kernel="$dflash_build/libdflash_310p_kernel.so"
-fi
-install -m 755 "$dflash_build/libdflash_310p_torch.so" "$bundle/"
-install -m 755 "$kernel" "$bundle/lib/"
-python3 - <<'PY'
-import torch
-import torch_npu
-
-torch.ops.load_library("vllm_ascend/_310p/_operator_libs/libdflash_310p_torch.so")
-torch.ops.load_library("experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so")
-assert hasattr(torch.ops.dflash_310p, "prepare_target_")
-assert hasattr(torch.ops.replayssm_sd_310p, "verify_")
-PY
-)
-```
+使用同一套权重、预算和 prefix warmup。新库部署及 FULL B64 与混批累计配置见[增量服务验收](mixed_192_increment/README.md)。本页后面的算子命令属于实验记录。
 
 `--compilation-config` 保留 `FULL_DECODE_ONLY` 并包含 384。各组分别
 重启，保持 prefix 热身和请求输入相同。以下开关合并到原有
@@ -214,10 +176,26 @@ header 上传加 kernel。两侧都从已提交页表和设备驻留候选开始
 页表提交、请求调度及其余模型元数据继续沿用框架。
 诊断日志用 `target_input_device_prepare` 核对命中。
 
+对于启用 MRoPE 的 Target，三轴旋转位置仍由框架按请求计算，
+设备输入准备单独更新 KV 所需的一维位置。日志命中项带
+`mrope=True`。同形状驻留候选可直接供拒绝采样 metadata 使用。
+页表值在稳态未变时留在设备，变化的组继续上传。
+`target_resident_page_tables` 记录该轮上传的组数。
+
+同序 B64/K5 的 FULL 回放中，所有位置都进入 completion 后，
+MRoPE 三轴相同。FP16 rotary dim 64 时，新版 DFlash 库用一次
+对齐 AscendC 查表写入原 cos/sin 缓冲区。诊断日志
+`target_mrope_enqueued` 中的 `device_kernel=True` 表示命中。
+旧库、捕获、prefill 和混合坐标继续使用通用实现。
+
 ```bash
 python3 -m experimental.dflash_310p_ascendc.bench_graph_gaps \
   --suite target_input --batch 64 --k 5 --repeats 25 \
   --library "$DFLASH_LIB" --output /tmp/dflash-target-input-b64-k5.json
+
+python3 -m experimental.dflash_310p_ascendc.bench_graph_gaps \
+  --suite target_mrope --batch 64 --k 5 --graph --repeats 50 \
+  --library "$DFLASH_LIB" --output /tmp/dflash-target-mrope-b64-k5.json
 ```
 
 配置诊断加 `"dflash_timing_trace":true` 和
@@ -228,8 +206,10 @@ trace 一起存在，正式 A/B 关闭 trace，比较 TTFT、TPOT 和输出吞�
 
 用同一次服务运行的合并日志做 TP2 对照。匹配条件为同一步号、
 相同的前一轮 Draft 和下一轮 Target 形状，且两侧都走 FULL。
-汇总分别报告 Draft 提交到下一轮输入准备、输入准备到 Target 提交、
-以及两个 rank 的提交偏差。日志里的 `epoch_ns` 用于在导出的
+汇总报告 Draft 提交到 worker 回包、回包到下一轮输入准备和输入准备
+到 Target 提交，也记录 bookkeeping 与 MRoPE 提交耗时，以及两个
+rank 的提交偏差。回包到输入准备可包括 IPC、scheduler 和 worker
+状态更新。日志里的 `epoch_ns` 用于在导出的
 msprof 时间轴附近找对应任务。它记录的是 host 提交时点。
 
 ```bash
