@@ -187,19 +187,25 @@
 # ** 6. File: platform/patch_engram_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.engram.EngramConfig.verify_parallel_config`
+#   2. `vllm.config.engram._NGRAM_LAYER_FIELDS`
 #    Why:
 #       Upstream requires dp_shared_memory to run with DP > 1; Ascend Engram
 #       also supports host table sharing across PCP replicas (DP x PCP groups),
-#       which upstream validation rejects.
+#       which upstream validation rejects. In addition, vLLM releases prior to
+#       PR #71659 do not register `Qwen4MoeForConditionalGeneration` under
+#       `ple_layer_ids`, causing PLE offload validation to reject Qwen4 MoE.
 #    How:
 #       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
-#       the elastic-EP restrictions. Skip this patch when vLLM does not provide
-#       EngramConfig.
+#       the elastic-EP restrictions. Register `Qwen4MoeForConditionalGeneration`
+#       -> `"ple_layer_ids"` via `setdefault` in `_NGRAM_LAYER_FIELDS` when
+#       absent. Skip this patch when vLLM does not provide EngramConfig.
 #    Related PR (if no, explain why):
-#       No, Ascend-specific PCP topology support.
+#       https://github.com/vllm-project/vllm/pull/71659 (Qwen4 MoE PLE entry);
+#       Ascend-specific PCP topology support has no upstream PR.
 #    Future Plan:
-#       Remove this patch once upstream natively supports Engram PCP, including
-#       DP x PCP groups and parallel validation.
+#       Remove the Qwen4 MoE registration once all supported vLLM versions
+#       include PR #71659, and remove the parallel override once upstream
+#       natively supports Engram PCP, including DP x PCP groups.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1444,4 +1450,30 @@
 #       for regular and online-quantized loading, migrate parameter producers
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
+# ** File: platform/patch_qwen4_frontend.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.tokenizers.registry.TokenizerRegistry` (`"qwen4"`)
+#   2. `vllm.renderers.registry.RENDERER_REGISTRY` (`"qwen4"`)
+#   3. `vllm.reasoning.ReasoningParserManager` (`"qwen4"`)
+#   4. `vllm.tool_parsers.ToolParserManager` (`"qwen4"`)
+#   5. `vllm.config.model.ModelConfig.__post_init__`
+#    Why:
+#       Qwen4 MoE (`Qwen4MoeForConditionalGeneration`) uses native segment-based
+#       chat encoding without a Jinja template and requires Qwen4-specific
+#       thinking-control, control-token tool-call, and special-token spacing
+#       rules in the reasoning/tool parser. The paired vLLM release and main
+#       revisions do not yet include upstream PR #71659.
+#    How:
+#       Lazily register `"qwen4"` in the tokenizer, renderer, reasoning-parser,
+#       and tool-parser registries only when not already registered upstream,
+#       backed by `platform/_qwen4_frontend.py` (`Qwen4Renderer`, `Qwen4Parser`,
+#       `Qwen4ParserReasoningAdapter`, `Qwen4EngineToolParser`). Wrap
+#       `ModelConfig.__post_init__` to default `tokenizer_mode="auto"` to
+#       `"qwen4"` for `Qwen4MoeForConditionalGeneration` while preserving
+#       explicit user overrides and upstream behavior.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       Remove this patch and `platform/_qwen4_frontend.py` once both the pinned
+#       vLLM release and verified-main revisions include upstream PR #71659.
 #
