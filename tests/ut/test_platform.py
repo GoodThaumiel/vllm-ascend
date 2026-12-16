@@ -501,7 +501,8 @@ def test_visible_device_id_to_physical_device_id():
         CUDAGraphMode.NONE,
     ],
 )
-def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
+@pytest.mark.parametrize("architecture", [None, "Qwen4MoeForConditionalGeneration"])
+def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode, architecture):
     compilation_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode=mode,
@@ -511,7 +512,7 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     config = SimpleNamespace(
         compilation_config=compilation_config,
         additional_config={"ascend_compilation_config": {}},
-        model_config=SimpleNamespace(enforce_eager=False),
+        model_config=SimpleNamespace(enforce_eager=False, architecture=architecture),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             data_parallel_size=1,
@@ -528,6 +529,12 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
     assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
+    for op in (
+        "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+        "vllm::qwen_gdn_attention_core_norm_with_output",
+    ):
+        assert compilation_config.splitting_ops.count(op) == (expected_count if architecture else 0)
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

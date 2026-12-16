@@ -1796,6 +1796,20 @@ def _setup_compile_backend(
             all2all_backend=vllm_config.parallel_config.all2all_backend,
             data_parallel_size=vllm_config.parallel_config.data_parallel_size,
         )
+        # Ascend's fused GDN wrappers select prefill/decode from the current
+        # attention metadata. Keep that decision outside replayed Qwen4 pieces.
+        if getattr(vllm_config.model_config, "architecture", None) in (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+        ):
+            for op in (
+                "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+                "vllm::qwen_gdn_attention_core_norm_with_output",
+            ):
+                if op not in compilation_config.splitting_ops:
+                    compilation_config.splitting_ops.append(op)
         # NOTE: Theoretically, we should also add this in the attention ops; the
         # class attribute may still hold the pre-modification value after spawn.
         compilation_config.splitting_ops.extend(
