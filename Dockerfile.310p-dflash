@@ -22,3 +22,10 @@ RUN if [ "${PREFILL_OP_PROFILE}" != baseline ]; then \
       bash scripts/build_310p_dflash_ops.sh "${CANN_HOME}" "${OP_BUILD_JOBS}" "${PREFILL_OP_PROFILE}" prefill; \
     fi
 LABEL io.vllm-ascend.310p.prefill-profile="${PREFILL_OP_PROFILE}"
+
+# Keep the Qwen3.6 image unchanged unless the Qwen4 text adapter is requested.
+ARG BUILD_QWEN4_310P=0
+COPY experimental/qwen4_310p/ experimental/qwen4_310p/
+RUN if [ "${BUILD_QWEN4_310P}" = 1 ]; then \
+      bash experimental/qwen4_310p/build.sh "${CANN_HOME}" "${OP_BUILD_JOBS}"; \
+    fi

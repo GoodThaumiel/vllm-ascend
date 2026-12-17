@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+# Pure CPU contracts, independent of the optional 310P extension and vLLM install.
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_ascend/_310p/ops"), *sys.path]):
+    from qwen4_index import additive_mask, compress, decode_index, rotate, select_blocks
+    from qwen4_state import RequestSlots, Row, Step, ngram_ids
+    from qwen4_weights import quantize_fused_experts, quantize_rows
+
+
+def batch(ids, tokens, past):
+    return SimpleNamespace(
+        req_ids=ids, token_ids_cpu_tensor=torch.tensor(tokens, dtype=torch.int32), num_computed_tokens_cpu=past
+    )
+
+
+class TestQuantizedView(unittest.TestCase):
+    def test_before_tp_split(self):
+        source = torch.tensor([[0.0, 0.0, 0.0, 0.0], [-127.0, 32.0, 0.0, 16.0], [63.5, 0.0, 1.0, -2.0]])
+        w, scale, offset = quantize_rows(source)
+        self.assertEqual(w.dtype, torch.int8)
+        self.assertEqual(scale.dtype, torch.float32)
+        self.assertEqual(offset.count_nonzero(), 0)
+        self.assertTrue(torch.equal(scale.flatten(), torch.tensor([1.0, 1.0, 0.5])))
+        for i in (0, 2):
+            torch.testing.assert_close(w[:, i : i + 2] * scale, source[:, i : i + 2])
+
+    def test_fused_to_modelslim(self):
+        name = "model.language_model.layers.0.mlp.experts"
+        source = torch.arange(2 * 4 * 3).reshape(2, 4, 3).bfloat16()
+        down = torch.arange(2 * 3 * 2).reshape(2, 3, 2).bfloat16()
+        data = dict(
+            quantize_fused_experts(
+                [
+                    ("mtp.test", down),
+                    ("embed.weight", source),
+                    (name + ".gate_up_proj", source),
+                    (name + ".down_proj", down),
+                ]
+            )
+        )
+        self.assertEqual(len(data), 19)
+        self.assertIs(data["embed.weight"], source)
+        for i in range(2):
+            for part, expected in [("gate_proj", source[i, :2]), ("up_proj", source[i, 2:]), ("down_proj", down[i])]:
+                stem = f"{name}.{i}.{part}"
+                decoded = data[stem + ".weight"] * data[stem + ".weight_scale"]
+                self.assertTrue(torch.all((decoded - expected.float()).abs() <= data[stem + ".weight_scale"] * 0.501))
+
+
+class TestSlots(unittest.TestCase):
+    def test_reorder_chunk_and_reuse(self):
+        state = RequestSlots(2, 99)
+        a = [10, 11, 12, 13]
+        b = [20, 21, 22, 23]
+        first = state.prepare(batch(["a", "b"], [a, b], [0, 0]), [2, 1])
+        self.assertEqual(first.ids.tolist(), [10, 11, 20])
+        second = state.prepare(batch(["b", "a"], [b, a], [1, 2]), [2, 1])
+        self.assertEqual(second.rows, (Row(0, 2, 1, 1), Row(2, 3, 2, 0)))
+        self.assertEqual(second.history.tolist(), [[99, 20], [10, 11]])
+        state.release(["a", "gone"])
+        third = state.prepare(batch(["c"], [a], [0]), [1])
+        self.assertEqual(third.rows, (Row(0, 1, 0, 0),))
+        self.assertEqual(third.history.tolist(), [[99, 99]])
+        with self.assertRaises(RuntimeError):
+            state.prepare(batch(["b"], [b], [2]), [1])
+        state.release(["b"])
+        with self.assertRaises(RuntimeError):
+            state.prepare(batch(["b"], [b], [3]), [1])
+
+    def test_hash_matches_scalar(self):
+        eos = 99
+        state = RequestSlots(2, eos)
+        a = [31, eos, 33, 34, 35]
+        b = [1, 2, 3, 4, 5]
+        state.prepare(batch(["a", "b"], [a, b], [0, 0]), [1, 3])
+        step = state.prepare(batch(["b", "a"], [b, a], [3, 1]), [2, 4])
+        sizes = torch.arange(23, 39)
+        offsets = sizes.cumsum(0) - sizes
+        got = ngram_ids(step, eos, torch.tensor([13, 17, 19]), sizes, offsets)
+        for i, (x, y, z) in enumerate([(4, 3, 2), (5, 4, 3), (99, 31, 99), (33, 99, 99), (34, 33, 99), (35, 34, 33)]):
+            pair = 13 * x ^ 17 * y
+            truth = torch.tensor([pair] * 8 + [pair ^ 19 * z] * 8) % sizes + offsets
+            self.assertTrue(torch.equal(got[i], truth))
+
+    def test_dummy(self):
+        step = Step.profile(3, 99)
+        self.assertTrue(step.dummy)
+        self.assertEqual(step.offsets.tolist(), [0, 3])
+
+
+class TestQSA(unittest.TestCase):
+    def test_compression(self):
+        raw = torch.randn(2211, 128)
+        tail = torch.full((3, 128), float("nan"))
+        past = 0
+        chunks = []
+        for n in [1, 1, 1, 2, 508, 1537, 3, 158]:
+            result = compress(Row(0, n, past, 0), raw[past : past + n], tail)
+            if result is not None:
+                chunks.append(result)
+            past += n
+        self.assertEqual(past, len(raw))
+        torch.testing.assert_close(torch.cat(chunks), raw[:-3].reshape(-1, 4, 128).mean(1))
+        torch.testing.assert_close(tail, raw[-3:])
+
+    def test_reordered_decode(self):
+        cache = torch.cat((torch.ones(4224, 32), torch.zeros(4224, 32)), 1)
+        keys = torch.arange(1056).float().view(1, -1, 1).expand(7, -1, 128).clone()
+        tail = torch.zeros(7, 3, 128)
+        for delta in range(8):
+            rows = tuple(
+                Row(i, i + 1, pos + delta, slot)
+                for i, (slot, pos) in enumerate([(2, 2051), (5, 3800), (0, 10), (4, 2047)])
+            )
+            x = torch.ones(len(rows), 640)
+            x[:, 512:] = delta + 10000
+            actual = decode_index(x, rows, keys, tail, cache, lambda y: y, lambda y: y)
+            self.assertIsNotNone(actual)
+            mask = additive_mask(*actual, 4224, "cpu")
+            for i, row in enumerate(rows):
+                groups = (row.past + 1) // 4
+                if row.past % 4 == 3:
+                    if delta >= 3:
+                        self.assertEqual(float(keys[row.slot, groups - 1, 0]), delta + 10000 - 1.5)
+                else:
+                    self.assertEqual(float(tail[row.slot, row.past % 4, 0]), delta + 10000)
+                expected = torch.full((4224,), -10000, dtype=torch.float16)
+                expected[groups * 4 : row.past + 1] = 0
+                keep = keys[row.slot, :groups, 0].topk(min(groups, 512)).indices
+                expected.view(-1, 4)[keep] = 0
+                self.assertTrue(torch.equal(mask[i], expected))
+
+    def test_partial_rope(self):
+        x = torch.randn(19, 4, 128)
+        theta = torch.randn(19, 32)
+        actual = rotate(x, torch.cat((theta.cos(), theta.sin()), 1))
+        complex_x = torch.complex(x[:, :, :32], x[:, :, 32:64])
+        rotated = complex_x * torch.exp(1j * theta[:, None])
+        torch.testing.assert_close(actual, torch.cat((rotated.real, rotated.imag, x[:, :, 64:]), 2))
+
+    def test_topk_and_causal_tail(self):
+        # Strictly increasing scores ensure the first complete block drops at length 2052.
+        keys = torch.arange(530).float().view(-1, 1).expand(-1, 128)
+        q = torch.ones(7, 4, 128)
+        q[:, 2:].neg_()
+        selected = select_blocks(q, keys, 2051)
+        rows = [Row(0, 2, 2, 1), Row(2, 12, 2048, 0)]
+        mask = additive_mask(rows, [None, selected], 2112, "cpu")
+        for i, length in enumerate([3, 4] + list(range(2049, 2059))):
+            start = max(length // 4 - 512, 0) * 4
+            expected = torch.full((2112,), -10000, dtype=torch.half)
+            expected[start:length] = 0
+            self.assertTrue(torch.equal(mask[i], expected))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import os
 
 import vllm_ascend.patch.platform.patch_deepseek_v4_vision  # noqa
@@ -130,3 +131,10 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    Future Plan:
 #       Remove this patch when upstream supports per-group or backend-defined
 #       prefill boundaries.
+
+# v0.30 ships Qwen4Exp but does not recognize the release checkpoint name.
+if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
+    from vllm_ascend.device.device_config import is_310p
+
+    if is_310p() and importlib.util.find_spec("vllm.models.qwen4_exp") is not None:
+        import vllm_ascend.patch.platform.patch_qwen4_310p  # noqa: F401

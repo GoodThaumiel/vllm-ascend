@@ -2,6 +2,14 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    from vllm_ascend.device.device_config import is_310p
+
+    if is_310p():
+        ModelRegistry.register_model(
+            "Qwen4MoeForConditionalGeneration",
+            "vllm_ascend.patch.worker.patch_qwen4_310p:Qwen4ExpForConditionalGeneration",
+        )
+
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration",
         "vllm_ascend.models.gemma4_mm:AscendGemma4ForConditionalGeneration",

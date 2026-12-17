@@ -434,6 +434,10 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
         Raises:
             NotImplementedError: If the attention state is not supported on 310P.
         """
+        if getattr(self, "qwen4_selection", None) is not None:
+            from vllm_ascend._310p.ops.qwen4_qsa import sparse_splitfuse
+
+            return sparse_splitfuse(self, query, attn_metadata, output)
         state = attn_metadata.attn_state
         # Condition for PrefillNoCache: No previous tokens have been processed yet
         if state == AscendAttentionState.PrefillNoCache:

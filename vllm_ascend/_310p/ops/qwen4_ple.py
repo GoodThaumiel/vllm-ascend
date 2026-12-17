@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Text-only Engram on 310P. Only the requested embedding rows travel to HBM."""
+
+import math
+
+import torch
+from torch import nn
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.forward_context import get_forward_context
+from vllm.models.qwen4_exp.amd import ple_layer
+from vllm.models.qwen4_exp.common.ple import copy_ple_embedding_shard_
+
+from .qwen4_state import ngram_ids
+
+
+class HostTable(nn.Module):
+    """Contiguous vocabulary shards, independent of the checkpoint file boundaries."""
+
+    def __init__(self, num_embeddings, embedding_dim, *, padding_size, prefix):
+        super().__init__()
+        tp = get_tensor_model_parallel_world_size()
+        if num_embeddings % tp:
+            raise ValueError("Qwen4 PLE vocabulary must be divisible by TP")
+        self.org_vocab_size = num_embeddings
+        self.embedding_dim = embedding_dim
+        rows = num_embeddings // tp
+        self.start = get_tensor_model_parallel_rank() * rows
+        self.end = self.start + rows
+        self.weight = nn.Parameter(torch.empty(rows, embedding_dim, dtype=torch.float16, device="cpu"), False)
+        self.weight.weight_loader = self.weight_loader
+
+    def weight_loader(self, param, weight, *, checkpoint_start=0):
+        copy_ple_embedding_shard_(
+            param.data, weight, checkpoint_start=checkpoint_start, tp_start=self.start, tp_end=self.end
+        )
+
+    def forward(self, indices, device):
+        indices = indices.flatten()
+        valid = (indices >= self.start) & (indices < self.end)
+        local = (indices - self.start).masked_fill_(~valid, 0)
+        data = self.weight.index_select(0, local).masked_fill_(~valid[:, None], 0)
+        return tensor_model_parallel_all_reduce(data.to(device))
+
+
+class NGramEmbedding310(ple_layer.Qwen4ExpNGramEmbedding):
+    def __init__(self, *args, **kwargs):
+        # Retain 0.30's hash constants and 128-way checkpoint loader.
+        with torch.device("cpu"):
+            super().__init__(*args, **kwargs)
+        if self.ngram_size != 3 or self.heads_per_ngram != 8:
+            raise ValueError("Only Qwen4 2/3-gram with eight heads per order is supported")
+
+    def forward(self, input_ids, query_start_loc, ngram_context):
+        step = get_forward_context().qwen4_step
+        indices = ngram_ids(
+            step, self.eos_token_id, self.layer_multipliers, self.ngram_heads_vocab_sizes, self.ngram_heads_offsets
+        )
+        result = self.ngram_embedding(indices, input_ids.device).view(-1, self.embedding_dim)
+        if input_ids.numel() > result.size(0):
+            result = torch.nn.functional.pad(result, (0, 0, 0, input_ids.numel() - result.size(0)))
+        return result
+
+
+class PLE310(ple_layer.Qwen4ExpPLELayer):
+    def __init__(self, config, vllm_config, **kwargs):
+        super().__init__(config, vllm_config, **kwargs)
+        # ShortConv is not a GDN cache group. The runner owns its lifetime
+        # through RequestSlots. Never ask the GPU Triton backend for metadata.
+        del vllm_config.compilation_config.static_forward_context[self.prefix]
+        if self.conv_state_len != 9 or self.conv_kernel_size != 4:
+            raise ValueError("Unsupported PLE convolution geometry")
+        self.register_buffer(
+            "history",
+            torch.empty(vllm_config.scheduler_config.max_num_seqs, 9, self.hc_hidden_size, dtype=torch.float16),
+            persistent=False,
+        )
+
+    def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
+        step = get_forward_context().qwen4_step
+        embedded = self.ple_embedding(input_ids, query_start_loc, ngram_context)
+        key, _ = self.key_proj(embedded)
+        value, _ = self.value_proj(embedded)
+        q = self.norm_query(hidden_states)
+        k = self.norm_key(key)
+        dot = (k.float() * q.float()).view(-1, 4, 2048).sum(-1, keepdim=True) / math.sqrt(2048)
+        gate = torch.sigmoid(dot.sign() * dot.abs().clamp_min(1e-6).sqrt())
+        gated = (gate * value.float().unsqueeze(1)).flatten(1).half()
+        normalized = self.norm_conv(gated)
+        taps = self.conv1d.weight.view(8192, 4).t().contiguous()
+        out = torch.empty_like(normalized)
+        count = len(step.rows)
+        if count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows):
+            slots = torch.tensor([r.slot for r in step.rows], dtype=torch.long, device="cpu").to(out.device)
+            previous = self.history.index_select(0, slots)
+            windows = torch.cat((previous, normalized[:count, None]), dim=1)
+            out[:count] = torch.ops.qwen4_310p.ple_conv(windows.flatten(0, 1), taps, True)
+            self.history.index_copy_(0, slots, windows[:, 1:].contiguous())
+            out[count:].zero_()
+            return gated + out
+        for row in step.rows:
+            history = self.history[row.slot]
+            previous = history if row.past else torch.zeros_like(history)
+            inputs = torch.cat((previous, normalized[row.start : row.end]))
+            out[row.start : row.end] = torch.ops.qwen4_310p.ple_conv(inputs, taps)
+            if not step.dummy:
+                history.copy_(inputs[-9:])
+        out[step.rows[-1].end :].zero_()
+        return gated + out

@@ -76,11 +76,19 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
     model_config = vllm_config.model_config
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
 
+    from vllm_ascend.device.device_config import is_310p
+
     if model_config.use_mla:
         rope_dim = model_config.hf_text_config.qk_rope_head_dim
         _cos_mla = torch.ones(max_num_batched_tokens, 1, 1, rope_dim, dtype=dtype, device=device)
         _sin_mla = torch.zeros(max_num_batched_tokens, 1, 1, rope_dim, dtype=dtype, device=device)
-    elif not is_vl_model(vllm_config) and has_rope(vllm_config):
+    elif (
+        not is_vl_model(vllm_config)
+        # Qwen4-310P keeps a vision subconfig even in language-only mode.
+        # The 0.30 text adapter removes MRoPE and needs standard RoPE slices.
+        or is_310p() and getattr(model_config, "architecture", None) == "Qwen4MoeForConditionalGeneration"
+        and not model_config.uses_mrope
+    ) and has_rope(vllm_config):
         rope_dim = model_config.get_head_size()
         # For models using partial rope like Qwen3-Next.
         if hasattr(model_config.hf_text_config, "partial_rotary_factor"):

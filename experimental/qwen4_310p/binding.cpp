@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ATen/ops/empty.h>
+#include <acl/acl.h>
+#include <torch/library.h>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+#include <algorithm>
+#include <cmath>
+#include "aclrtlaunch_q4_310p_combine_norm.h"
+#include "aclrtlaunch_q4_310p_gate_mix.h"
+#include "aclrtlaunch_q4_310p_hc_silu.h"
+#include "aclrtlaunch_q4_310p_ple_conv.h"
+
+namespace {
+void Check(const at::Tensor& x, const at::Tensor& t, int64_t cols)
+{
+    TORCH_CHECK(t.device() == x.device() && t.is_privateuseone() && t.dim() == 2 &&
+                t.size(0) == x.size(0) && t.size(0) > 0 && t.size(0) <= (1 << 18) &&
+                t.size(1) == cols && t.scalar_type() == at::kHalf && t.is_contiguous() &&
+                t.storage_offset() % 16 == 0, "expected aligned 310P FP16 [T, ", cols, "]");
+}
+
+at::Tensor HcSilu(const at::Tensor& x)
+{
+    Check(x, x, 272);
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto out = at::empty({x.size(0), 256}, x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_hc_silu(
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), out.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "HC SiLU launch failed: ", status);
+    return out;
+}
+
+at::Tensor GateMix(const at::Tensor& x, const at::Tensor& gate, int64_t width)
+{
+    Check(x, x, 8192);
+    Check(x, gate, 8192);
+    TORCH_CHECK(width == 256 || width == 512 || width == 2048, "invalid gate stripe");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto out = at::empty({x.size(0), 2048}, x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const uint32_t blocks = std::min<int64_t>(8, x.size(0) * (2048 / width));
+    const auto status = aclrtlaunch_q4_310p_gate_mix(
+        blocks, stream, x.data_ptr(), gate.data_ptr(), out.data_ptr(), x.size(0), width);
+    TORCH_CHECK(status == ACL_SUCCESS, "gate_mix launch failed: ", status);
+    return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> CombineNorm(
+    const at::Tensor& x, const at::Tensor& block, const at::Tensor& inj,
+    const at::Tensor& gamma, double epsilon)
+{
+    Check(x, x, 8192);
+    Check(x, block, 2048);
+    TORCH_CHECK(inj.device() == x.device() && inj.scalar_type() == at::kHalf &&
+                inj.dim() == 2 && inj.size(0) == x.size(0) && inj.size(1) == 4 &&
+                inj.stride(0) == 272 && inj.stride(1) == 1 && inj.storage_offset() % 16 == 0 &&
+                inj.storage().nbytes() / 2 >= static_cast<size_t>(
+                    inj.storage_offset() + (x.size(0) - 1) * 272 + 16),
+                "expected injection view of padded [T,272] projection");
+    TORCH_CHECK(gamma.device() == x.device() && gamma.scalar_type() == at::kHalf &&
+                gamma.is_contiguous() && gamma.storage_offset() % 16 == 0 && gamma.numel() == 8192 &&
+                std::isfinite(epsilon) && epsilon > 0, "invalid HC affine or epsilon");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty(x.sizes(), x.options());
+    auto z = at::empty(x.sizes(), x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_combine_norm(
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), block.data_ptr(), inj.data_ptr(),
+        gamma.data_ptr(), y.data_ptr(), z.data_ptr(), x.size(0), inj.stride(0), static_cast<float>(epsilon));
+    TORCH_CHECK(status == ACL_SUCCESS, "combine_norm launch failed: ", status);
+    return {y, z};
+}
+
+at::Tensor PleConv(const at::Tensor& x, const at::Tensor& weight, bool decode)
+{
+    Check(x, x, 8192);
+    Check(weight, weight, 8192);
+    TORCH_CHECK(x.size(0) > 9 && weight.size(0) == 4 && weight.device() == x.device(),
+                "expected 9 history rows and [4,8192] taps");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    TORCH_CHECK(!decode || x.size(0) % 10 == 0, "expected [B*10,8192] independent decode windows");
+    const auto rows = decode ? x.size(0) / 10 : x.size(0) - 9;
+    auto out = at::empty({rows, 8192}, x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_ple_conv(
+        8, stream, x.data_ptr(), weight.data_ptr(), out.data_ptr(), rows, decode ? 10u : 1u);
+    TORCH_CHECK(status == ACL_SUCCESS, "ple_conv launch failed: ", status);
+    return out;
+}
+} // namespace
+
+TORCH_LIBRARY(qwen4_310p, m) {
+    m.def("hc_silu(Tensor projected) -> Tensor");
+    m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
+    m.def("combine_norm(Tensor x, Tensor block, Tensor injection, Tensor gamma, float eps) -> (Tensor, Tensor)");
+    m.def("gate_mix(Tensor x, Tensor gate, int width) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
+    m.impl("hc_silu", HcSilu);
+    m.impl("ple_conv", PleConv);
+    m.impl("combine_norm", CombineNorm);
+    m.impl("gate_mix", GateMix);
+}

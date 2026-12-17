@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Map released Qwen4 names onto the 0.30 experimental config on 310P."""
+
+import torch
+from vllm.model_executor.models.config import MODELS_CONFIG_MAP, Qwen4ExpForConditionalGenerationConfig
+from vllm.models.qwen4_exp.config import Qwen4ExpConfig
+from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        # Do not mutate the nested checkpoint dictionary shared by HF parsers.
+        config = dict(config_dict, model_type="qwen4_exp")
+        for section in ("text", "vision"):
+            key = f"{section}_config"
+            if isinstance(config.get(key), dict):
+                config[key] = dict(config[key], model_type=f"qwen4_exp_{section}")
+        return Qwen4ExpConfig.from_dict(config, **kwargs)
+
+
+class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        model = vllm_config.model_config
+        cache = vllm_config.cache_config
+        if model.multimodal_config is None or not model.multimodal_config.language_model_only:
+            raise ValueError("Qwen4 310P requires --language-model-only")
+        if model.dtype != torch.float16 or cache.mamba_ssm_cache_dtype != "float16":
+            raise ValueError("Qwen4 310P requires --dtype float16 --mamba-ssm-cache-dtype float16")
+        if vllm_config.use_v2_model_runner or not model.enforce_eager or vllm_config.scheduler_config.async_scheduling:
+            raise ValueError("Qwen4 310P requires VLLM_USE_V2_MODEL_RUNNER=0 --enforce-eager --no-async-scheduling")
+        if cache.enable_prefix_caching or vllm_config.speculative_config or vllm_config.kv_transfer_config:
+            raise ValueError("Qwen4 PLE/QSA slots require --no-enable-prefix-caching, no speculation or KV transfer")
+        if vllm_config.parallel_config.tensor_parallel_size not in (1, 2):
+            raise ValueError("Qwen4 310P supports TP1 for reduced tests and TP2 for serving")
+
+
+_CONFIG_REGISTRY.setdefault("qwen4_moe", Qwen4MoeConfig)
+MODELS_CONFIG_MAP["Qwen4MoeForConditionalGeneration"] = Qwen4Moe310Config

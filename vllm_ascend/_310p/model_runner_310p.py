@@ -270,7 +270,19 @@ class NPUModelRunner310(NPUModelRunner):
             self.cudagraph_dispatcher.uniform_decode_query_len = _NGRAM_GRAPH_UNIFORM_DECODE_QUERY_LEN
             logger.info_once("Ngram speculative decoding uses uniform_decode_query_len=1 for graph capture.")
 
+        self._q4_dummy = False
+        self._q4_slots = None
+        self._q4_step = None
+        if self.model_config.architecture == "Qwen4MoeForConditionalGeneration":
+            from vllm_ascend._310p.ops.qwen4_state import RequestSlots
+
+            self._q4_slots = RequestSlots(
+                self.scheduler_config.max_num_seqs, self.model_config.hf_text_config.eos_token_id
+            )
+
     def _update_states(self, scheduler_output: SchedulerOutput):
+        if self._q4_slots is not None:
+            self._q4_slots.release(scheduler_output.finished_req_ids | (scheduler_output.preempted_req_ids or set()))
         if self._keep_dflash_drafts_on_device:
             for req_id in (
                 scheduler_output.finished_req_ids
@@ -698,6 +710,8 @@ class NPUModelRunner310(NPUModelRunner):
                 prev_positions=prev_positions_gpu,
             )
 
+        if self._q4_slots is not None:
+            self._q4_step = self._q4_slots.prepare(self.input_batch, num_scheduled_tokens)
         self.query_lens = torch.from_numpy(num_scheduled_tokens)
 
         token_indices = positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
@@ -1428,6 +1442,7 @@ class NPUModelRunner310(NPUModelRunner):
             and not self.vllm_config.model_config.use_mla
         )
         with temporary_context:
+            self._q4_dummy = True
             self._spec_dummy_capture = is_spec_graph_capture
             try:
                 return super()._dummy_run(
@@ -1448,6 +1463,7 @@ class NPUModelRunner310(NPUModelRunner):
                 )
             finally:
                 self._spec_dummy_capture = False
+                self._q4_dummy = False
 
     def _model_forward(
         self,
@@ -1503,6 +1519,19 @@ class NPUModelRunner310(NPUModelRunner):
                             # MRv1 310P overrides the base forward that normally
                             # binds the attention backend to the graph wrapper.
                             self.model.set_attn_backend(self.attn_backend)
+        if self._q4_slots is not None:
+            from vllm_ascend._310p.ops.qwen4_state import Step
+
+            if self._q4_dummy:
+                step = Step.profile(num_tokens_padded, self._q4_slots.eos)
+            else:
+                step, self._q4_step = self._q4_step, None
+                if step is None or step.rows[-1].end > num_tokens_padded:
+                    raise RuntimeError("Qwen4 real batch has inconsistent request metadata")
+            forward_context.qwen4_step = step
+            model_kwargs.update(query_start_loc=step.offsets, ngram_context=step.history)
+            if input_ids is None:
+                input_ids = self.input_ids.gpu[:num_tokens_padded]
         model_inputs: dict[str, Any] = {
             "input_ids": input_ids,
             "positions": positions,
@@ -1572,7 +1601,9 @@ class NPUModelRunner310(NPUModelRunner):
         if trace_eager:
             from vllm_ascend._310p.attention.splitfuse_prefill import prefill_schedule_groups
 
-            self._trace_dflash("target_forward_enqueued", prefill_projection_hits=forward_context.prefill_projection_hits)
+            self._trace_dflash(
+                "target_forward_enqueued", prefill_projection_hits=forward_context.prefill_projection_hits
+            )
             draft_model = getattr(getattr(self, "drafter", None), "model", None)
             get_draft_layers = getattr(draft_model, "get_draft_kv_cache_layer_names", None)
             groups = prefill_schedule_groups(forward_context, get_draft_layers() if get_draft_layers else ())

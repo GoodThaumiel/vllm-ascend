@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 text QSA. Positions count tokens, group indices count completed quartets."""
+
+import torch
+
+GROUP = 4
+TOP = 512
+FIRST_SPARSE = (TOP + 1) * GROUP
+
+
+def rotate(x, cache):
+    """NeoX partial RoPE. Text uses a single position for all three MRoPE axes."""
+    cos, sin = cache[:, None].chunk(2, -1)
+    left, right, rest = x.split((32, 32, x.size(-1) - 64), -1)
+    return torch.cat((left * cos - right * sin, right * cos + left * sin, rest), -1)
+
+
+def compress(row, k, tail):
+    """Pool complete groups and save up to three raw keys for the next chunk."""
+    offset = row.past % GROUP
+    if offset:
+        k = torch.cat((tail[:offset], k))
+    full = k.size(0) // GROUP
+    extra = k.size(0) - full * GROUP
+    if extra:
+        tail[:extra].copy_(k[-extra:])
+    if not full:
+        return None
+    return k[: full * GROUP].reshape(full, GROUP, 128).float().mean(1).to(k.dtype)
+
+
+def select_blocks(q, keys, first_position):
+    # All rows passed here see >= 513 complete blocks. Projected heads are
+    # replicated across TP ranks. Only materialize scores for this chunk.
+    scores = (q.flatten(0, 1) @ keys.t()).view(q.size(0), 4, -1).float().relu().sum(1)
+    visible = (
+        torch.arange(first_position + 1, first_position + q.size(0) + 1, device=q.device, dtype=torch.int32) // GROUP
+    )
+    groups = torch.arange(keys.size(0), device=q.device, dtype=torch.int32)
+    scores.masked_fill_(groups[None, :] >= visible[:, None], -float("inf"))
+    # A positive scaling by sqrt(128) does not change the selected set.
+    return scores.topk(TOP, dim=-1, sorted=False).indices
+
+
+def additive_mask(rows, selected, width, device):
+    """Produce an additive mask over *logical* KV columns, before the page lookup."""
+    if isinstance(selected, tuple):
+        return decode_mask(selected, width)
+    columns = torch.arange(width, device=device, dtype=torch.int32)
+    parts = []
+    for row, indices in zip(rows, selected, strict=True):
+        length = row.end - row.start
+        pos = torch.arange(row.past, row.past + length, dtype=torch.int32, device=device)
+        allowed = columns[None, :] <= pos[:, None]
+        if indices is not None:
+            n = indices.size(0)
+            blocks = torch.zeros(n, width // GROUP, dtype=torch.float16, device=device)
+            blocks.scatter_(1, indices, 1.0)
+            open_group = (pos[-n:] + 1) // GROUP
+            keep = (blocks > 0) | (columns[::GROUP][None, :] >= open_group[:, None] * GROUP)
+            allowed[-n:] &= keep.unsqueeze(2).expand(-1, -1, GROUP).reshape(n, width)
+        parts.append(allowed)
+    return (~torch.cat(parts)).half() * -10000.0
+
+
+def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
+    """Batch all one-token updates, including reordered slots and unequal context lengths."""
+
+    # Each (slot, group) is unique in a scheduler step. Never read another
+    # request's raw tail, and only publish a key on the fourth token.
+    def ids(items):
+        return torch.tensor(items, dtype=torch.long, device="cpu").to(qk.device)
+
+    n = len(rows)
+    q, k = qk[:n].split((512, 128), -1)
+    partial = [i for i, r in enumerate(rows) if r.past % GROUP != GROUP - 1]
+    complete = [i for i, r in enumerate(rows) if r.past % GROUP == GROUP - 1]
+    if partial:
+        where = ids([rows[i].slot * 3 + rows[i].past % GROUP for i in partial])
+        value = k.contiguous() if len(partial) == n else k.index_select(0, ids(partial))
+        tail.view(-1, 128).index_copy_(0, where, value)
+    slots = ids([r.slot for r in rows])
+    if complete:
+        if len(complete) == n:
+            buffer = tail.index_select(0, slots)
+            last = k
+        else:
+            buffer = tail.index_select(0, ids([rows[i].slot for i in complete]))
+            last = k.index_select(0, ids(complete))
+        pooled = torch.cat((buffer, last[:, None]), 1).float().mean(1).to(k.dtype)
+        positions = ids([rows[i].past - 3 for i in complete])
+        rotated = rotate(k_norm(pooled)[:, None], cache.index_select(0, positions))
+        targets = ids([rows[i].slot * keys.size(1) + rows[i].past // GROUP for i in complete])
+        keys.view(-1, 128).index_copy_(0, targets, rotated.squeeze(1))
+    count = (max(r.past for r in rows) + 1) // GROUP
+    if count <= TOP:
+        return None
+    positions = ids([r.past for r in rows])
+    rotary = cache.index_select(0, positions)
+    q = rotate(q_norm(q.reshape(-1, 128)).view(n, 4, 128), rotary)
+    block_keys = keys.index_select(0, slots)[:, :count]
+    scores = torch.bmm(q, block_keys.transpose(1, 2)).float().relu().sum(1)
+    lengths = positions.int() + 1
+    groups = torch.arange(count, device=q.device, dtype=torch.int32)
+    scores.masked_fill_(groups[None, :] >= (lengths // GROUP)[:, None], -float("inf"))
+    return rows, (scores.topk(TOP, dim=-1, sorted=False).indices, lengths)
+
+
+def decode_mask(selected, width):
+    indices, lengths = selected
+    # A shorter row can have fewer than 512 groups, so clip all unconditionally
+    # selected padding with the true per-row length. Include the partial quartet.
+    blocks = torch.zeros(len(lengths), width // GROUP, dtype=torch.float16, device=indices.device)
+    blocks.scatter_(1, indices, 1.0)
+    columns = torch.arange(width, dtype=torch.int32, device=indices.device)
+    complete = (lengths // GROUP) * GROUP
+    allowed = (blocks > 0).unsqueeze(2).expand(-1, -1, GROUP).reshape(len(lengths), width)
+    valid = (allowed | (columns[None, :] >= complete[:, None])) & (columns[None, :] < lengths[:, None])
+    return (~valid).half() * -10000.0
