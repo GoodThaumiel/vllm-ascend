@@ -69,7 +69,6 @@ def validate_index():
 
 
 def validate_pack():
-    torch.ops.load_library(str(Path(__file__).resolve().parent / "build/libqwen4_310p_torch.so"))
     for batch in (8, 32, 64):
         validate_pack_batch(batch)
 
@@ -185,6 +184,7 @@ def probe(page=64):
     torch.manual_seed(19)
     torch.npu.set_device(0)
     torch.npu.set_compile_mode(jit_compile=False)
+    torch.ops.load_library(str(Path(__file__).resolve().parent / "build/libqwen4_310p_torch.so"))
     validate_index()
     validate_pack()
     for lengths, widths in [([2052, 2211], [1, 7]), ([4011, 13], [129, 13]), ([4200], [1])]:

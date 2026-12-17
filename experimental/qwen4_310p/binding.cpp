@@ -2,6 +2,7 @@
 #include <ATen/ops/empty.h>
 #include <acl/acl.h>
 #include <torch/library.h>
+#include <torch_npu/csrc/aten/CustomFunctions.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <algorithm>
@@ -9,16 +10,57 @@
 #include "aclrtlaunch_q4_310p_combine_norm.h"
 #include "aclrtlaunch_q4_310p_gate_mix.h"
 #include "aclrtlaunch_q4_310p_hc_silu.h"
+#include "aclrtlaunch_q4_310p_index_rope.h"
 #include "aclrtlaunch_q4_310p_pack_pages.h"
 #include "aclrtlaunch_q4_310p_ple_conv.h"
+#include "aclrtlaunch_q4_310p_project_gate.h"
 
 namespace {
+bool Plain(const at::Tensor& x)
+{
+    const auto format = at_npu::native::custom_ops::get_npu_format(x);
+    return format == ACL_FORMAT_ND || format == ACL_FORMAT_NCHW;
+}
+
 void Check(const at::Tensor& x, const at::Tensor& t, int64_t cols)
 {
     TORCH_CHECK(t.device() == x.device() && t.is_privateuseone() && t.dim() == 2 &&
                 t.size(0) == x.size(0) && t.size(0) > 0 && t.size(0) <= (1 << 18) &&
                 t.size(1) == cols && t.scalar_type() == at::kHalf && t.is_contiguous() &&
                 t.storage_offset() % 16 == 0, "expected aligned 310P FP16 [T, ", cols, "]");
+}
+
+at::Tensor IndexRope(const at::Tensor& x, const at::Tensor& cache)
+{
+    TORCH_CHECK(x.dim() == 2 && (x.size(1) == 128 || x.size(1) == 512), "expected one or four QSA heads");
+    Check(x, x, x.size(1));
+    Check(x, cache, 64);
+    TORCH_CHECK(Plain(x) && Plain(cache), "expected plain QSA rows");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto out = at::empty(x.sizes(), x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_index_rope(
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), cache.data_ptr(), out.data_ptr(),
+        x.size(0), x.size(1) / 128);
+    TORCH_CHECK(status == ACL_SUCCESS, "QSA index RoPE launch failed: ", status);
+    return out;
+}
+
+at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Tensor& w)
+{
+    Check(x, x, 8192);
+    Check(x, low, 256);
+    TORCH_CHECK(Plain(x) && Plain(low) && w.device() == x.device() && w.scalar_type() == at::kHalf &&
+                w.dim() == 2 && w.size(0) == 8192 && w.size(1) == 256 && w.storage_offset() == 0 &&
+                w.is_contiguous() && at_npu::native::custom_ops::get_npu_format(w) == ACL_FORMAT_FRACTAL_NZ,
+                "expected plain HC inputs and FP16 NZ [8192,256] weight");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto out = at::empty({x.size(0), 2048}, x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_project_gate(
+        8, stream, x.data_ptr(), low.data_ptr(), w.data_ptr(), out.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "HC project_gate launch failed: ", status);
+    return out;
 }
 
 at::Tensor HcSilu(const at::Tensor& x)
@@ -133,6 +175,8 @@ void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor&
 
 TORCH_LIBRARY(qwen4_310p, m) {
     m.def("pack_pages(Tensor key, Tensor value, Tensor ids, Tensor(a!) out_k, Tensor(b!) out_v, Tensor? meta=None) -> ()");
+    m.def("index_rope(Tensor x, Tensor cache) -> Tensor");
+    m.def("project_gate(Tensor x, Tensor low, Tensor weight) -> Tensor");
     m.def("hc_silu(Tensor projected) -> Tensor");
     m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
     m.def("combine_norm(Tensor x, Tensor block, Tensor injection, Tensor gamma, float eps, int padded=0) -> (Tensor, Tensor)");
@@ -140,6 +184,8 @@ TORCH_LIBRARY(qwen4_310p, m) {
 }
 TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
     m.impl("pack_pages", PackPages);
+    m.impl("index_rope", IndexRope);
+    m.impl("project_gate", ProjectGate);
     m.impl("hc_silu", HcSilu);
     m.impl("ple_conv", PleConv);
     m.impl("combine_norm", CombineNorm);

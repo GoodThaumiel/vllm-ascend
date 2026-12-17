@@ -9,12 +9,12 @@ import torch
 
 # Pure CPU contracts, independent of the optional 310P extension and vLLM install.
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_ascend/_310p/ops"), *sys.path]):
-    from qwen4_index import MixedSelection, additive_mask, compress, decode_index, rotate, select_blocks
+    from qwen4_index import MixedSelection, _rank, additive_mask, compress, decode_index, rotate, select_blocks
     from qwen4_state import RequestSlots, Row, Step, ngram_ids
     from qwen4_weights import quantize_fused_experts, quantize_rows
 
     with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
-        from qwen4_hc import GatedResidual310, projection_rows
+        from qwen4_hc import GatedResidual310, _can_fuse_up, projection_rows
 
 
 def batch(ids, tokens, past):
@@ -31,6 +31,43 @@ class TestProjection(unittest.TestCase):
             self.assertEqual(projection_rows(n), n)
         for n, rows in ((3601, 3648), (3663, 3776), (3800, 3840), (3968, 4096)):
             self.assertEqual(projection_rows(n), rows)
+
+    def test_fused_projection_fallback(self):
+        with patch.object(torch.ops, "qwen4_310p", SimpleNamespace(project_gate=object())):
+            for n in (1, 63, 64, 65, 3599, 3713, 8192):
+                self.assertFalse(_can_fuse_up(n, None))
+        with patch.object(torch.ops, "qwen4_310p", SimpleNamespace()):
+            self.assertFalse(_can_fuse_up(3663, None))
+
+    def test_fused_projection_crops_inputs_and_injection(self):
+        x = torch.empty(3, 8192)
+        normalized = torch.empty(5, 8192)
+        projection = torch.empty(5, 272)
+        activated = torch.empty(5, 256)
+        up = SimpleNamespace(weight=object())
+        hc = SimpleNamespace(
+            use_combine=True,
+            input_mix_weight_down_block_inject=lambda h: projection,
+            input_mix_weight_up=up,
+        )
+
+        def fused(h, low, w):
+            self.assertIs(w, up.weight)
+            self.assertEqual(h.shape, (3, 8192))
+            self.assertEqual(low.shape, (3, 256))
+            self.assertEqual(low.data_ptr(), activated.data_ptr())
+            return h[:, :2048]
+
+        ops = SimpleNamespace(hc_silu=lambda p: activated, project_gate=fused)
+        with (
+            patch.object(torch.ops, "qwen4_310p", ops),
+            patch.dict(GatedResidual310._mix.__globals__, _can_fuse_up=lambda n, layer: True),
+        ):
+            result, mixed, injection = GatedResidual310._mix(hc, x, normalized)
+        self.assertIs(result, x)
+        self.assertEqual(mixed.shape, (3, 2048))
+        self.assertEqual(injection.shape, (3, 4))
+        self.assertEqual(injection.stride(), (272, 1))
 
     def test_only_projections_see_extra_rows(self):
         x = torch.randn(3, 8192)
@@ -58,6 +95,13 @@ class TestProjection(unittest.TestCase):
         self.assertEqual(mixed.shape, (3, 2048))
         self.assertEqual(injection.stride(), (272, 1))
         torch.testing.assert_close(injection, projected[:3, 256:260])
+
+
+class TestIndexFallback(unittest.TestCase):
+    def test_cpu_topk_keeps_native_ties(self):
+        scores = torch.zeros(64, 950)
+        scores[:, :510] = 1
+        self.assertTrue(torch.equal(_rank(scores), scores.topk(512, dim=-1, sorted=False).indices))
 
 
 class TestQuantizedView(unittest.TestCase):

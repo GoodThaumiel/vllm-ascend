@@ -17,6 +17,20 @@ def rotate(x, cache):
     return torch.cat((left * cos - right * sin, right * cos + left * sin, rest), -1)
 
 
+def _decode_rope(x, cache):
+    """Keep each FP16 multiply rounded before the final add/subtract."""
+    if (
+        x.device.type == "npu"
+        and x.dtype == cache.dtype == torch.float16
+        and x.is_contiguous()
+        and cache.is_contiguous()
+        and x.storage_offset() % 16 == cache.storage_offset() % 16 == 0
+        and hasattr(torch.ops.qwen4_310p, "index_rope")
+    ):
+        return torch.ops.qwen4_310p.index_rope(x.flatten(1), cache).view_as(x)
+    return rotate(x, cache)
+
+
 def compress(row, k, tail):
     """Pool complete groups and save up to three raw keys for the next chunk."""
     offset = row.past % GROUP
@@ -84,6 +98,18 @@ def additive_mask(rows, selected, width, device):
     return (~torch.cat(parts)).half() * -10000.0
 
 
+def _score(q, block_keys):
+    return torch.bmm(q, block_keys.transpose(1, 2)).float().relu().sum(1)
+
+
+def _rank(scores):
+    # The measured 310P3 sort path matches TopK order, including ties, for
+    # this B64 decode range. Do not change prefill or smaller batches.
+    if scores.device.type == "npu" and scores.size(0) == 64 and TOP < scores.size(1) <= 1050:
+        return scores.sort(descending=True).indices[:, :TOP].contiguous()
+    return scores.topk(TOP, dim=-1, sorted=False).indices
+
+
 def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
     """Batch all one-token updates, including reordered slots and unequal context lengths."""
 
@@ -116,7 +142,7 @@ def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
             last = k.index_select(0, ids(complete))
         pooled = torch.cat((buffer, last[:, None]), 1).float().mean(1).to(k.dtype)
         positions = ids([rows[i].past - 3 for i in complete])
-        rotated = rotate(k_norm(pooled)[:, None], cache.index_select(0, positions))
+        rotated = _decode_rope(k_norm(pooled)[:, None], cache.index_select(0, positions))
         targets = ids([rows[i].slot * keys.size(1) + rows[i].past // GROUP for i in complete])
         keys.view(-1, 128).index_copy_(0, targets, rotated.squeeze(1))
     count = (max(r.past for r in rows) + 1) // GROUP
@@ -124,14 +150,14 @@ def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
         return None
     positions = ids([r.past for r in rows])
     rotary = cache.index_select(0, positions)
-    q = rotate(q_norm(q.reshape(-1, 128)).view(n, 4, 128), rotary)
+    q = _decode_rope(q_norm(q.reshape(-1, 128)).view(n, 4, 128), rotary)
     block_keys = lookup(keys)[:, :count]
-    scores = torch.bmm(q, block_keys.transpose(1, 2)).float().relu().sum(1)
+    scores = _score(q, block_keys)
     lengths = positions.int() + 1
     if any((r.past + 1) // GROUP != count for r in rows):
         groups = torch.arange(count, device=q.device, dtype=torch.int32)
         scores.masked_fill_(groups[None, :] >= (lengths // GROUP)[:, None], -float("inf"))
-    return rows, (scores.topk(TOP, dim=-1, sorted=False).indices, lengths)
+    return rows, (_rank(scores), lengths)
 
 
 def decode_mask(selected, width):

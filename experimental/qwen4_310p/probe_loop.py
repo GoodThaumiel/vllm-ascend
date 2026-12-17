@@ -208,19 +208,29 @@ def measure_cuts(x, layers, step, ids, offsets, at, past):
     memory("pack_pa", lambda: pa(pack()))
 
 
-def paired_forward(n, past, run_q3, run_q4, run_model, reset):
+def paired_forward(n, past, run_q3, run_q4, run_model, reset, parent=True):
     """Alternate order and keep reference dispatch patches outside the timing interval."""
     from contextlib import ExitStack, contextmanager
     from unittest.mock import patch
 
-    import qwen4_hc_723544c as old_hc
-    import qwen4_index_723544c as old_index
+    if parent == "fda178e":
+        import qwen4_hc_fda178e as old_hc
+        import qwen4_index_fda178e as old_index
+    else:
+        import qwen4_hc_723544c as old_hc
+        import qwen4_index_723544c as old_index
 
     from vllm_ascend._310p.ops import qwen4_hc, qwen4_qsa
 
     @contextmanager
     def dispatch(label):
         with ExitStack() as stack:
+            if label == "no_fusion":
+                stack.enter_context(patch.object(qwen4_hc, "_can_fuse_up", lambda n, layer: False))
+            elif label == "trial_64":
+                # Benchmark only. Reuse the long path's layout checks.
+                eligible = qwen4_hc._can_fuse_up
+                stack.enter_context(patch.object(qwen4_hc, "_can_fuse_up", lambda n, layer: eligible(3600, layer)))
             if label.startswith("base"):
                 stack.enter_context(patch.object(qwen4_qsa, "decode_index", old_index.decode_index))
                 stack.enter_context(patch.object(qwen4_qsa, "pack_decode", old_index.pack_decode))
@@ -235,10 +245,24 @@ def paired_forward(n, past, run_q3, run_q4, run_model, reset):
             reset()
             return run_model().cpu().float()
 
-    before, after = logits("base"), logits("new")
+    before = logits("base")
+    if parent == "fda178e":
+        ops = torch.ops.qwen4_310p
+        with (
+            patch.object(ops, "project_gate", wraps=ops.project_gate) as hc,
+            patch.object(ops, "index_rope", wraps=ops.index_rope) as rope,
+        ):
+            after = logits("new")
+        print("CALLS", n, past, hc.call_count, rope.call_count, flush=True)
+        assert bool(hc.call_count) == (3600 <= n <= 3712)
+        assert bool(rope.call_count) == (past > 0)
+    else:
+        after = logits("new")
     torch.testing.assert_close(before, after, rtol=0.01, atol=0.002)
     print("MATCH", n, past, float((before - after).abs().max()), flush=True)
     samples = {key: [] for key in ("q36", "base", "new", "base_plain", "new_plain")}
+    if parent == "fda178e":
+        samples["trial_64" if n == 64 else "no_fusion"] = []
     for i in range(11):
         order = list(samples)
         if i % 2:

@@ -313,7 +313,7 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
                 if paired:
                     from probe_loop import paired_forward
 
-                    paired_forward(n, past, run_q3, run_q4, run_model, reset)
+                    paired_forward(n, past, run_q3, run_q4, run_model, reset, paired)
                     return
 
                 reset()
@@ -467,6 +467,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--paired", action="store_true", help="Compare with exported 723544c Python modules on PYTHONPATH"
     )
+    parser.add_argument("--paired-fda", action="store_true", help="Compare with exported fda178e modules")
     args = parser.parse_args()
     index = json.loads(args.index.read_text())
     with tempfile.TemporaryDirectory() as temp:
@@ -474,7 +475,7 @@ if __name__ == "__main__":
             args.config,
             index.get("weight_map", index),
             Path(temp),
-            args.ablate or args.cuts or args.paired,
+            args.ablate or args.cuts or args.paired or args.paired_fda,
             args.cuts,
-            args.paired,
+            "fda178e" if args.paired_fda else args.paired,
         )

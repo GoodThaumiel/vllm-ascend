@@ -33,6 +33,26 @@ def projection_rows(n):
     return n
 
 
+def _can_fuse_up(n, layer):
+    # The Q4 replicated projection is bias-free and unquantized. Only the
+    # 310P NZ layout has the physical stride consumed directly by L0B.
+    if not (3600 <= n <= 3712) or not hasattr(torch.ops.qwen4_310p, "project_gate"):
+        return False
+    import torch_npu
+
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+    w = layer.weight
+    return (
+        w.dtype == torch.float16
+        and w.shape == (8192, 256)
+        and w.is_contiguous()
+        and w.storage_offset() == 0
+        and layer.bias is None
+        and torch_npu.get_npu_format(w) == ACL_FORMAT_FRACTAL_NZ
+    )
+
+
 class GatedResidual310(GatedResidual):
     def __init__(self, config, use_combine=True, prefix=""):
         if (config.hc_count, config.hidden_size, config.hc_lowrank) != (4, 2048, 256):
@@ -49,9 +69,13 @@ class GatedResidual310(GatedResidual):
         else:
             down = self.input_mix_weight_down(normalized)
             activated = torch.nn.functional.silu(down.float() * 0.25).half()
+        n = x.size(0)
+        if _can_fuse_up(n, self.input_mix_weight_up):
+            # Only the low-rank down projection needs the previous shape hint.
+            mixed = torch.ops.qwen4_310p.project_gate(normalized[:n], activated[:n], self.input_mix_weight_up.weight)
+            return x, mixed, injection[:n] if injection is not None else None
         up = self.input_mix_weight_up(activated)
-        if normalized.size(0) != x.size(0):
-            n = x.size(0)
+        if normalized.size(0) != n:
             normalized, up = normalized[:n], up[:n]
             if injection is not None:
                 injection = injection[:n]

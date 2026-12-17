@@ -28,6 +28,8 @@ include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
 
 ascendc_library(qwen4_310p_kernel SHARED
     gather.cpp
+    fusion.cpp
+    rope.cpp
     hc.cpp
     ple.cpp)
 
