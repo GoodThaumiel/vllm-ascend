@@ -110,7 +110,7 @@ extern "C" __global__ __aicore__ void q4_310p_gate_mix(
 // Reuse its trailing block, never round up an independent [T, 4] view.
 extern "C" __global__ __aicore__ void q4_310p_combine_norm(
     GM_ADDR x, GM_ADDR block, GM_ADDR injection, GM_ADDR weight, GM_ADDR out,
-    GM_ADDR normalized, uint32_t rows, uint32_t stride, float eps)
+    GM_ADDR normalized, uint32_t rows, uint32_t stride, float eps, uint32_t padded)
 {
     GlobalTensor<half> xGm, bGm, iGm, wGm, yGm, zGm;
     xGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x), rows * D);
@@ -118,7 +118,7 @@ extern "C" __global__ __aicore__ void q4_310p_combine_norm(
     iGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(injection), (rows - 1) * stride + 16);
     wGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(weight), D);
     yGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(out), rows * D);
-    zGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(normalized), rows * D);
+    zGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(normalized), padded * D);
     TPipe pipe;
     TBuf<TPosition::VECCALC> ioBuf, valuesBuf, tmpBuf, gammaBuf, blockBuf, scratchBuf;
     constexpr uint32_t SLOT = D + H + 16;
@@ -231,6 +231,13 @@ extern "C" __global__ __aicore__ void q4_310p_combine_norm(
         Cast(current, v, RoundMode::CAST_NONE, D);
         Sync<HardEvent::V_MTE3>();
         DataCopy(zGm[t * D], current, D);
+        // Only the temporary projection input is extended. Each core
+        // supplies its last valid row to disjoint, otherwise unused rows.
+        if (next >= rows) {
+            for (uint32_t extra = rows + first; extra < padded; extra += step) {
+                DataCopy(zGm[extra * D], current, D);
+            }
+        }
         if (next + step < rows) {
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         }

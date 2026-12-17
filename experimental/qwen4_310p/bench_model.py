@@ -15,7 +15,7 @@ from unittest.mock import patch
 from prepare_w8a8 import description
 
 
-def run(config_path, manifest, root, ablate=False):
+def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
     from vllm.engine.arg_utils import EngineArgs
 
     shutil.copy(config_path, root / "config.json")
@@ -261,6 +261,12 @@ def run(config_path, manifest, root, ablate=False):
                 ids_npu = ids.to(dev)
                 x = torch.randn(n, 2048, dtype=torch.float16, device=dev) * 0.1
 
+                if cuts:
+                    from probe_loop import measure_cuts
+
+                    measure_cuts(x, layers, step, ids_npu, offsets, at, past)
+                    return
+
                 def run_q3():
                     get_forward_context().moe_layer_index = 0
                     h = x
@@ -304,6 +310,12 @@ def run(config_path, manifest, root, ablate=False):
                     h = m(input_ids=ids_npu, positions=pos, query_start_loc=offsets, ngram_context=step.history)
                     return m.compute_logits(h.index_select(0, offsets[1:].to(dev) - 1))
 
+                if paired:
+                    from probe_loop import paired_forward
+
+                    paired_forward(n, past, run_q3, run_q4, run_model, reset)
+                    return
+
                 reset()
                 # Check actual dispatch without adding any hooks to the timed runs.
                 with patch.object(w8a8_dynamic, "prefill_gmm_ops", wraps=w8a8_dynamic.prefill_gmm_ops) as gmm:
@@ -316,6 +328,11 @@ def run(config_path, manifest, root, ablate=False):
                 if ablate and decode:
                     from vllm_ascend._310p.ops import qwen4_qsa
 
+                    with patch.object(qwen4_qsa, "pack_decode", partial(qwen4_qsa.pack_decode, fused=False)):
+                        reset()
+                        plain = run_model().cpu().float()
+                        timed("physical_ids", lambda: run_q4(True))
+                    torch.testing.assert_close(plain, logits, atol=0, rtol=0)
                     with patch.object(
                         qwen4_qsa, "sparse_splitfuse", partial(qwen4_qsa.sparse_splitfuse, compact=False)
                     ):
@@ -325,6 +342,14 @@ def run(config_path, manifest, root, ablate=False):
                     print("LOGIT_DIFF", (old - logits).abs().max().item(), flush=True)
                     torch.testing.assert_close(logits, old, atol=0.002, rtol=0.01)
                 if mixed:
+                    from vllm_ascend._310p.ops import qwen4_hc
+
+                    with patch.object(qwen4_hc, "projection_rows", lambda t: t):
+                        reset()
+                        unpadded = run_model().cpu().float()
+                        timed("unpadded", lambda: run_q4(True))
+                    print("HC_LOGITS", float((unpadded - logits).abs().max()), flush=True)
+                    torch.testing.assert_close(logits, unpadded, atol=0.002, rtol=0.01)
                     from vllm_ascend._310p.ops.qwen4_index import additive_mask
 
                     ix = att.indexer
@@ -438,7 +463,18 @@ if __name__ == "__main__":
     parser.add_argument("config", type=Path)
     parser.add_argument("index", type=Path, help="model.safetensors.index.json or a names-only manifest")
     parser.add_argument("--ablate", action="store_true")
+    parser.add_argument("--cuts", action="store_true")
+    parser.add_argument(
+        "--paired", action="store_true", help="Compare with exported 723544c Python modules on PYTHONPATH"
+    )
     args = parser.parse_args()
     index = json.loads(args.index.read_text())
     with tempfile.TemporaryDirectory() as temp:
-        run(args.config, index.get("weight_map", index), Path(temp), args.ablate)
+        run(
+            args.config,
+            index.get("weight_map", index),
+            Path(temp),
+            args.ablate or args.cuts or args.paired,
+            args.cuts,
+            args.paired,
+        )

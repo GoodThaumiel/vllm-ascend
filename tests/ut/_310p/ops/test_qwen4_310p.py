@@ -13,11 +13,51 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
     from qwen4_state import RequestSlots, Row, Step, ngram_ids
     from qwen4_weights import quantize_fused_experts, quantize_rows
 
+    with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
+        from qwen4_hc import GatedResidual310, projection_rows
+
 
 def batch(ids, tokens, past):
     return SimpleNamespace(
         req_ids=ids, token_ids_cpu_tensor=torch.tensor(tokens, dtype=torch.int32), num_computed_tokens_cpu=past
     )
+
+
+class TestProjection(unittest.TestCase):
+    def test_projection_budget(self):
+        for n in range(1, 8193):
+            self.assertTrue(n <= projection_rows(n) <= n + 128)
+        for n in (64, 3600, 3616, 3648, 3696, 3776, 8192):
+            self.assertEqual(projection_rows(n), n)
+        for n, rows in ((3601, 3648), (3663, 3776), (3800, 3840), (3968, 4096)):
+            self.assertEqual(projection_rows(n), rows)
+
+    def test_only_projections_see_extra_rows(self):
+        x = torch.randn(3, 8192)
+        norm = torch.randn(5, 8192)
+        projected = torch.randn(5, 272)
+
+        def down(h):
+            self.assertIs(h, norm)
+            return projected
+
+        def up(a):
+            self.assertEqual(a.shape, (5, 256))
+            return norm
+
+        def gate(h, g, width):
+            self.assertEqual(h.shape, (3, 8192))
+            self.assertEqual(g.shape, h.shape)
+            return h[:, :2048]
+
+        hc = SimpleNamespace(use_combine=True, input_mix_weight_down_block_inject=down, input_mix_weight_up=up)
+        ops = SimpleNamespace(hc_silu=lambda t: t[:, :256], gate_mix=gate)
+        with patch.object(torch.ops, "qwen4_310p", ops):
+            result, mixed, injection = GatedResidual310._mix(hc, x, norm)
+        self.assertIs(result, x)
+        self.assertEqual(mixed.shape, (3, 2048))
+        self.assertEqual(injection.stride(), (272, 1))
+        torch.testing.assert_close(injection, projected[:3, 256:260])
 
 
 class TestQuantizedView(unittest.TestCase):
@@ -149,6 +189,27 @@ class TestQSA(unittest.TestCase):
             expected = additive_mask(rows, [None, indices if decode else None, chunk], 2112, "cpu")
             actual = additive_mask(rows, MixedSelection(2, decode, [chunk]), 2112, "cpu")
             self.assertTrue(torch.equal(actual, expected))
+
+    def test_ordered_slots_short_then_sparse(self):
+        cache = torch.cat((torch.ones(2112, 32), torch.zeros(2112, 32)), 1)
+        keys = torch.arange(528).float().view(1, -1, 1).expand(11, -1, 128).clone()
+        tail = torch.full((11, 3, 128), -1.0)
+        qk = torch.ones(8, 640)
+        qk[:, 512:] = 4096
+        for past in range(2048, 2055):
+            rows = tuple(Row(i, i + 1, past, i + 2) for i in range(8))
+            result = decode_index(qk, rows, keys, tail, cache, lambda t: t, lambda t: t)
+            if past < 2051:
+                self.assertIsNone(result)
+            else:
+                actual = additive_mask(*result, 2112, "cpu")
+                self.assertTrue(torch.all(actual[:, :4] == -10000))
+                self.assertTrue(torch.all(actual[:, 4 : past + 1] == 0))
+                self.assertTrue(torch.all(actual[:, past + 1 :] == -10000))
+        self.assertTrue(torch.all(keys[2:10, 512] == 4096))
+        for slot in (0, 1, 10):
+            self.assertTrue(torch.all(keys[slot, 512] == 512))
+            self.assertTrue(torch.all(tail[slot] == -1))
 
     def test_partial_rope(self):
         x = torch.randn(19, 4, 128)

@@ -90,7 +90,7 @@ def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
     # Each (slot, group) is unique in a scheduler step. Never read another
     # request's raw tail, and only publish a key on the fourth token.
     def ids(items):
-        return torch.tensor(items, dtype=torch.long, device="cpu").to(qk.device)
+        return torch.tensor(items, dtype=torch.long, device="cpu").to(qk.device, non_blocking=True)
 
     n = len(rows)
     q, k = qk[:n].split((512, 128), -1)
@@ -100,10 +100,16 @@ def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
         where = ids([rows[i].slot * 3 + rows[i].past % GROUP for i in partial])
         value = k.contiguous() if len(partial) == n else k.index_select(0, ids(partial))
         tail.view(-1, 128).index_copy_(0, where, value)
-    slots = ids([r.slot for r in rows])
+    start = rows[0].slot
+    contiguous = all(r.slot == start + i for i, r in enumerate(rows))
+    slots = None if contiguous else ids([r.slot for r in rows])
+
+    def lookup(data):
+        return data[start : start + n] if contiguous else data.index_select(0, slots)
+
     if complete:
         if len(complete) == n:
-            buffer = tail.index_select(0, slots)
+            buffer = lookup(tail)
             last = k
         else:
             buffer = tail.index_select(0, ids([rows[i].slot for i in complete]))
@@ -119,11 +125,12 @@ def decode_index(qk, rows, keys, tail, cache, q_norm, k_norm):
     positions = ids([r.past for r in rows])
     rotary = cache.index_select(0, positions)
     q = rotate(q_norm(q.reshape(-1, 128)).view(n, 4, 128), rotary)
-    block_keys = keys.index_select(0, slots)[:, :count]
+    block_keys = lookup(keys)[:, :count]
     scores = torch.bmm(q, block_keys.transpose(1, 2)).float().relu().sum(1)
     lengths = positions.int() + 1
-    groups = torch.arange(count, device=q.device, dtype=torch.int32)
-    scores.masked_fill_(groups[None, :] >= (lengths // GROUP)[:, None], -float("inf"))
+    if any((r.past + 1) // GROUP != count for r in rows):
+        groups = torch.arange(count, device=q.device, dtype=torch.int32)
+        scores.masked_fill_(groups[None, :] >= (lengths // GROUP)[:, None], -float("inf"))
     return rows, (scores.topk(TOP, dim=-1, sorted=False).indices, lengths)
 
 
@@ -140,24 +147,30 @@ def decode_mask(selected, width):
     return (~valid).half() * -10000.0
 
 
-def pack_decode(selected, table, key, value):
+def pack_decode(selected, table, key, value, *, fused=True):
     """Decode with 512 complete groups and 0–3 tail tokens per request."""
     import torch_npu
 
     indices, lengths = selected
     n = indices.size(0)
-    # Reserve one spare page for the partial quartet. For exact multiples
-    # of four repeat group zero there, avoiding a read past a full KV page.
-    tail = torch.where(lengths % 4 == 0, 0, lengths // 4)
-    groups = torch.cat((indices.int(), tail[:, None].expand(-1, 16)), 1)
-    physical = table.gather(1, (groups // 16).long()) * 16 + groups % 16
+    if fused and table.size(1) < 256:
+        # Hand the logical ids to MTE2 directly. Append each length in
+        # the last column of its table row, padding to a full 32B block.
+        extra = 8 - table.size(1) % 8
+        metadata = torch.cat((table, lengths[:, None].expand(-1, extra)), 1)
+        ids = indices.int().contiguous()
+    else:
+        metadata = None
+        tail = torch.where(lengths % 4 == 0, 0, lengths // 4)
+        groups = torch.cat((indices.int(), tail[:, None].expand(-1, 16)), 1)
+        ids = table.gather(1, (groups // 16).long()) * 16 + groups % 16
     pages = n * 33
 
     def allocate():
         return torch_npu.empty_with_format(size=(pages, 16, 64, 16), dtype=key.dtype, device=key.device, acl_format=29)
 
     compact_k, compact_v = allocate(), allocate()
-    torch.ops.qwen4_310p.pack_pages(key, value, physical.view(-1, 16), compact_k, compact_v)
+    torch.ops.qwen4_310p.pack_pages(key, value, ids.view(-1, 16), compact_k, compact_v, metadata)
     return (
         compact_k,
         compact_v,

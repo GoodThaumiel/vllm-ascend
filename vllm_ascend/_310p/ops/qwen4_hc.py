@@ -18,6 +18,21 @@ def load_hc():
     torch.ops.load_library(str(binding))
 
 
+def projection_rows(n):
+    """Avoid measured FP16 NZ slow tiles on 310P3. Keep decode unchanged."""
+    # Measured CANN 9.2.1 ranges, not a generic multiple-of-16 rule.
+    # See experimental/qwen4_310p/LOOP_723544c.md.
+    if 3601 <= n < 3648 and n != 3616:
+        return 3648
+    if 3649 <= n <= 3712 and n != 3696:
+        return 3776
+    if n == 3800:
+        return 3840
+    if n == 3968:
+        return 4096
+    return n
+
+
 class GatedResidual310(GatedResidual):
     def __init__(self, config, use_combine=True, prefix=""):
         if (config.hc_count, config.hidden_size, config.hc_lowrank) != (4, 2048, 256):
@@ -35,6 +50,11 @@ class GatedResidual310(GatedResidual):
             down = self.input_mix_weight_down(normalized)
             activated = torch.nn.functional.silu(down.float() * 0.25).half()
         up = self.input_mix_weight_up(activated)
+        if normalized.size(0) != x.size(0):
+            n = x.size(0)
+            normalized, up = normalized[:n], up[:n]
+            if injection is not None:
+                injection = injection[:n]
         width = 256 if x.size(0) == 1 else 512 if x.size(0) < 4 else 2048
         mixed = torch.ops.qwen4_310p.gate_mix(normalized, up.contiguous(), width)
         return x, mixed, injection
@@ -49,6 +69,7 @@ class GatedResidual310(GatedResidual):
             prev_injection,
             self.hc_norm.weight,
             self.config.rms_norm_eps,
+            projection_rows(hidden_states.size(0)),
         )
         return self._mix(x, normalized)
 

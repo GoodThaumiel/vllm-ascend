@@ -47,6 +47,24 @@ def validate_index():
         indices = select_blocks(q, keys[0], 2051)
         expected = torch.arange(512) + torch.arange(4, 4 + n)[:, None] // 4
         assert torch.equal(indices.cpu().sort(1).values, expected)
+    # Decode in slot order from a nonzero contiguous offset. A request at
+    # 2051 must not take the sparse path until one more key completes.
+    base = torch.arange(1056, dtype=torch.half).view(1, -1, 1).expand(11, -1, 128).contiguous().npu()
+    tails = torch.zeros(11, 3, 128, dtype=torch.half, device="npu")
+    data = qk[:8].clone()
+    data[:, 512:] = 1024
+    data = data.npu()
+    for pos in range(2048, 2055):
+        batch = tuple(Row(i, i + 1, pos, i + 2) for i in range(8))
+        result = decode_index(data, batch, base, tails, cache, torch.nn.Identity(), torch.nn.Identity())
+        if pos < 2051:
+            assert result is None
+        else:
+            valid = additive_mask(*result, width, "npu").cpu()
+            assert (valid[:, 4 : pos + 1] == 0).all() and (valid[:, :4] == -10000).all()
+            assert (valid[:, pos + 1 :] == -10000).all()
+    assert (base.cpu()[2:10, 512] == 1024).all()
+    assert (base.cpu()[[0, 1, 10], 512] == 512).all()
     print("QSA decode B64 and prefill index PASS")
 
 
@@ -125,6 +143,26 @@ def validate_pack_batch(batch):
             samples.append((time.perf_counter() - start) * 1000 / 3)
         return statistics.median(samples)
 
+    def legacy():
+        return pack_decode(selection, table, k, v, fused=False)
+
+    def peak(fn):
+        torch.npu.synchronize()
+        torch.npu.reset_peak_memory_stats()
+        start = torch.npu.memory_allocated()
+        result = fn()
+        torch.npu.synchronize()
+        return result, torch.npu.max_memory_allocated() - start
+
+    def compare_packed():
+        ref, before = peak(legacy)
+        actual, after = peak(pack)
+        for a, b in zip(ref, actual, strict=True):
+            assert torch.equal(a.cpu(), b.cpu())
+        print("EXACT", batch, before, after, flush=True)
+
+    compare_packed()
+    print("OLD_PACK", batch, bench(legacy), flush=True)
     old = bench(baseline)
     move = bench(pack)
     new = bench(fast)

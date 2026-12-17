@@ -50,7 +50,7 @@ at::Tensor GateMix(const at::Tensor& x, const at::Tensor& gate, int64_t width)
 
 std::tuple<at::Tensor, at::Tensor> CombineNorm(
     const at::Tensor& x, const at::Tensor& block, const at::Tensor& inj,
-    const at::Tensor& gamma, double epsilon)
+    const at::Tensor& gamma, double epsilon, int64_t padded)
 {
     Check(x, x, 8192);
     Check(x, block, 2048);
@@ -65,11 +65,15 @@ std::tuple<at::Tensor, at::Tensor> CombineNorm(
                 std::isfinite(epsilon) && epsilon > 0, "invalid HC affine or epsilon");
     const c10_npu::OptionalNPUGuard guard(x.device());
     auto y = at::empty(x.sizes(), x.options());
-    auto z = at::empty(x.sizes(), x.options());
+    if (padded == 0) {
+        padded = x.size(0);
+    }
+    TORCH_CHECK(padded >= x.size(0) && padded <= x.size(0) + 128, "invalid HC temporary row count");
+    auto z = at::empty({padded, 8192}, x.options());
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     const auto status = aclrtlaunch_q4_310p_combine_norm(
         std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), block.data_ptr(), inj.data_ptr(),
-        gamma.data_ptr(), y.data_ptr(), z.data_ptr(), x.size(0), inj.stride(0), static_cast<float>(epsilon));
+        gamma.data_ptr(), y.data_ptr(), z.data_ptr(), x.size(0), inj.stride(0), static_cast<float>(epsilon), padded);
     TORCH_CHECK(status == ACL_SUCCESS, "combine_norm launch failed: ", status);
     return {y, z};
 }
@@ -91,7 +95,7 @@ at::Tensor PleConv(const at::Tensor& x, const at::Tensor& weight, bool decode)
     return out;
 }
 void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor& ids,
-               at::Tensor outK, at::Tensor outV)
+               at::Tensor outK, at::Tensor outV, const std::optional<at::Tensor>& meta)
 {
     TORCH_CHECK(ids.is_privateuseone() && ids.scalar_type() == at::kInt && ids.dim() == 2 &&
                 ids.size(1) == 16 && ids.size(0) > 0 && ids.is_contiguous() && ids.storage_offset() % 8 == 0,
@@ -102,7 +106,18 @@ void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor&
                     t->storage_offset() % 16 == 0 && t->dim() == 4 && t->size(0) > 0 && t->size(0) < (1 << 18) &&
                     t->size(1) == 16 && t->size(2) == 64 && t->size(3) == 16, "expected 64-token NZ pages");
     }
-    TORCH_CHECK(value.size(0) == key.size(0) && outK.size(0) == ids.size(0) && outV.size(0) == ids.size(0),
+    int64_t stride = 0;
+    int64_t pages = ids.size(0);
+    if (meta) {
+        stride = meta->size(1);
+        TORCH_CHECK(meta->device() == ids.device() && meta->scalar_type() == at::kInt &&
+                    meta->dim() == 2 && meta->is_contiguous() && meta->storage_offset() % 8 == 0 &&
+                    stride >= 8 && stride <= 256 && stride % 8 == 0 &&
+                    meta->size(0) * 32 == pages && !outK.is_alias_of(*meta) && !outV.is_alias_of(*meta),
+                    "expected padded QSA block tables with row lengths");
+        pages = meta->size(0) * 33;
+    }
+    TORCH_CHECK(value.size(0) == key.size(0) && outK.size(0) == pages && outV.size(0) == pages,
                 "inconsistent page counts");
     TORCH_CHECK(!outK.is_alias_of(outV) && !outK.is_alias_of(key) && !outK.is_alias_of(value) &&
                 !outV.is_alias_of(key) && !outV.is_alias_of(value) &&
@@ -111,16 +126,16 @@ void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor&
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     const auto status = aclrtlaunch_q4_310p_pack_pages(
         8, stream, key.data_ptr(), value.data_ptr(), ids.data_ptr(), outK.data_ptr(), outV.data_ptr(),
-        ids.size(0), key.size(0));
+        meta ? meta->data_ptr() : ids.data_ptr(), pages, key.size(0), stride);
     TORCH_CHECK(status == ACL_SUCCESS, "QSA page packing failed: ", status);
 }
 } // namespace
 
 TORCH_LIBRARY(qwen4_310p, m) {
-    m.def("pack_pages(Tensor key, Tensor value, Tensor ids, Tensor(a!) out_k, Tensor(b!) out_v) -> ()");
+    m.def("pack_pages(Tensor key, Tensor value, Tensor ids, Tensor(a!) out_k, Tensor(b!) out_v, Tensor? meta=None) -> ()");
     m.def("hc_silu(Tensor projected) -> Tensor");
     m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
-    m.def("combine_norm(Tensor x, Tensor block, Tensor injection, Tensor gamma, float eps) -> (Tensor, Tensor)");
+    m.def("combine_norm(Tensor x, Tensor block, Tensor injection, Tensor gamma, float eps, int padded=0) -> (Tensor, Tensor)");
     m.def("gate_mix(Tensor x, Tensor gate, int width) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
