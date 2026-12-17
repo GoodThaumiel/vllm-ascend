@@ -15,7 +15,7 @@ from unittest.mock import patch
 from prepare_w8a8 import description
 
 
-def run(config_path, manifest, root):
+def run(config_path, manifest, root, ablate=False):
     from vllm.engine.arg_utils import EngineArgs
 
     shutil.copy(config_path, root / "config.json")
@@ -184,7 +184,7 @@ def run(config_path, manifest, root):
                 for state in layer.linear_attn.kv_cache:
                     state.zero_()
 
-        def measure(batch, n, past):
+        def measure(batch, n, past, mixed=False):
             def timed(tag, f):
                 reset()
                 y = f()
@@ -212,28 +212,30 @@ def run(config_path, manifest, root):
                 assert y.cpu().isfinite().all()
 
             decode = n == batch
-            length = n // batch
+            lengths = [1] * (batch - 1) + [n - batch + 1] if mixed else [n // batch] * batch
+            history = [past] * (batch - 1) + [0] if mixed else [past] * batch
+            nd = lengths.count(1)
             ids = torch.arange(n, dtype=torch.long) % 4096
-            offsets = torch.arange(batch + 1, dtype=torch.int32) * length
-            rows = tuple(Row(i * length, (i + 1) * length, past, i) for i in range(batch))
+            offsets = torch.tensor([0] + lengths).cumsum(0).int()
+            rows = tuple(Row(int(offsets[i]), int(offsets[i + 1]), history[i], i) for i in range(batch))
             step = Step(rows, ids, offsets, torch.zeros(batch, 2, dtype=torch.long))
-            pos = (torch.arange(length) + past).repeat(batch).to(dev)
+            pos = torch.cat([torch.arange(h, h + count) for h, count in zip(history, lengths)]).to(dev)
             update_cos_sin(pos)
             gd = GDNAttentionMetadata(
-                0 if decode else batch,
-                0 if decode else n,
-                batch if decode else 0,
-                n if decode else 0,
+                batch - nd,
+                n - nd,
+                nd,
+                nd,
                 0,
                 0,
                 n,
-                has_initial_state=torch.full((batch,), past > 0, dtype=torch.bool, device=dev),
+                has_initial_state=torch.tensor([h > 0 for h in history], dtype=torch.bool, device=dev),
                 non_spec_query_start_loc=offsets.to(dev),
                 non_spec_state_indices_tensor=torch.arange(1, batch + 1, device=dev, dtype=torch.int32),
             )
             gd.non_spec_chunk_host_offsets = offsets.long()
             state = AscendAttentionState.DecodeOnly if decode else AscendAttentionState.ChunkedPrefill
-            lens = torch.full((batch,), length + past, dtype=torch.int32)
+            lens = torch.tensor(lengths, dtype=torch.int32) + torch.tensor(history, dtype=torch.int32)
             at = AscendMetadata(
                 attn_state=state,
                 num_actual_tokens=n,
@@ -243,15 +245,12 @@ def run(config_path, manifest, root):
                 seq_lens_cpu=lens,
                 seq_lens_list=lens.tolist(),
                 block_tables=torch.arange(batch * 66, dtype=torch.int32, device=dev).view(batch, 66),
-                slot_mapping=(torch.arange(batch) * 4224 + past)[:, None]
-                .add(torch.arange(length)[None, :])
-                .int()
-                .flatten()
-                .to(dev),
+                slot_mapping=pos.int()
+                + torch.repeat_interleave(torch.arange(batch, dtype=torch.int32) * 4224, torch.tensor(lengths)).to(dev),
                 query_start_loc=offsets.to(dev),
                 causal=True,
             )
-            set_query_lens_cpu(at, torch.full((batch,), length, dtype=torch.int32))
+            set_query_lens_cpu(at, torch.tensor(lengths, dtype=torch.int32))
             md = {layer.linear_attn.prefix: gd for layer in layers[:3]}
             md[att.attn.layer_name] = at
             with (
@@ -312,19 +311,125 @@ def run(config_path, manifest, root):
                     print("prefill GMM calls", gmm.call_count)
                 assert torch.isfinite(logits).all() and logits.abs().max() > 0
                 print("logits", logits.abs().max().item())
+                from functools import partial
+
+                if ablate and decode:
+                    from vllm_ascend._310p.ops import qwen4_qsa
+
+                    with patch.object(
+                        qwen4_qsa, "sparse_splitfuse", partial(qwen4_qsa.sparse_splitfuse, compact=False)
+                    ):
+                        reset()
+                        old = run_model().cpu().float()
+                        timed("masked_decode", lambda: run_q4(True))
+                    print("LOGIT_DIFF", (old - logits).abs().max().item(), flush=True)
+                    torch.testing.assert_close(logits, old, atol=0.002, rtol=0.01)
+                if mixed:
+                    from vllm_ascend._310p.ops.qwen4_index import additive_mask
+
+                    ix = att.indexer
+                    with patch.object(ix, "select", partial(ix.select, batch_prefix=False)):
+                        reset()
+                        baseline_logits = run_model().cpu()
+                        timed("rowwise", lambda: run_q4(True))
+                    torch.testing.assert_close(logits, baseline_logits.float(), atol=0, rtol=0)
+                    qk, _ = ix.index_qk_proj(x)
+                    for variant in range(2):
+                        test_rows = (
+                            rows
+                            if not variant
+                            else tuple(
+                                Row(i, i + 1, h, 62 - i)
+                                for i, h in enumerate([5, 2047, 2050, 2051] + list(range(3700, 3759)))
+                            )
+                            + (rows[-1],)
+                        )
+                        initial = (torch.randn_like(ix.keys), torch.randn_like(ix.tail))
+                        for batched in (False, True):
+                            ix.keys.copy_(initial[0])
+                            ix.tail.copy_(initial[1])
+                            result = ix.select(qk, test_rows, att.rotary_emb.cos_sin_cache, batch_prefix=batched)
+                            mask = additive_mask(*result, 4224, dev).cpu()
+                            if not batched:
+                                ref = mask, ix.keys.cpu(), ix.tail.cpu()
+                            else:
+                                for label, a, b in zip(
+                                    ("keys", "tail", "mask"),
+                                    (ix.keys.cpu(), ix.tail.cpu(), mask),
+                                    (ref[1], ref[2], ref[0]),
+                                ):
+                                    print("CHECK", variant, label, int((a != b).sum()), flush=True)
+                                    torch.testing.assert_close(a, b, atol=0, rtol=0)
                 timed("q36", run_q3)
+                if ablate:
+                    with patch.object(type(att), "forward", Qwen3NextAttention.forward):
+                        timed("hc_only", run_q4)
                 timed("q4", run_q4)
                 timed("q4_ple", lambda: run_q4(True))
 
-        for batch, n, past in [
-            (64, 64, 3799),
-            (64, 64, 3800),
-            (1, 3600, 0),
-            (1, 2102, 1498),
-            (2, 7200, 0),
-            (3, 6306, 1498),
-        ]:
-            measure(batch, n, past)
+                if ablate:
+                    from vllm_ascend._310p.ops.qwen4_index import additive_mask
+                    from vllm_ascend._310p.ops.qwen4_qsa import sparse_splitfuse
+
+                    def probe(key, fn):
+                        fn()
+                        times = []
+                        for _ in range(5):
+                            torch.npu.synchronize()
+                            start = time.perf_counter()
+                            for _ in range(3):
+                                fn()
+                            torch.npu.synchronize()
+                            times.append(round((time.perf_counter() - start) * 1000 / 3, 4))
+                        print("PART", n, past, key, statistics.median(times), times, flush=True)
+
+                    hc = layers[2].attn_hyper_connection
+                    h = x.repeat(1, 4)
+                    projection = hc.input_mix_weight_down_block_inject(h)
+                    inj = projection[:, 256:260]
+                    low = torch.ops.qwen4_310p.hc_silu(projection)
+                    up = hc.input_mix_weight_up(low).contiguous()
+                    probe("combine", lambda: torch.ops.qwen4_310p.combine_norm(h, x, inj, hc.hc_norm.weight, 1e-6))
+                    probe("down", lambda: hc.input_mix_weight_down_block_inject(h))
+                    probe("silu", lambda: torch.ops.qwen4_310p.hc_silu(projection))
+                    probe("up", lambda: hc.input_mix_weight_up(low))
+                    probe("gate", lambda: torch.ops.qwen4_310p.gate_mix(h, up, 2048))
+                    probe("hc", lambda: hc.combine_and_mix(h, x, inj))
+                    probe("ple", lambda: layers[1].ple(h, ids_npu, offsets, step.history))
+
+                    def index():
+                        return att.indexer(x, step, att.rotary_emb.cos_sin_cache)
+
+                    probe("index", index)
+                    selection = index()
+                    probe("mask", lambda: additive_mask(*selection, 4224, dev))
+                    impl = att.attn.impl
+                    impl.qwen4_selection = selection
+                    try:
+                        q = x.view(-1, 8, 256)
+                        out = torch.empty_like(q)
+                        probe("mask_pa", lambda: sparse_splitfuse(impl, q, at, out, compact=False))
+                        if decode:
+                            print("CACHE_FORMAT", torch_npu.get_npu_format(impl.key_cache), impl.key_cache.shape)
+                            probe("pack_pa", lambda: sparse_splitfuse(impl, q, at, out))
+                    finally:
+                        impl.qwen4_selection = None
+
+        if ablate:
+            measure(64, 3663, 3799, True)
+            measure(64, 64, 3799)
+            measure(64, 64, 3800)
+            measure(1, 3600, 0)
+        else:
+            for batch, n, past in [
+                (64, 64, 3799),
+                (64, 64, 3800),
+                (1, 3600, 0),
+                (1, 2102, 1498),
+                (2, 7200, 0),
+                (3, 6306, 1498),
+            ]:
+                measure(batch, n, past)
         torch.distributed.destroy_process_group()
 
 
@@ -332,7 +437,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("index", type=Path, help="model.safetensors.index.json or a names-only manifest")
+    parser.add_argument("--ablate", action="store_true")
     args = parser.parse_args()
     index = json.loads(args.index.read_text())
     with tempfile.TemporaryDirectory() as temp:
-        run(args.config, index.get("weight_map", index), Path(temp))
+        run(args.config, index.get("weight_map", index), Path(temp), args.ablate)

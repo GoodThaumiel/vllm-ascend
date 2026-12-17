@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 text QSA. Positions count tokens, group indices count completed quartets."""
 
+from dataclasses import dataclass
+
 import torch
 
 GROUP = 4
@@ -42,8 +44,27 @@ def select_blocks(q, keys, first_position):
     return scores.topk(TOP, dim=-1, sorted=False).indices
 
 
+@dataclass(frozen=True)
+class MixedSelection:
+    """One packed decode prefix followed by the usual per-request chunks."""
+
+    count: int
+    decode: tuple[torch.Tensor, torch.Tensor] | None
+    chunks: list[torch.Tensor | None]
+
+
 def additive_mask(rows, selected, width, device):
     """Produce an additive mask over *logical* KV columns, before the page lookup."""
+    if isinstance(selected, MixedSelection):
+        n = selected.count
+        if selected.decode is None:
+            lengths = torch.tensor([r.past + 1 for r in rows[:n]], device="cpu", dtype=torch.int32).to(device)
+            prefix = (
+                torch.arange(width, device=device, dtype=torch.int32)[None, :] >= lengths[:, None]
+            ).half() * -10000.0
+        else:
+            prefix = decode_mask(selected.decode, width)
+        return torch.cat((prefix, additive_mask(rows[n:], selected.chunks, width, device)))
     if isinstance(selected, tuple):
         return decode_mask(selected, width)
     columns = torch.arange(width, device=device, dtype=torch.int32)
@@ -117,3 +138,29 @@ def decode_mask(selected, width):
     allowed = (blocks > 0).unsqueeze(2).expand(-1, -1, GROUP).reshape(len(lengths), width)
     valid = (allowed | (columns[None, :] >= complete[:, None])) & (columns[None, :] < lengths[:, None])
     return (~valid).half() * -10000.0
+
+
+def pack_decode(selected, table, key, value):
+    """Decode with 512 complete groups and 0–3 tail tokens per request."""
+    import torch_npu
+
+    indices, lengths = selected
+    n = indices.size(0)
+    # Reserve one spare page for the partial quartet. For exact multiples
+    # of four repeat group zero there, avoiding a read past a full KV page.
+    tail = torch.where(lengths % 4 == 0, 0, lengths // 4)
+    groups = torch.cat((indices.int(), tail[:, None].expand(-1, 16)), 1)
+    physical = table.gather(1, (groups // 16).long()) * 16 + groups % 16
+    pages = n * 33
+
+    def allocate():
+        return torch_npu.empty_with_format(size=(pages, 16, 64, 16), dtype=key.dtype, device=key.device, acl_format=29)
+
+    compact_k, compact_v = allocate(), allocate()
+    torch.ops.qwen4_310p.pack_pages(key, value, physical.view(-1, 16), compact_k, compact_v)
+    return (
+        compact_k,
+        compact_v,
+        torch.arange(pages, dtype=torch.int32, device=key.device).view(n, 33),
+        2048 + lengths % 4,
+    )

@@ -9,7 +9,7 @@ import torch
 
 # Pure CPU contracts, independent of the optional 310P extension and vLLM install.
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_ascend/_310p/ops"), *sys.path]):
-    from qwen4_index import additive_mask, compress, decode_index, rotate, select_blocks
+    from qwen4_index import MixedSelection, additive_mask, compress, decode_index, rotate, select_blocks
     from qwen4_state import RequestSlots, Row, Step, ngram_ids
     from qwen4_weights import quantize_fused_experts, quantize_rows
 
@@ -136,6 +136,19 @@ class TestQSA(unittest.TestCase):
                 keep = keys[row.slot, :groups, 0].topk(min(groups, 512)).indices
                 expected.view(-1, 4)[keep] = 0
                 self.assertTrue(torch.equal(mask[i], expected))
+
+    def test_mixed_prefix_and_sparse_chunk(self):
+        indices = torch.arange(1, 513).reshape(1, -1)
+        for past in (3, 2052):
+            rows = (Row(0, 1, 10, 2), Row(1, 2, past, 1), Row(2, 5, 2050, 0))
+            chunk = indices.expand(2, -1)
+            decode = None
+            if past == 2052:
+                # Extra top-k entries on the short row must be masked.
+                decode = (torch.stack((torch.arange(512), indices[0])), torch.tensor([11, 2053]))
+            expected = additive_mask(rows, [None, indices if decode else None, chunk], 2112, "cpu")
+            actual = additive_mask(rows, MixedSelection(2, decode, [chunk]), 2112, "cpu")
+            self.assertTrue(torch.equal(actual, expected))
 
     def test_partial_rope(self):
         x = torch.randn(19, 4, 128)

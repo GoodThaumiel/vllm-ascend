@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise actual Qwen4 TP2 head geometry and arbitrary non-causal holes on 310P."""
 
+import statistics
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -48,11 +50,105 @@ def validate_index():
     print("QSA decode B64 and prefill index PASS")
 
 
+def validate_pack():
+    torch.ops.load_library(str(Path(__file__).resolve().parent / "build/libqwen4_310p_torch.so"))
+    for batch in (8, 32, 64):
+        validate_pack_batch(batch)
+
+
+def validate_pack_batch(batch):
+    from qwen4_index import decode_mask, pack_decode
+
+    lengths = [2052, 2053, 2054, 2055, 2112, 2113, 4199, 4200] if batch == 8 else [3800 - i % 31 for i in range(batch)]
+    nblocks = batch * 66
+    blocks = torch.randperm(nblocks).reshape(batch, 66).int()
+    # The runner may expose extra unused page columns.
+    table = torch.nn.functional.pad(blocks, (0, 4), value=-1).npu()
+    idx = torch.stack([torch.randperm(n // 4)[:512] for n in lengths])
+    device_lengths = torch.tensor(lengths, dtype=torch.int32, device="npu")
+    selection = (idx.npu(), device_lengths)
+
+    def nz(t):
+        return torch_npu.npu_format_cast(t.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+
+    def make():
+        return nz(torch.randn(nblocks, 16, 64, 16, dtype=torch.float16, device="npu"))
+
+    k, v = make(), make()
+    q = torch.randn(batch, 8, 256, dtype=torch.float16, device="npu")
+    original = torch.empty_like(q)
+    output = torch.empty_like(q)
+    ones = torch.ones(batch, dtype=torch.int32)
+
+    def baseline():
+        mask = nz(nd_to_nz_spec(decode_mask(selection, 70 * 64)))
+        torch_npu._npu_paged_attention_splitfuse(
+            query=q,
+            key_cache=k,
+            value_cache=v,
+            block_table=table,
+            seq_len=ones,
+            context_lens=device_lengths,
+            num_heads=8,
+            num_kv_heads=1,
+            scale_value=1 / 16,
+            mask=mask,
+            out=original,
+        )
+
+    def pack():
+        return pack_decode(selection, table, k, v)
+
+    def fast():
+        ck, cv, bt, counts = pack()
+        torch_npu._npu_paged_attention(
+            query=q,
+            key_cache=ck,
+            value_cache=cv,
+            block_table=bt,
+            context_lens=counts,
+            num_heads=8,
+            num_kv_heads=1,
+            scale_value=1 / 16,
+            out=output,
+        )
+
+    def bench(fn):
+        fn()
+        torch.npu.synchronize()
+        samples = []
+        for _ in range(7):
+            start = time.perf_counter()
+            for _ in range(3):
+                fn()
+            torch.npu.synchronize()
+            samples.append((time.perf_counter() - start) * 1000 / 3)
+        return statistics.median(samples)
+
+    old = bench(baseline)
+    move = bench(pack)
+    new = bench(fast)
+    a, b = original.cpu().float(), output.cpu().float()
+    print("PACK", batch, old, move, new, float((a - b).abs().max()), float((a - b).norm() / a.norm()), flush=True)
+    torch.testing.assert_close(a, b, atol=0.002, rtol=0.01)
+    if batch == 8:
+        ck, cv, _, counts = pack()
+        for raw, packed in ((k, ck), (v, cv)):
+            src = raw.cpu().transpose(1, 2).reshape(nblocks, 64, 256)
+            dst = packed.cpu().transpose(1, 2).reshape(batch, -1, 256)
+            for i, n in enumerate(lengths):
+                cols = torch.cat(((idx[i, :, None] * 4 + torch.arange(4)).flatten(), torch.arange(n // 4 * 4, n)))
+                ref = src[blocks[i, cols // 64], cols % 64]
+                assert counts.cpu()[i] == len(cols)
+                assert torch.equal(ref, dst[i, : len(cols)])
+
+
 def probe(page=64):
     torch.manual_seed(19)
     torch.npu.set_device(0)
     torch.npu.set_compile_mode(jit_compile=False)
     validate_index()
+    validate_pack()
     for lengths, widths in [([2052, 2211], [1, 7]), ([4011, 13], [129, 13]), ([4200], [1])]:
         pages = (max(lengths) + page - 1) // page
         count = pages * len(lengths)

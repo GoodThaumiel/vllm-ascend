@@ -26,6 +26,6 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 torch.ops.load_library(str(Path("build/libqwen4_310p_torch.so").resolve()))
-for op in ("gate_mix", "hc_silu", "combine_norm", "ple_conv"):
+for op in ("gate_mix", "hc_silu", "combine_norm", "ple_conv", "pack_pages"):
     print(getattr(torch.ops.qwen4_310p, op))
 PY

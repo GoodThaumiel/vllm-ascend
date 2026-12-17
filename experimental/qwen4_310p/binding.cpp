@@ -9,6 +9,7 @@
 #include "aclrtlaunch_q4_310p_combine_norm.h"
 #include "aclrtlaunch_q4_310p_gate_mix.h"
 #include "aclrtlaunch_q4_310p_hc_silu.h"
+#include "aclrtlaunch_q4_310p_pack_pages.h"
 #include "aclrtlaunch_q4_310p_ple_conv.h"
 
 namespace {
@@ -89,15 +90,41 @@ at::Tensor PleConv(const at::Tensor& x, const at::Tensor& weight, bool decode)
     TORCH_CHECK(status == ACL_SUCCESS, "ple_conv launch failed: ", status);
     return out;
 }
+void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor& ids,
+               at::Tensor outK, at::Tensor outV)
+{
+    TORCH_CHECK(ids.is_privateuseone() && ids.scalar_type() == at::kInt && ids.dim() == 2 &&
+                ids.size(1) == 16 && ids.size(0) > 0 && ids.is_contiguous() && ids.storage_offset() % 8 == 0,
+                "expected aligned physical quartet indices");
+    const at::Tensor* tensors[] = {&key, &value, &outK, &outV};
+    for (const auto* t : tensors) {
+        TORCH_CHECK(t->device() == ids.device() && t->scalar_type() == at::kHalf && t->is_contiguous() &&
+                    t->storage_offset() % 16 == 0 && t->dim() == 4 && t->size(0) > 0 && t->size(0) < (1 << 18) &&
+                    t->size(1) == 16 && t->size(2) == 64 && t->size(3) == 16, "expected 64-token NZ pages");
+    }
+    TORCH_CHECK(value.size(0) == key.size(0) && outK.size(0) == ids.size(0) && outV.size(0) == ids.size(0),
+                "inconsistent page counts");
+    TORCH_CHECK(!outK.is_alias_of(outV) && !outK.is_alias_of(key) && !outK.is_alias_of(value) &&
+                !outV.is_alias_of(key) && !outV.is_alias_of(value) &&
+                !outK.is_alias_of(ids) && !outV.is_alias_of(ids), "compact pages must own separate storage");
+    const c10_npu::OptionalNPUGuard guard(key.device());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_pack_pages(
+        8, stream, key.data_ptr(), value.data_ptr(), ids.data_ptr(), outK.data_ptr(), outV.data_ptr(),
+        ids.size(0), key.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "QSA page packing failed: ", status);
+}
 } // namespace
 
 TORCH_LIBRARY(qwen4_310p, m) {
+    m.def("pack_pages(Tensor key, Tensor value, Tensor ids, Tensor(a!) out_k, Tensor(b!) out_v) -> ()");
     m.def("hc_silu(Tensor projected) -> Tensor");
     m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
     m.def("combine_norm(Tensor x, Tensor block, Tensor injection, Tensor gamma, float eps) -> (Tensor, Tensor)");
     m.def("gate_mix(Tensor x, Tensor gate, int width) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
+    m.impl("pack_pages", PackPages);
     m.impl("hc_silu", HcSilu);
     m.impl("ple_conv", PleConv);
     m.impl("combine_norm", CombineNorm);

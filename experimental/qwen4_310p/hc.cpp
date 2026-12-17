@@ -121,7 +121,8 @@ extern "C" __global__ __aicore__ void q4_310p_combine_norm(
     zGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(normalized), rows * D);
     TPipe pipe;
     TBuf<TPosition::VECCALC> ioBuf, valuesBuf, tmpBuf, gammaBuf, blockBuf, scratchBuf;
-    pipe.InitBuffer(ioBuf, (D + H + 16) * sizeof(half));
+    constexpr uint32_t SLOT = D + H + 16;
+    pipe.InitBuffer(ioBuf, 2 * SLOT * sizeof(half));
     pipe.InitBuffer(valuesBuf, D * sizeof(float));
     pipe.InitBuffer(tmpBuf, D * sizeof(float));
     pipe.InitBuffer(gammaBuf, D * sizeof(float));
@@ -147,14 +148,36 @@ extern "C" __global__ __aicore__ void q4_310p_combine_norm(
     PipeBarrier<PIPE_V>();
     Adds(gamma, gamma, 1.0f, D);
     Sync<HardEvent::V_MTE2>();
-    for (uint32_t t = GetBlockIdx(); t < rows; t += GetBlockNum()) {
-        DataCopy(io[D + H], iGm[t * stride], 16);
-        DataCopy(io[D], bGm[t * H], H);
-        DataCopy(io, xGm[t * D], D);
-        Sync<HardEvent::MTE2_V>();
-        Cast(scalar, io[D + H], RoundMode::CAST_NONE, C);
-        Cast(b, io[D], RoundMode::CAST_NONE, H);
-        Cast(v, io, RoundMode::CAST_NONE, D);
+    // Each slot holds its input and both successive outputs. Do not reuse
+    // it until the previous normalized GM store has drained.
+    const uint32_t first = GetBlockIdx();
+    const uint32_t step = GetBlockNum();
+    if (first >= rows) {
+        return;
+    }
+    DataCopy(io[D + H], iGm[first * stride], 16);
+    DataCopy(io[D], bGm[first * H], H);
+    DataCopy(io, xGm[first * D], D);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    uint32_t slot = 0;
+    for (uint32_t t = first; t < rows; t += step) {
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        const uint32_t other = SLOT - slot;
+        const uint32_t next = t + step;
+        if (next < rows) {
+            if (t != first) {
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            DataCopy(io[other + D + H], iGm[next * stride], 16);
+            DataCopy(io[other + D], bGm[next * H], H);
+            DataCopy(io[other], xGm[next * D], D);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        }
+        auto current = io[slot];
+        slot = other;
+        Cast(scalar, current[D + H], RoundMode::CAST_NONE, C);
+        Cast(b, current[D], RoundMode::CAST_NONE, H);
+        Cast(v, current, RoundMode::CAST_NONE, D);
         PipeBarrier<PIPE_V>();
         Muls(scalar, scalar, -0.25f, C);
         Duplicate(inv, 0.0f, 8);
@@ -173,12 +196,12 @@ extern "C" __global__ __aicore__ void q4_310p_combine_norm(
         PipeBarrier<PIPE_V>();
         Add(v, v, tmp, D);
         PipeBarrier<PIPE_V>();
-        Cast(io, v, RoundMode::CAST_NONE, D);
+        Cast(current, v, RoundMode::CAST_NONE, D);
         Sync<HardEvent::V_MTE3>();
-        DataCopy(yGm[t * D], io, D);
+        DataCopy(yGm[t * D], current, D);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         // The residual is rounded before RMS, including the value used for variance.
-        Cast(v, io, RoundMode::CAST_NONE, D);
+        Cast(v, current, RoundMode::CAST_NONE, D);
         PipeBarrier<PIPE_V>();
         Mul(tmp, v, v, D);
         PipeBarrier<PIPE_V>();
@@ -205,10 +228,12 @@ extern "C" __global__ __aicore__ void q4_310p_combine_norm(
         Mul(v, v, gamma, D);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         PipeBarrier<PIPE_V>();
-        Cast(io, v, RoundMode::CAST_NONE, D);
+        Cast(current, v, RoundMode::CAST_NONE, D);
         Sync<HardEvent::V_MTE3>();
-        DataCopy(zGm[t * D], io, D);
-        Sync<HardEvent::MTE3_MTE2>();
+        DataCopy(zGm[t * D], current, D);
+        if (next + step < rows) {
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        }
     }
 }
 

@@ -10,7 +10,18 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
-from .qwen4_index import FIRST_SPARSE, GROUP, TOP, additive_mask, compress, decode_index, rotate, select_blocks
+from .qwen4_index import (
+    FIRST_SPARSE,
+    GROUP,
+    TOP,
+    MixedSelection,
+    additive_mask,
+    compress,
+    decode_index,
+    pack_decode,
+    rotate,
+    select_blocks,
+)
 
 
 class Indexer310(nn.Module):
@@ -42,10 +53,21 @@ class Indexer310(nn.Module):
         qk, _ = self.index_qk_proj(hidden)
         if step.dummy:
             return None
-        if len(step.rows) > 1 and step.rows[-1].end == len(step.rows):
-            return decode_index(qk, step.rows, self.keys, self.tail, cache, self.q_layernorm, self.k_layernorm)
+        return self.select(qk, step.rows, cache)
+
+    def select(self, qk, rows, cache, *, batch_prefix=True):
+        # MRv1 normally orders decode rows first. Only batch the contiguous
+        # prefix. A singleton elsewhere remains on the original chunk path.
+        n = next((i for i, r in enumerate(rows) if r.end != i + 1), len(rows)) if batch_prefix else 0
+        packed = None
+        if n > 1:
+            packed = decode_index(qk, rows[:n], self.keys, self.tail, cache, self.q_layernorm, self.k_layernorm)
+            if n == len(rows):
+                return packed
+        else:
+            n = 0
         selected = []
-        for row in step.rows:
+        for row in rows[n:]:
             q, k = qk[row.start : row.end].split((512, 128), -1)
             first = row.past // GROUP
             pooled = compress(row, k, self.tail[row.slot])
@@ -62,9 +84,11 @@ class Indexer310(nn.Module):
             q = self.q_layernorm(q[start - row.past :].reshape(-1, 128)).view(-1, 4, 128)
             q = rotate(q, cache[start:length])
             selected.append(select_blocks(q, keys[: length // GROUP], start))
-        if all(indices is None for indices in selected):
+        if packed is None and all(indices is None for indices in selected):
             return None
-        return step.rows, selected
+        if n:
+            return rows, MixedSelection(n, None if packed is None else packed[1], selected)
+        return rows, selected
 
 
 class QSA310(Qwen3NextAttention):
@@ -92,7 +116,7 @@ class QSA310(Qwen3NextAttention):
             impl.qwen4_selection = None
 
 
-def sparse_splitfuse(impl, query, metadata, output):
+def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
     import torch_npu
 
     from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, nd_to_nz_spec
@@ -104,6 +128,39 @@ def sparse_splitfuse(impl, query, metadata, output):
     width = table.size(1) * impl.key_cache.size(2)
     if any(row.past + length > width for row, length in zip(rows, lengths)) or total > query.size(0):
         raise RuntimeError("Qwen4 QSA row exceeds the bound paged KV table")
+    # Pack only full sparse decode rows. Never drop a short request, a
+    # prefill chunk, or a partial block because another row reached TOP.
+    if (
+        compact
+        and isinstance(selected, tuple)
+        and total == len(rows)
+        and 8 <= total <= 64
+        and min(row.past for row in rows) >= FIRST_SPARSE - 1
+        and impl.num_heads == 8
+        and impl.num_kv_heads == 1
+        and impl.key_cache.shape[1:] == (16, 64, 16)
+        and impl.key_cache.dtype == torch.float16
+        and table.dtype == torch.int32
+        and impl.key_cache.is_contiguous()
+        and impl.value_cache.is_contiguous()
+        and impl.key_cache.shape == impl.value_cache.shape
+        and torch_npu.get_npu_format(impl.key_cache) == ACL_FORMAT_FRACTAL_NZ
+        and torch_npu.get_npu_format(impl.value_cache) == ACL_FORMAT_FRACTAL_NZ
+        and hasattr(torch.ops.qwen4_310p, "pack_pages")
+    ):
+        k, v, page_ids, lengths_npu = pack_decode(selected, table, impl.key_cache, impl.value_cache)
+        torch_npu._npu_paged_attention(
+            query=query[:total],
+            key_cache=k,
+            value_cache=v,
+            block_table=page_ids,
+            context_lens=lengths_npu,
+            num_heads=impl.num_heads,
+            num_kv_heads=1,
+            scale_value=impl.scale,
+            out=output[:total],
+        )
+        return output
     mask = additive_mask(rows, selected, width, query.device)
     nz = torch_npu.npu_format_cast(nd_to_nz_spec(mask).contiguous(), ACL_FORMAT_FRACTAL_NZ)
     torch_npu._npu_paged_attention_splitfuse(
