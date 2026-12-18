@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 DIST = "qwen36_310p_patch"
 VERSION = "0.1.0"
 ROOT = Path(__file__).resolve().parents[1]
+BASE_VERSIONS = {"vllm": "0.30.0", "vllm-ascend": "0.30.0", "torch": "2.10.0", "torch-npu": "2.10.0.post7"}
 OPERATOR_LIBRARIES = {
     "dflash_310p_torch": "dflash_310p_kernel",
     "rgdr_v310_cube_fp16_torch": "rgdr_v310_cube_fp16_kernel",
@@ -73,7 +74,9 @@ def install_operators(source: Path, package: Path) -> dict[str, str]:
 def build(args: argparse.Namespace) -> None:
     if sys.platform != "linux" or platform.machine() != "aarch64" or sys.version_info[:2] != (3, 12):
         raise SystemExit("Build the wheel in the Linux AArch64 Python 3.12 base image.")
-    versions = {name: importlib.metadata.version(name) for name in ("vllm", "vllm-ascend", "torch", "torch-npu")}
+    versions = {name: importlib.metadata.version(name) for name in BASE_VERSIONS}
+    if any(versions[name].split("+", 1)[0] != expected for name, expected in BASE_VERSIONS.items()):
+        raise SystemExit(f"The wheel must be assembled in the v0.30.0-310p base image: {versions}")
     base = args.base_package or stock_package()
     package_source = ROOT / "vllm_ascend"
     if base.resolve() == package_source.resolve():
@@ -104,13 +107,13 @@ def build(args: argparse.Namespace) -> None:
         )
         metadata = staging / f"{DIST}-{VERSION}.dist-info"
         metadata.mkdir()
+        # The wheel layers onto a complete image. Resolving the base image's
+        # transitive requirements during installation can replace its pinned runtime.
         (metadata / "METADATA").write_text(
             "Metadata-Version: 2.1\n"
             f"Name: {DIST.replace('_', '-')}\nVersion: {VERSION}\n"
             "Summary: Qwen3.6-35B-A3B operator patch for vLLM-Ascend on 310P3\n"
-            "Requires-Python: >=3.12,<3.13\n"
-            "Requires-Dist: vllm==0.30.0\nRequires-Dist: vllm-ascend==0.30.0\n"
-            "Requires-Dist: torch==2.10.0\nRequires-Dist: torch-npu==2.10.0.post7\n",
+            "Requires-Python: >=3.12,<3.13\n",
             encoding="utf-8",
         )
         (metadata / "WHEEL").write_text(
