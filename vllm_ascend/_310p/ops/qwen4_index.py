@@ -209,6 +209,21 @@ def pack_decode(selected, table, key, value, *, fused=True, graph=None):
     )
 
 
+def graph_scores(q, keys, key_slots):
+    # Hold the FP16 rounding point before the original FP32 head reduction.
+    if (
+        q.device.type == "npu"
+        and q.size(0) in (32, 64)
+        and q.dtype == keys.dtype == torch.float16
+        and keys.shape[1:] == (1050, 128)
+        and keys.size(0) <= 1024
+        and q.is_contiguous()
+        and hasattr(torch.ops.qwen4_310p, "index_dot")
+    ):
+        return torch.ops.qwen4_310p.index_dot(q.flatten(1), keys, key_slots).float().relu().sum(1)
+    return _score(q, keys.index_select(0, key_slots))
+
+
 def graph_index(qk, inputs, keys, tail, cache, q_norm, k_norm):
     """Fixed work per lane. The request order and quartet phase change on every replay."""
     n = qk.size(0)
@@ -220,7 +235,7 @@ def graph_index(qk, inputs, keys, tail, cache, q_norm, k_norm):
     rotated = _decode_rope(k_norm(pooled)[:, None], cache.index_select(0, starts))
     keys.view(-1, 128).index_copy_(0, key_ids, rotated.squeeze(1))
     q = _decode_rope(q_norm(q.reshape(-1, 128)).view(n, 4, 128), cache.index_select(0, positions))
-    scores = _score(q, keys.index_select(0, key_slots))
+    scores = graph_scores(q, keys, key_slots)
     scores.masked_fill_(inputs.invalid[:n], -float("inf"))
     return _rank(scores)
 
@@ -239,3 +254,54 @@ def graph_mask(indices, invalid, width, offsets):
     return torch.nn.functional.pad(
         mask.unsqueeze(2).expand(-1, -1, GROUP).reshape(n, -1), (0, width - mask.size(1) * GROUP)
     )
+
+
+def sparse_layout(rows, selected):
+    """For each query, point to its top-512 row or -1 for causal attention."""
+    n = rows[-1].end
+    layout = torch.zeros(((n + 15) // 16 * 16, 2), device="cpu", dtype=torch.int32)
+    layout[:, 1] = -1
+    parts = []
+    count = 0
+    if isinstance(selected, MixedSelection):
+        count = selected.count
+        layout[:count, 0] = torch.tensor([r.past + 1 for r in rows[:count]], dtype=torch.int32, device="cpu")
+        if selected.decode is not None:
+            layout[:count, 1] = torch.arange(count, dtype=torch.int32, device="cpu")
+            parts.append(selected.decode[0])
+        rows, selected = rows[count:], selected.chunks
+    start = count if parts else 0
+    for row, groups in zip(rows, selected, strict=True):
+        length = row.end - row.start
+        layout[row.start : row.end, 0] = torch.arange(
+            row.past + 1, row.past + length + 1, dtype=torch.int32, device="cpu"
+        )
+        if groups is not None:
+            m = groups.size(0)
+            layout[row.end - m : row.end, 1] = torch.arange(start, start + m, dtype=torch.int32, device="cpu")
+            start += m
+            parts.append(groups)
+    return layout, parts
+
+
+def sparse_nz(rows, selected, width, device):
+    """Fuse causality, block selection, tail and the final NZ transpose."""
+    if (
+        isinstance(selected, tuple)
+        or not 2048 <= rows[-1].end <= 8192
+        or width > 8192
+        or width % 16
+        or not hasattr(torch.ops.qwen4_310p, "sparse_mask")
+    ):
+        return None
+    layout, parts = sparse_layout(rows, selected)
+    if not parts:
+        return None
+    import torch_npu
+
+    ids = parts[0] if len(parts) == 1 else torch.cat(parts)
+    out = torch_npu.empty_with_format(
+        size=(1, width // 16, len(layout), 16), dtype=torch.float16, device=device, acl_format=29
+    )
+    torch.ops.qwen4_310p.sparse_mask(ids.int().contiguous(), layout.to(device), out)
+    return out

@@ -78,3 +78,74 @@ extern "C" __global__ __aicore__ void q4_310p_pack_pages(
         slot = 2 * PAGE - slot;
     }
 }
+
+// Build the additive mask in its final [width/16, padded_rows, 16]
+// layout. Each core owns complete query rows. The metadata pair is
+// (visible length, selection row), with -1 for ordinary causal rows.
+extern "C" __global__ __aicore__ void q4_310p_sparse_mask(
+    GM_ADDR groups, GM_ADDR layout, GM_ADDR mask, uint32_t rows, uint32_t width, uint32_t selected)
+{
+    constexpr uint32_t TILE = 8;
+    constexpr uint32_t MAX_WIDTH = 8192;
+    GlobalTensor<int32_t> ids, meta;
+    GlobalTensor<half> out;
+    ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(groups), selected * 512);
+    meta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(layout), rows * 2);
+    out.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(mask), rows * width);
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> maskBuf, groupsBuf, metaBuf;
+    pipe.InitBuffer(maskBuf, TILE * MAX_WIDTH * sizeof(half));
+    pipe.InitBuffer(groupsBuf, TILE * 512 * sizeof(int32_t));
+    pipe.InitBuffer(metaBuf, TILE * 2 * sizeof(int32_t));
+    auto m = maskBuf.Get<half>();
+    auto words = m.ReinterpretCast<int32_t>();
+    auto g = groupsBuf.Get<int32_t>();
+    auto info = metaBuf.Get<int32_t>();
+    const DataCopyParams stripes{static_cast<uint16_t>(width / 16), 1, 0, static_cast<uint16_t>(rows - 1)};
+    for (uint32_t r = GetBlockIdx() * TILE; r < rows; r += GetBlockNum() * TILE) {
+        DataCopy(info, meta[r * 2], TILE * 2);
+        Duplicate(m, static_cast<half>(-10000.0f), TILE * width);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t j = 0; j < TILE; ++j) {
+            const uint32_t id = info.GetValue(j * 2 + 1);
+            if (id < selected) {
+                DataCopy(g[j * 512], ids[id * 512], 512);
+            } else {
+                const uint32_t len = info.GetValue(j * 2);
+                // A zero length marks an unused padded row.
+                Duplicate(m[j * width], static_cast<half>(0), len && len < width ? len : width);
+            }
+        }
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        for (uint32_t j = 0; j < TILE; ++j) {
+            if (static_cast<uint32_t>(info.GetValue(j * 2 + 1)) >= selected) {
+                continue;
+            }
+            const uint32_t len = info.GetValue(j * 2);
+            const uint32_t valid = len < width ? len : width;
+            for (uint32_t k = 0; k < 512; ++k) {
+                const uint32_t id = g.GetValue(j * 512 + k);
+                if (id < valid / 4) {
+                    const uint32_t offset = j * (width / 2) + id * 2;
+                    words.SetValue(offset, 0);
+                    words.SetValue(offset + 1, 0);
+                }
+            }
+            for (uint32_t p = valid - valid % 4; p < valid; ++p) {
+                m.SetValue(j * width + p, static_cast<half>(0));
+            }
+        }
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        for (uint32_t j = 0; j < TILE; ++j) {
+            DataCopy(out[(r + j) * 16], m[j * width], stripes);
+        }
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+}

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Four-layer FULL_DECODE_ONLY replay checks. No HTTP or real checkpoint required."""
 
+import os
+
 import torch
 from profile_window import sample
 from vllm.config import CUDAGraphMode
@@ -29,6 +31,7 @@ def profile_step(captured_graphs, cfg, model, step, ids, pos, at, reset, forward
             t[1 : n + 1].clone() for layer in layers[:3] for t in layer.linear_attn.kv_cache
         ]
 
+    reference = None
     for label, fn in (("q4", forward), ("q36", control)):
         ctx.qwen4_decode = None
         ctx.cudagraph_runtime_mode = CUDAGraphMode.NONE
@@ -41,6 +44,10 @@ def profile_step(captured_graphs, cfg, model, step, ids, pos, at, reset, forward
             y = sample(label + ("_mixed" if mixed else "_prefill"), fn)
             torch.testing.assert_close(y.cpu(), ref, atol=0.002, rtol=0.01)
             print("EAGER", label, n, flush=True)
+            if label == "q4" and os.getenv("Q4_PAIRED"):
+                from paired_boundary import check_and_time
+
+                check_and_time(captured_graphs, cfg, model, step, reset, forward, None, prepare, control, n)
             continue
 
         expected = snapshot()
@@ -127,4 +134,12 @@ def profile_step(captured_graphs, cfg, model, step, ids, pos, at, reset, forward
             at.slot_mapping.copy_(torch.arange(n, dtype=torch.int32) * 4224 + 3799)
             at.seq_lens.fill_(3800)
             ctx.qwen4_step = step
+        if label == "q4":
+            reference = wrapper
+        elif os.getenv("Q4_PAIRED"):
+            from paired_boundary import check_and_time
+
+            ctx.qwen4_step = step
+            prepare()
+            check_and_time(captured_graphs, cfg, model, step, reset, forward, reference, prepare, wrapper, n)
         del captured

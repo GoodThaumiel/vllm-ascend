@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context
 from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.models.qwen4_exp.common.ple import copy_ple_embedding_shard_
 
+from .qwen4_hc import grouped_norm
 from .qwen4_state import ngram_ids
 
 
@@ -71,6 +72,10 @@ class NGramEmbedding310(ple_layer.Qwen4ExpNGramEmbedding):
         return result
 
 
+def _use_ple_gate(q):
+    return q.device.type == "npu" and q.size(0) > 64 and hasattr(torch.ops.qwen4_310p, "ple_gate")
+
+
 class PLE310(ple_layer.Qwen4ExpPLELayer):
     def __init__(self, config, vllm_config, **kwargs):
         super().__init__(config, vllm_config, **kwargs)
@@ -100,12 +105,19 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
         )
         key, _ = self.key_proj(embedded)
         value, _ = self.value_proj(embedded)
-        q = self.norm_query(hidden_states)
-        k = self.norm_key(key)
-        dot = (k.float() * q.float()).view(-1, 4, 2048).sum(-1, keepdim=True) / math.sqrt(2048)
+        q = grouped_norm(self.norm_query, hidden_states)
+        k = grouped_norm(self.norm_key, key)
+        fast = _use_ple_gate(q)
+        product = torch.ops.qwen4_310p.product(k, q) if fast else k.float() * q.float()
+        dot = product.view(-1, 4, 2048).sum(-1, keepdim=True) / math.sqrt(2048)
+        del product
         gate = torch.sigmoid(dot.sign() * dot.abs().clamp_min(1e-6).sqrt())
-        gated = (gate * value.float().unsqueeze(1)).flatten(1).half()
-        normalized = self.norm_conv(gated)
+        if fast:
+            factors = gate.view(-1, 4)
+            gated = torch.ops.qwen4_310p.ple_gate(value.contiguous(), torch.cat((factors, factors), dim=1))
+        else:
+            gated = (gate * value.float().unsqueeze(1)).flatten(1).half()
+        normalized = grouped_norm(self.norm_conv, gated)
         taps = self.conv1d.weight.view(8192, 4).t().contiguous()
         out = torch.empty_like(normalized)
         count = len(step.rows) if graph is None else hidden_states.size(0)

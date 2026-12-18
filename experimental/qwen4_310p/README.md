@@ -4,6 +4,8 @@
 
 ## 容器内更新
 
+从 `581266b` 更新时，重新运行 `bash experimental/qwen4_310p/build.sh`。只需要重建 Qwen4 扩展，保留现有公共库。HC 与 PLE 归一化、门控布局、QSA 掩码和索引按形状自动选择，服务参数不变。内核库和 Torch 绑定需成对更新。见[四层对照和适用范围](LOOP_581266b.md)。
+
 从 `fda178e` 更新后，重新运行本目录的 `build.sh` 以启用 HC 上投影门控融合和 QSA 索引 RoPE。复用旧库会回退这两个算子。参见[第三轮的收益、回退及验证范围](LOOP_fda178e.md)。
 
 从 `723544c` 更新时需重新构建 Qwen4 扩展。HC 增加临时投影行数，QSA 增加页表和有效长度参数，旧动态库缺少这两个接口。公共算子和服务启动参数保持不变。参见[差异算子第二轮实测](LOOP_723544c.md)。
@@ -60,7 +62,7 @@ QUANT=(--quantization ascend)
 
 PLE 仍保留 CPU 查表，图前写入固定输入，图内执行 TP 归约和 PLE 计算。QSA 用设备张量更新历史和选择集合。
 ATB 限制注意力物理页的 token 数乘 head_dim 不超过 16384。256 维头使用 64-token 物理页，保留 runner 对逻辑块的拆分。
-使用 9cfe11c 构建的扩展即可。详见 [ACLGraph 验证记录](ACLGRAPH.md)。
+基础图模式与新算子的测量分开记录。图模式详见 [ACLGraph 验证记录](ACLGRAPH.md)。
 
 ```bash
 vllm serve "$MODEL" "${QUANT[@]}" --tokenizer "$TOKENIZER" \

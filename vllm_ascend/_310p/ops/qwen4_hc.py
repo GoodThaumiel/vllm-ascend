@@ -53,6 +53,27 @@ def _can_fuse_up(n, layer):
     )
 
 
+def grouped_norm(layer, x):
+    # HC at the first layer / PLE boundary has no pending injection. PLE's
+    # query, key and convolution use the same four independent RMS groups.
+    if (
+        x.device.type == "npu"
+        and x.ndim == 2
+        and x.shape[1] == 8192
+        and layer.group_size == 2048
+        and x.dtype == layer.weight.dtype == torch.float16
+        and hasattr(torch.ops.qwen4_310p, "affine")
+    ):
+        # Retain the reference FP32 reduction tree and rsqrt even for decode.
+        # A one-ULP change in the grouped RMS can alter a later greedy token.
+        eps = layer.eps if hasattr(layer, "eps") else layer.variance_epsilon
+        x = x.contiguous()
+        r = torch.ops.qwen4_310p.square(x).view(-1, 4, 2048)
+        inverse = torch.rsqrt(r.mean(dim=-1, keepdim=True) + eps).reshape(-1, 4)
+        return torch.ops.qwen4_310p.affine(x, layer.weight, torch.cat((inverse, inverse), dim=1))
+    return layer(x)
+
+
 class GatedResidual310(GatedResidual):
     def __init__(self, config, use_combine=True, prefix=""):
         if (config.hc_count, config.hidden_size, config.hc_lowrank) != (4, 2048, 256):
@@ -61,18 +82,26 @@ class GatedResidual310(GatedResidual):
         super().__init__(replace(config, params_dtype=torch.float16), use_combine=use_combine, prefix=prefix)
 
     def _mix(self, x, normalized):
+        n = x.size(0)
+        fused = _can_fuse_up(n, self.input_mix_weight_up)
+        packed = fused and self.use_combine and hasattr(torch.ops.qwen4_310p, "group_norm")
         injection = None
         if self.use_combine:
             projected = self.input_mix_weight_down_block_inject(normalized)
-            activated = torch.ops.qwen4_310p.hc_silu(projected)
+            # Trim temporary down-projection padding before transposing K.
+            activated = (
+                torch.ops.qwen4_310p.hc_silu(projected[:n], True) if packed else torch.ops.qwen4_310p.hc_silu(projected)
+            )
             injection = projected[:, 256:260]
         else:
             down = self.input_mix_weight_down(normalized)
             activated = torch.nn.functional.silu(down.float() * 0.25).half()
-        n = x.size(0)
-        if _can_fuse_up(n, self.input_mix_weight_up):
+        if fused:
             # Only the low-rank down projection needs the previous shape hint.
-            mixed = torch.ops.qwen4_310p.project_gate(normalized[:n], activated[:n], self.input_mix_weight_up.weight)
+            args = normalized[:n], activated[:n], self.input_mix_weight_up.weight
+            mixed = (
+                torch.ops.qwen4_310p.project_gate(*args, True) if packed else torch.ops.qwen4_310p.project_gate(*args)
+            )
             return x, mixed, injection[:n] if injection is not None else None
         up = self.input_mix_weight_up(activated)
         if normalized.size(0) != n:
@@ -84,7 +113,7 @@ class GatedResidual310(GatedResidual):
         return x, mixed, injection
 
     def mix(self, hidden_states):
-        return self._mix(hidden_states, self.hc_norm(hidden_states))
+        return self._mix(hidden_states, grouped_norm(self.hc_norm, hidden_states))
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         x, normalized = torch.ops.qwen4_310p.combine_norm(
@@ -99,6 +128,8 @@ class GatedResidual310(GatedResidual):
 
     def combine(self, hidden_states, block_output, injection):
         # The PLE boundary consumes the materialized HC state before the next norm.
+        if hidden_states.device.type == "npu" and hasattr(torch.ops.qwen4_310p, "combine"):
+            return torch.ops.qwen4_310p.combine(hidden_states.contiguous(), block_output.contiguous(), injection)
         scale = 2 * torch.sigmoid(injection.float() * 0.25)
         update = block_output.float()[:, None, :] * scale[:, :, None]
         return (hidden_states.float() + update.flatten(1)).half()

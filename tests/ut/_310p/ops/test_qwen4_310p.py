@@ -19,6 +19,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
         graph_mask,
         rotate,
         select_blocks,
+        sparse_layout,
     )
     from qwen4_state import DecodeInputs, RequestSlots, Row, Step, ngram_ids
     from qwen4_weights import quantize_fused_experts, quantize_rows
@@ -34,6 +35,19 @@ def batch(ids, tokens, past):
 
 
 class TestGraph(unittest.TestCase):
+    def test_sparse_layout(self):
+        rows = [Row(0, 1, 2050, 3), Row(1, 2, 3799, 2), Row(2, 5, 0, 1), Row(5, 9, 2050, 0)]
+        ids = torch.arange(512).repeat(5, 1)
+        sel = MixedSelection(2, (ids[:2], torch.tensor([2051, 3800])), [None, ids[2:]])
+        layout, parts = sparse_layout(rows, sel)
+        self.assertEqual(layout[:9, 0].tolist(), [2051, 3800, 1, 2, 3, 2051, 2052, 2053, 2054])
+        self.assertEqual(layout[:9, 1].tolist(), [0, 1, -1, -1, -1, -1, 2, 3, 4])
+        self.assertEqual(layout[9:].tolist(), [[0, -1]] * 7)
+        self.assertTrue(torch.equal(torch.cat(parts), ids))
+        layout, parts = sparse_layout(rows, MixedSelection(2, None, [None, ids[2:]]))
+        self.assertEqual(layout[:9, 1].tolist(), [-1] * 6 + [0, 1, 2])
+        self.assertEqual(len(parts), 1)
+
     def test_compact_dynamic_lengths(self):
         graph = DecodeInputs(8, 4200, "cpu")
         for lengths in ([2047, 2048, 2049, 2050, 2051, 2052, 3800, 3801], [2, 3, 4], [4200]):

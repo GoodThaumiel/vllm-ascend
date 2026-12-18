@@ -8,10 +8,18 @@
 #include <algorithm>
 #include <cmath>
 #include "aclrtlaunch_q4_310p_combine_norm.h"
+#include "aclrtlaunch_q4_310p_combine.h"
+#include "aclrtlaunch_q4_310p_group_norm.h"
+#include "aclrtlaunch_q4_310p_affine.h"
+#include "aclrtlaunch_q4_310p_square.h"
+#include "aclrtlaunch_q4_310p_product.h"
+#include "aclrtlaunch_q4_310p_ple_gate.h"
 #include "aclrtlaunch_q4_310p_gate_mix.h"
 #include "aclrtlaunch_q4_310p_hc_silu.h"
 #include "aclrtlaunch_q4_310p_index_rope.h"
 #include "aclrtlaunch_q4_310p_pack_pages.h"
+#include "aclrtlaunch_q4_310p_sparse_mask.h"
+#include "aclrtlaunch_q4_310p_index_dot.h"
 #include "aclrtlaunch_q4_310p_ple_conv.h"
 #include "aclrtlaunch_q4_310p_project_gate.h"
 
@@ -46,10 +54,11 @@ at::Tensor IndexRope(const at::Tensor& x, const at::Tensor& cache)
     return out;
 }
 
-at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Tensor& w)
+at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Tensor& w, bool packed)
 {
     Check(x, x, 8192);
     Check(x, low, 256);
+    TORCH_CHECK(!packed || x.size(0) <= 65535, "packed stride exceeds DMA range");
     TORCH_CHECK(Plain(x) && Plain(low) && w.device() == x.device() && w.scalar_type() == at::kHalf &&
                 w.dim() == 2 && w.size(0) == 8192 && w.size(1) == 256 && w.storage_offset() == 0 &&
                 w.is_contiguous() && at_npu::native::custom_ops::get_npu_format(w) == ACL_FORMAT_FRACTAL_NZ,
@@ -58,19 +67,19 @@ at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Ten
     auto out = at::empty({x.size(0), 2048}, x.options());
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     const auto status = aclrtlaunch_q4_310p_project_gate(
-        8, stream, x.data_ptr(), low.data_ptr(), w.data_ptr(), out.data_ptr(), x.size(0));
+        8, stream, x.data_ptr(), low.data_ptr(), w.data_ptr(), out.data_ptr(), x.size(0), packed);
     TORCH_CHECK(status == ACL_SUCCESS, "HC project_gate launch failed: ", status);
     return out;
 }
 
-at::Tensor HcSilu(const at::Tensor& x)
+at::Tensor HcSilu(const at::Tensor& x, bool packed)
 {
     Check(x, x, 272);
     const c10_npu::OptionalNPUGuard guard(x.device());
     auto out = at::empty({x.size(0), 256}, x.options());
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     const auto status = aclrtlaunch_q4_310p_hc_silu(
-        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), out.data_ptr(), x.size(0));
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), out.data_ptr(), x.size(0), packed);
     TORCH_CHECK(status == ACL_SUCCESS, "HC SiLU launch failed: ", status);
     return out;
 }
@@ -90,9 +99,7 @@ at::Tensor GateMix(const at::Tensor& x, const at::Tensor& gate, int64_t width)
     return out;
 }
 
-std::tuple<at::Tensor, at::Tensor> CombineNorm(
-    const at::Tensor& x, const at::Tensor& block, const at::Tensor& inj,
-    const at::Tensor& gamma, double epsilon, int64_t padded)
+void CheckInjection(const at::Tensor& x, const at::Tensor& block, const at::Tensor& inj)
 {
     Check(x, x, 8192);
     Check(x, block, 2048);
@@ -102,6 +109,103 @@ std::tuple<at::Tensor, at::Tensor> CombineNorm(
                 inj.storage().nbytes() / 2 >= static_cast<size_t>(
                     inj.storage_offset() + (x.size(0) - 1) * 272 + 16),
                 "expected injection view of padded [T,272] projection");
+    TORCH_CHECK(Plain(x) && Plain(block) && Plain(inj), "expected plain residual inputs");
+}
+
+at::Tensor GroupNorm(const at::Tensor& x, const at::Tensor& gamma, double epsilon)
+{
+    Check(x, x, 8192);
+    TORCH_CHECK(gamma.device() == x.device() && gamma.scalar_type() == at::kHalf &&
+                gamma.is_contiguous() && gamma.storage_offset() % 16 == 0 && gamma.numel() == 8192 &&
+                std::isfinite(epsilon) && epsilon > 0 && Plain(x) && Plain(gamma), "invalid grouped RMSNorm");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty(x.sizes(), x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_group_norm(
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), gamma.data_ptr(), y.data_ptr(),
+        x.size(0), static_cast<float>(epsilon));
+    TORCH_CHECK(status == ACL_SUCCESS, "group_norm launch failed: ", status);
+    return y;
+}
+
+at::Tensor Square(const at::Tensor& x)
+{
+    Check(x, x, 8192);
+    TORCH_CHECK(Plain(x), "expected plain HC input");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty(x.sizes(), x.options().dtype(at::kFloat));
+    const auto status = aclrtlaunch_q4_310p_square(
+        std::min<int64_t>(8, x.size(0)), c10_npu::getCurrentNPUStream().stream(),
+        x.data_ptr(), y.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "HC square launch failed: ", status);
+    return y;
+}
+
+at::Tensor Product(const at::Tensor& x, const at::Tensor& other)
+{
+    Check(x, x, 8192);
+    Check(x, other, 8192);
+    TORCH_CHECK(Plain(x) && Plain(other), "expected plain PLE inputs");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty(x.sizes(), x.options().dtype(at::kFloat));
+    const auto status = aclrtlaunch_q4_310p_product(
+        8, c10_npu::getCurrentNPUStream().stream(), x.data_ptr(), other.data_ptr(), y.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "PLE product launch failed: ", status);
+    return y;
+}
+
+at::Tensor PleGate(const at::Tensor& x, const at::Tensor& factors)
+{
+    Check(x, x, 2048);
+    TORCH_CHECK(factors.device() == x.device() && factors.scalar_type() == at::kFloat &&
+                factors.dim() == 2 && factors.size(0) == x.size(0) && factors.size(1) == 8 &&
+                factors.is_contiguous() && factors.storage_offset() % 8 == 0 && Plain(factors) && Plain(x),
+                "invalid PLE scales");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty({x.size(0), 8192}, x.options());
+    const auto status = aclrtlaunch_q4_310p_ple_gate(
+        8, c10_npu::getCurrentNPUStream().stream(), x.data_ptr(), factors.data_ptr(), y.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "PLE gate launch failed: ", status);
+    return y;
+}
+
+at::Tensor Affine(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& inverse)
+{
+    Check(x, x, 8192);
+    TORCH_CHECK(gamma.device() == x.device() && gamma.scalar_type() == at::kHalf &&
+                gamma.is_contiguous() && gamma.storage_offset() % 16 == 0 && gamma.numel() == 8192 &&
+                Plain(x) && Plain(gamma), "invalid grouped affine");
+    TORCH_CHECK(inverse.device() == x.device() && inverse.scalar_type() == at::kFloat &&
+                inverse.dim() == 2 && inverse.size(0) == x.size(0) && inverse.size(1) == 8 &&
+                inverse.is_contiguous() && inverse.storage_offset() % 8 == 0 && Plain(inverse),
+                "invalid grouped inverse RMS");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty(x.sizes(), x.options());
+    const auto status = aclrtlaunch_q4_310p_affine(
+        std::min<int64_t>(8, x.size(0)), c10_npu::getCurrentNPUStream().stream(),
+        x.data_ptr(), gamma.data_ptr(), inverse.data_ptr(), y.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "affine launch failed: ", status);
+    return y;
+}
+
+at::Tensor Combine(const at::Tensor& x, const at::Tensor& block, const at::Tensor& inj)
+{
+    CheckInjection(x, block, inj);
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto y = at::empty(x.sizes(), x.options());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto status = aclrtlaunch_q4_310p_combine(
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), block.data_ptr(), inj.data_ptr(),
+        y.data_ptr(), x.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "combine launch failed: ", status);
+    return y;
+}
+
+std::tuple<at::Tensor, at::Tensor> CombineNorm(
+    const at::Tensor& x, const at::Tensor& block, const at::Tensor& inj,
+    const at::Tensor& gamma, double epsilon, int64_t padded)
+{
+    CheckInjection(x, block, inj);
     TORCH_CHECK(gamma.device() == x.device() && gamma.scalar_type() == at::kHalf &&
                 gamma.is_contiguous() && gamma.storage_offset() % 16 == 0 && gamma.numel() == 8192 &&
                 std::isfinite(epsilon) && epsilon > 0, "invalid HC affine or epsilon");
@@ -136,6 +240,47 @@ at::Tensor PleConv(const at::Tensor& x, const at::Tensor& weight, bool decode)
     TORCH_CHECK(status == ACL_SUCCESS, "ple_conv launch failed: ", status);
     return out;
 }
+at::Tensor IndexDot(const at::Tensor& q, const at::Tensor& keys, const at::Tensor& slots)
+{
+    Check(q, q, 512);
+    TORCH_CHECK(q.size(0) <= 64 && q.size(0) % 8 == 0 && Plain(q) &&
+                keys.device() == q.device() && keys.scalar_type() == at::kHalf &&
+                keys.dim() == 3 && keys.size(0) > 0 && keys.size(0) <= 1024 &&
+                keys.size(1) == 1050 && keys.size(2) == 128 && keys.storage_offset() % 16 == 0 &&
+                keys.is_contiguous() && Plain(keys), "invalid QSA keys");
+    TORCH_CHECK(slots.device() == q.device() && slots.scalar_type() == at::kLong &&
+                slots.dim() == 1 && slots.size(0) == q.size(0) && slots.is_contiguous() &&
+                slots.storage_offset() % 4 == 0 && Plain(slots), "invalid QSA slots");
+    const c10_npu::OptionalNPUGuard guard(q.device());
+    auto out = at::empty({q.size(0), 4, 1056}, q.options());
+    const auto status = aclrtlaunch_q4_310p_index_dot(
+        8, c10_npu::getCurrentNPUStream().stream(), q.data_ptr(), keys.data_ptr(), slots.data_ptr(),
+        out.data_ptr(), q.size(0), keys.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "QSA dot launch failed: ", status);
+    return out.narrow(2, 0, 1050);
+}
+
+void SparseMask(const at::Tensor& groups, const at::Tensor& layout, at::Tensor out)
+{
+    TORCH_CHECK(groups.is_privateuseone() && groups.scalar_type() == at::kInt && groups.dim() == 2 &&
+                groups.size(1) == 512 && groups.size(0) > 0 && groups.is_contiguous() && Plain(groups) &&
+                groups.storage_offset() % 8 == 0, "expected int32 QSA selections");
+    TORCH_CHECK(layout.device() == groups.device() && layout.scalar_type() == at::kInt &&
+                layout.dim() == 2 && layout.size(1) == 2 && layout.size(0) >= groups.size(0) &&
+                layout.size(0) <= 8192 && layout.size(0) % 16 == 0 && layout.is_contiguous() && Plain(layout) &&
+                layout.storage_offset() % 8 == 0, "invalid QSA row layout");
+    TORCH_CHECK(out.device() == groups.device() && out.scalar_type() == at::kHalf &&
+                out.dim() == 4 && out.size(0) == 1 && out.size(1) > 0 && out.size(1) <= 512 &&
+                out.size(2) == layout.size(0) && out.size(3) == 16 && out.is_contiguous() &&
+                out.storage_offset() == 0 && !out.is_alias_of(groups) && !out.is_alias_of(layout) &&
+                at_npu::native::custom_ops::get_npu_format(out) == ACL_FORMAT_FRACTAL_NZ, "invalid NZ QSA mask");
+    const c10_npu::OptionalNPUGuard guard(out.device());
+    const auto status = aclrtlaunch_q4_310p_sparse_mask(
+        8, c10_npu::getCurrentNPUStream().stream(), groups.data_ptr(), layout.data_ptr(), out.data_ptr(),
+        layout.size(0), out.size(1) * 16, groups.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "QSA mask launch failed: ", status);
+}
+
 void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor& ids,
                at::Tensor outK, at::Tensor outV, const std::optional<at::Tensor>& meta)
 {
@@ -174,20 +319,36 @@ void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor&
 } // namespace
 
 TORCH_LIBRARY(qwen4_310p, m) {
+    m.def("index_dot(Tensor q, Tensor keys, Tensor slots) -> Tensor");
+    m.def("sparse_mask(Tensor groups, Tensor layout, Tensor(a!) out) -> ()");
     m.def("pack_pages(Tensor key, Tensor value, Tensor ids, Tensor(a!) out_k, Tensor(b!) out_v, Tensor? meta=None) -> ()");
     m.def("index_rope(Tensor x, Tensor cache) -> Tensor");
-    m.def("project_gate(Tensor x, Tensor low, Tensor weight) -> Tensor");
-    m.def("hc_silu(Tensor projected) -> Tensor");
+    m.def("project_gate(Tensor x, Tensor low, Tensor weight, bool packed=False) -> Tensor");
+    m.def("hc_silu(Tensor projected, bool packed=False) -> Tensor");
     m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
+    m.def("group_norm(Tensor x, Tensor gamma, float eps) -> Tensor");
+    m.def("combine(Tensor x, Tensor block, Tensor injection) -> Tensor");
+    m.def("product(Tensor x, Tensor other) -> Tensor");
+    m.def("ple_gate(Tensor x, Tensor factors) -> Tensor");
+    m.def("square(Tensor x) -> Tensor");
+    m.def("affine(Tensor x, Tensor gamma, Tensor inverse) -> Tensor");
     m.def("combine_norm(Tensor x, Tensor block, Tensor injection, Tensor gamma, float eps, int padded=0) -> (Tensor, Tensor)");
     m.def("gate_mix(Tensor x, Tensor gate, int width) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
+    m.impl("index_dot", IndexDot);
+    m.impl("sparse_mask", SparseMask);
     m.impl("pack_pages", PackPages);
     m.impl("index_rope", IndexRope);
     m.impl("project_gate", ProjectGate);
     m.impl("hc_silu", HcSilu);
     m.impl("ple_conv", PleConv);
+    m.impl("group_norm", GroupNorm);
+    m.impl("combine", Combine);
+    m.impl("product", Product);
+    m.impl("ple_gate", PleGate);
+    m.impl("square", Square);
+    m.impl("affine", Affine);
     m.impl("combine_norm", CombineNorm);
     m.impl("gate_mix", GateMix);
 }

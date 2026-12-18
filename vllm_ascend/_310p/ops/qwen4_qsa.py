@@ -23,6 +23,7 @@ from .qwen4_index import (
     pack_decode,
     rotate,
     select_blocks,
+    sparse_nz,
 )
 
 
@@ -213,8 +214,10 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
             out=output[:n],
         )
         return output
-    mask = additive_mask(rows, selected, width, query.device)
-    nz = torch_npu.npu_format_cast(nd_to_nz_spec(mask).contiguous(), ACL_FORMAT_FRACTAL_NZ)
+    nz = sparse_nz(rows, selected, width, query.device)
+    if nz is None:
+        mask = additive_mask(rows, selected, width, query.device)
+        nz = torch_npu.npu_format_cast(nd_to_nz_spec(mask).contiguous(), ACL_FORMAT_FRACTAL_NZ)
     torch_npu._npu_paged_attention_splitfuse(
         query=query[:total],
         key_cache=impl.key_cache,

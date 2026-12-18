@@ -9,7 +9,7 @@ template <HardEvent Event> __aicore__ inline void Sync()
 }
 
 extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADDR low, GM_ADDR weight,
-                                                           GM_ADDR result, uint32_t rows)
+                                                           GM_ADDR result, uint32_t rows, uint32_t packed)
 {
     // One weight panel covers 32 adjacent output columns in each of four
     // streams. Keep it in L0B while walking M rows at a time.
@@ -65,10 +65,14 @@ extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADD
             if (row < rows)
             {
                 uint16_t len = rows - row < M ? rows - row : M;
-                for (uint32_t kb = 0; kb < 16; ++kb)
-                {
-                    DataCopy(a1.Get<half>()[kb * M * 16], l[row * 256 + kb * 16], DataCopyParams{len, 1, 15, 0});
-                }
+                if (packed) {
+                    DataCopy(a1.Get<half>(), l[row * 16], DataCopyParams{16, len,
+                        static_cast<uint16_t>(rows - len), static_cast<uint16_t>(M - len)});
+                } else
+                    for (uint32_t kb = 0; kb < 16; ++kb)
+                    {
+                        DataCopy(a1.Get<half>()[kb * M * 16], l[row * 256 + kb * 16], DataCopyParams{len, 1, 15, 0});
+                    }
                 Sync<HardEvent::MTE2_MTE1>();
                 auto a = a2.AllocTensor<half>();
                 LoadData2DParams la{};
@@ -144,5 +148,90 @@ extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADD
             }
         }
         b2.FreeTensor(b);
+    }
+}
+
+// The graph already has request slots. Stream those slots directly to
+// Cube, avoiding the full [B, 1050, 128] gather and ND->NZ workspace.
+extern "C" __global__ __aicore__ void q4_310p_index_dot(
+    GM_ADDR q, GM_ADDR keys, GM_ADDR slots, GM_ADDR result, uint32_t rows, uint32_t capacity)
+{
+    constexpr uint32_t K = 128, M = 16, N = 224, S = 1050, P = 1056;
+    TPipe pipe;
+    TBuf<TPosition::A1> a1;
+    TBuf<TPosition::B1> b1;
+    TQue<TPosition::A2, 1> a2;
+    TQue<TPosition::B2, 1> b2;
+    TQue<TPosition::CO1, 1> c1;
+    TQue<TPosition::CO2, 1> c2;
+    TBuf<TPosition::VECCALC> idx;
+    pipe.InitBuffer(a1, M * K * sizeof(half));
+    pipe.InitBuffer(b1, N * K * sizeof(half));
+    pipe.InitBuffer(a2, 1, M * K * sizeof(half));
+    pipe.InitBuffer(b2, 1, N * K * sizeof(half));
+    pipe.InitBuffer(c1, 1, M * N * sizeof(float));
+    pipe.InitBuffer(c2, 1, M * N * sizeof(half));
+    pipe.InitBuffer(idx, 64 * sizeof(int64_t));
+    GlobalTensor<half> query, table, out;
+    GlobalTensor<int32_t> slot;
+    query.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(q), rows * 4 * K);
+    table.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(keys), capacity * S * K);
+    out.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(result), rows * 4 * P);
+    slot.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(slots), rows * 2);
+    auto ids = idx.Get<uint32_t>();
+    DataCopy(idx.Get<int32_t>(), slot, rows * 2);
+    Sync<HardEvent::MTE2_S>();
+    for (uint32_t r = GetBlockIdx(); r < rows; r += GetBlockNum()) {
+        const uint32_t id = ids.GetValue(r * 2);
+        const uint32_t src = id < capacity ? id : 0;
+        for (uint32_t k = 0; k < K / 16; ++k) {
+            DataCopy(a1.Get<half>()[k * M * 16], query[r * 4 * K + k * 16], DataCopyParams{4, 1, 7, 0});
+        }
+        Sync<HardEvent::MTE2_MTE1>();
+        LoadData2DParams la{};
+        la.repeatTimes = K / 16;
+        la.srcStride = 1;
+        auto a = a2.AllocTensor<half>();
+        LoadData(a, a1.Get<half>(), la);
+        a2.EnQue(a);
+        a = a2.DeQue<half>();
+        for (uint32_t i = 0; i < S; i += N) {
+            const uint16_t count = S - i < N ? S - i : N;
+            for (uint32_t k = 0; k < K / 16; ++k) {
+                DataCopy(b1.Get<half>()[k * N * 16], table[(src * S + i) * K + k * 16], DataCopyParams{count, 1, 7, 0});
+            }
+            Sync<HardEvent::MTE2_MTE1>();
+            LoadData2DParams lb{};
+            lb.repeatTimes = K * N / 256;
+            lb.srcStride = 1;
+            auto b = b2.AllocTensor<half>();
+            LoadData(b, b1.Get<half>(), lb);
+            b2.EnQue(b);
+            b = b2.DeQue<half>();
+            Sync<HardEvent::MTE1_MTE2>();
+            MmadParams mm{};
+            mm.m = M;
+            mm.n = N;
+            mm.k = K;
+            mm.cmatrixInitVal = true;
+            auto c = c1.AllocTensor<float>();
+            Mmad(c, a, b, mm);
+            c1.EnQue(c);
+            b2.FreeTensor(b);
+            c = c1.DeQue<float>();
+            DataCopyEnhancedParams drain{};
+            drain.blockMode = BlockMode::BLOCK_MODE_MATRIX;
+            auto z = c2.AllocTensor<half>();
+            DataCopy(z, c, DataCopyParams{1, M * N / 256, 0, 0}, drain);
+            c1.FreeTensor(c);
+            c2.EnQue(z);
+            z = c2.DeQue<half>();
+            for (uint32_t h = 0; h < 4; ++h) {
+                DataCopy(out[(r * 4 + h) * P + i], z[h * 16],
+                         DataCopyParams{static_cast<uint16_t>((count + 15) / 16), 1, 15, 0});
+            }
+            c2.FreeTensor(z);
+        }
+        a2.FreeTensor(a);
     }
 }
