@@ -57,6 +57,63 @@ for a deployment that needs the previous QKVZ memory behavior.
 | 4, 5 | 5, 6 | 6 |
 | 6, 7 | 7, 8 | 8 |
 
+## Build and install from source
+
+Use a fresh checkout inside the official `v0.30.0-310p` base container. The
+editable install builds `vllm_ascend_C` and the ACLNN vendor operators,
+including the GDN H/O implementations. The `mixed192-serve` script builds the
+standalone DFlash, RGDR, GMM, compute WY, Conv1d and norm libraries. A separate
+CMake target builds ReplaySSM verify, compact and cursor. Use the image's
+installed Torch and torch_npu for all three builds.
+
+If the patch wheel is installed in the container, run
+`python3 -m pip uninstall qwen36-310p-patch` before switching to the source
+checkout. The wheel's Python import hook takes precedence over the editable
+installation.
+
+```bash
+set -eo pipefail
+
+git clone --branch replayssm-310-qwen36-patch \
+  https://github.com/GoodThaumiel/vllm-ascend.git vllm-ascend-qwen36-source
+cd vllm-ascend-qwen36-source
+
+cann=/usr/local/Ascend/cann-9.2.1
+jobs=2
+set +o pipefail
+source "$cann/set_env.sh"
+set -o pipefail
+export ASCEND_HOME_PATH="$cann"
+
+SOC_VERSION=ascend310p3 COMPILE_CUSTOM_KERNELS=1 MAX_JOBS="$jobs" \
+  python3 -m pip install --no-build-isolation --no-deps -e .
+
+bash scripts/build_310p_dflash_ops.sh "$cann" "$jobs" mixed192-serve
+
+replay_project="$PWD/experimental/replayssm_sd_310p_ascendc"
+replay_build=$(mktemp -d "$replay_project/build-source.XXXXXX")
+cmake -S "$replay_project" -B "$replay_build" \
+  -DCMAKE_BUILD_TYPE=Release -DSOC_VERSION=Ascend310P3 \
+  -DASCEND_CANN_PACKAGE_PATH="$cann" -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build "$replay_build" --parallel "$jobs" --target replayssm_sd_310p_torch
+
+bundle="$PWD/vllm_ascend/_310p/_operator_libs"
+replay_kernel="$replay_build/lib/libreplayssm_sd_310p_kernel.so"
+if [[ ! -f "$replay_kernel" ]]; then
+  replay_kernel="$replay_build/libreplayssm_sd_310p_kernel.so"
+fi
+install -Dm755 "$replay_build/libreplayssm_sd_310p_torch.so" \
+  "$bundle/libreplayssm_sd_310p_torch.so"
+install -Dm755 "$replay_kernel" "$bundle/lib/libreplayssm_sd_310p_kernel.so"
+
+(cd / && python3 -c 'import vllm_ascend; print(vllm_ascend.__file__)')
+readelf -d "$bundle/libreplayssm_sd_310p_torch.so" | grep -F '$ORIGIN/lib'
+ldd "$bundle/libreplayssm_sd_310p_torch.so" | grep -F "=> $bundle/lib/libreplayssm_sd_310p_kernel.so"
+```
+
+The printed module path should be inside the new source checkout. The
+`vllm serve` command and optimization defaults are the same as for the wheel.
+
 ## Assemble a wheel from validated libraries
 
 Run inside the Linux AArch64 base image. Pass an operator bundle arranged as
