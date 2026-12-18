@@ -27,7 +27,7 @@ import torch
 import torch_npu  # noqa: F401
 torch.ops.load_library(str(Path("build/libqwen4_310p_torch.so").resolve()))
 for op in (
-    "gate_mix", "hc_silu", "combine_norm", "ple_conv", "pack_pages", "project_gate", "index_rope",
+    "direct", "gate_mix", "hc_silu", "combine_norm", "ple_conv", "pack_pages", "project_gate", "index_rope",
     "product", "ple_gate", "square", "affine", "group_norm", "combine", "sparse_mask", "index_dot",
 ):
     print(getattr(torch.ops.qwen4_310p, op))

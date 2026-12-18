@@ -7,6 +7,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <algorithm>
 #include <cmath>
+#include "aclrtlaunch_q4_310p_direct.h"
 #include "aclrtlaunch_q4_310p_combine_norm.h"
 #include "aclrtlaunch_q4_310p_combine.h"
 #include "aclrtlaunch_q4_310p_group_norm.h"
@@ -54,10 +55,11 @@ at::Tensor IndexRope(const at::Tensor& x, const at::Tensor& cache)
     return out;
 }
 
-at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Tensor& w, bool packed)
+at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Tensor& w, bool packed, int64_t mode)
 {
     Check(x, x, 8192);
     Check(x, low, 256);
+    TORCH_CHECK(mode == 0 || (packed && (mode == 1 || mode == 2)), "invalid HC projection mode");
     TORCH_CHECK(!packed || x.size(0) <= 65535, "packed stride exceeds DMA range");
     TORCH_CHECK(Plain(x) && Plain(low) && w.device() == x.device() && w.scalar_type() == at::kHalf &&
                 w.dim() == 2 && w.size(0) == 8192 && w.size(1) == 256 && w.storage_offset() == 0 &&
@@ -67,19 +69,20 @@ at::Tensor ProjectGate(const at::Tensor& x, const at::Tensor& low, const at::Ten
     auto out = at::empty({x.size(0), 2048}, x.options());
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     const auto status = aclrtlaunch_q4_310p_project_gate(
-        8, stream, x.data_ptr(), low.data_ptr(), w.data_ptr(), out.data_ptr(), x.size(0), packed);
+        8, stream, x.data_ptr(), low.data_ptr(), w.data_ptr(), out.data_ptr(), x.size(0), packed, mode);
     TORCH_CHECK(status == ACL_SUCCESS, "HC project_gate launch failed: ", status);
     return out;
 }
 
-at::Tensor HcSilu(const at::Tensor& x, bool packed)
+at::Tensor HcSilu(const at::Tensor& x, bool packed, bool negative)
 {
     Check(x, x, 272);
+    TORCH_CHECK(!negative || packed, "negative activation requires packed layout");
     const c10_npu::OptionalNPUGuard guard(x.device());
     auto out = at::empty({x.size(0), 256}, x.options());
     const auto stream = c10_npu::getCurrentNPUStream().stream();
     const auto status = aclrtlaunch_q4_310p_hc_silu(
-        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), out.data_ptr(), x.size(0), packed);
+        std::min<int64_t>(8, x.size(0)), stream, x.data_ptr(), out.data_ptr(), x.size(0), packed, negative);
     TORCH_CHECK(status == ACL_SUCCESS, "HC SiLU launch failed: ", status);
     return out;
 }
@@ -316,15 +319,44 @@ void PackPages(const at::Tensor& key, const at::Tensor& value, const at::Tensor&
         meta ? meta->data_ptr() : ids.data_ptr(), pages, key.size(0), stride);
     TORCH_CHECK(status == ACL_SUCCESS, "QSA page packing failed: ", status);
 }
+at::Tensor Direct(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &ids,
+                  const at::Tensor &meta)
+{
+    Check(q, q, 2048);
+    TORCH_CHECK(q.size(0) <= 64 && Plain(q), "QSA queries");
+    for (const auto *x : {&k, &v}) {
+        TORCH_CHECK(x->dim() == 4 && x->size(0) > 0 && x->size(0) < (1 << 18) && x->size(1) == 16 &&
+                        x->size(2) == 64 && x->size(3) == 16 && x->scalar_type() == at::kHalf &&
+                        x->device() == q.device() && x->is_contiguous() && x->storage_offset() % 16 == 0 &&
+                        at_npu::native::custom_ops::get_npu_format(*x) == ACL_FORMAT_FRACTAL_NZ,
+                    "invalid QSA cache");
+    }
+    for (const auto *x : {&ids, &meta}) {
+        TORCH_CHECK(x->dim() == 2 && x->size(0) == q.size(0) && x->device() == q.device() && x->is_contiguous() &&
+                        x->scalar_type() == at::kInt && x->storage_offset() % 8 == 0 && Plain(*x),
+                    "invalid QSA ids");
+    }
+    TORCH_CHECK(k.size(0) == v.size(0) && ids.size(1) == 512 && meta.size(1) >= 8 && meta.size(1) <= 256 &&
+                    meta.size(1) % 8 == 0,
+                "invalid QSA geometry");
+    const c10_npu::OptionalNPUGuard guard(q.device());
+    auto y = at::empty(q.sizes(), q.options());
+    const auto status = aclrtlaunch_q4_310p_direct(8, c10_npu::getCurrentNPUStream().stream(), q.data_ptr(),
+                                                   k.data_ptr(), v.data_ptr(), ids.data_ptr(), meta.data_ptr(),
+                                                   y.data_ptr(), q.size(0), k.size(0), meta.size(1));
+    TORCH_CHECK(status == ACL_SUCCESS, "QSA direct launch failed: ", status);
+    return y;
+}
 } // namespace
 
 TORCH_LIBRARY(qwen4_310p, m) {
+    m.def("direct(Tensor q, Tensor k, Tensor v, Tensor ids, Tensor meta) -> Tensor");
     m.def("index_dot(Tensor q, Tensor keys, Tensor slots) -> Tensor");
     m.def("sparse_mask(Tensor groups, Tensor layout, Tensor(a!) out) -> ()");
     m.def("pack_pages(Tensor key, Tensor value, Tensor ids, Tensor(a!) out_k, Tensor(b!) out_v, Tensor? meta=None) -> ()");
     m.def("index_rope(Tensor x, Tensor cache) -> Tensor");
-    m.def("project_gate(Tensor x, Tensor low, Tensor weight, bool packed=False) -> Tensor");
-    m.def("hc_silu(Tensor projected, bool packed=False) -> Tensor");
+    m.def("project_gate(Tensor x, Tensor low, Tensor weight, bool packed=False, int mode=0) -> Tensor");
+    m.def("hc_silu(Tensor projected, bool packed=False, bool negative=False) -> Tensor");
     m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
     m.def("group_norm(Tensor x, Tensor gamma, float eps) -> Tensor");
     m.def("combine(Tensor x, Tensor block, Tensor injection) -> Tensor");
@@ -336,6 +368,7 @@ TORCH_LIBRARY(qwen4_310p, m) {
     m.def("gate_mix(Tensor x, Tensor gate, int width) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
+    m.impl("direct", Direct);
     m.impl("index_dot", IndexDot);
     m.impl("sparse_mask", SparseMask);
     m.impl("pack_pages", PackPages);

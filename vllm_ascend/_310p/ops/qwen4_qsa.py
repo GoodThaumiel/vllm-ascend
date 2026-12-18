@@ -18,6 +18,7 @@ from .qwen4_index import (
     additive_mask,
     compress,
     decode_index,
+    decode_metadata,
     graph_index,
     graph_mask,
     pack_decode,
@@ -130,6 +131,22 @@ class QSA310(Qwen3NextAttention):
             impl.qwen4_selection = None
 
 
+def _direct_decode(query, selected, graph, table, impl, output):
+    n = selected[0].size(0)
+    if not (
+        hasattr(torch.ops.qwen4_310p, "direct")
+        and query.dtype == torch.float16
+        and impl.scale == 1 / 16
+        and query[:n].numel() == n * 2048
+        and 0 < table.size(1) < 256
+    ):
+        return False
+    ids, meta = decode_metadata(selected, table, graph)
+    y = torch.ops.qwen4_310p.direct(query[:n].contiguous().view(n, 2048), impl.key_cache, impl.value_cache, ids, meta)
+    output[:n].copy_(y.view_as(output[:n]))
+    return True
+
+
 def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
     import torch_npu
 
@@ -168,6 +185,8 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
         and torch_npu.get_npu_format(impl.value_cache) == ACL_FORMAT_FRACTAL_NZ
         and hasattr(torch.ops.qwen4_310p, "pack_pages")
     ):
+        if _direct_decode(query, selected, graph, table, impl, output):
+            return output
         args = (selected, table, impl.key_cache, impl.value_cache)
         k, v, page_ids, lengths_npu = pack_decode(*args, graph=graph) if graph is not None else pack_decode(*args)
         torch_npu._npu_paged_attention(

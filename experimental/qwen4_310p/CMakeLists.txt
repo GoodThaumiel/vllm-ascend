@@ -27,6 +27,7 @@ endif()
 include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
 
 ascendc_library(qwen4_310p_kernel SHARED
+    direct.cpp
     gather.cpp
     fusion.cpp
     rope.cpp

@@ -4,6 +4,8 @@
 
 ## 容器内更新
 
+从 `3be80a6` 更新时，运行 `bash experimental/qwen4_310p/build.sh`，同时更新 Torch 绑定与内核库。自动选择长输入 HC 门控和 B8–64 单 token QSA 直接读页，服务配置不变。新旧算子签名不同，不能只更换其中一个库。详见[第五轮实测与适用范围](LOOP_3be80a6.md)。
+
 从 `581266b` 更新时，重新运行 `bash experimental/qwen4_310p/build.sh`。只需要重建 Qwen4 扩展，保留现有公共库。HC 与 PLE 归一化、门控布局、QSA 掩码和索引按形状自动选择，服务参数不变。内核库和 Torch 绑定需成对更新。见[四层对照和适用范围](LOOP_581266b.md)。
 
 从 `fda178e` 更新后，重新运行本目录的 `build.sh` 以启用 HC 上投影门控融合和 QSA 索引 RoPE。复用旧库会回退这两个算子。参见[第三轮的收益、回退及验证范围](LOOP_fda178e.md)。

@@ -298,7 +298,7 @@ extern "C" __global__ __aicore__ void q4_310p_combine(
 // Read the 256-channel projection directly out of each padded HC row.
 // Keep the original four injection logits in GM for the next combine.
 extern "C" __global__ __aicore__ void q4_310p_hc_silu(
-    GM_ADDR projected, GM_ADDR out, uint32_t rows, uint32_t packed)
+    GM_ADDR projected, GM_ADDR out, uint32_t rows, uint32_t packed, uint32_t negative)
 {
     constexpr uint32_t W = 256;
     constexpr uint32_t TILE = 16;
@@ -321,11 +321,15 @@ extern "C" __global__ __aicore__ void q4_310p_hc_silu(
         Sync<HardEvent::MTE2_V>();
         Cast(x, io, RoundMode::CAST_NONE, W * count);
         PipeBarrier<PIPE_V>();
-        Muls(x, x, 0.25f, W * count);
+        Muls(x, x, negative ? -0.25f : 0.25f, W * count);
         PipeBarrier<PIPE_V>();
-        Muls(tmp, x, -1.0f, W * count);
-        PipeBarrier<PIPE_V>();
-        Exp(tmp, tmp, W * count);
+        if (negative) {
+            Exp(tmp, x, W * count);
+        } else {
+            Muls(tmp, x, -1.0f, W * count);
+            PipeBarrier<PIPE_V>();
+            Exp(tmp, tmp, W * count);
+        }
         PipeBarrier<PIPE_V>();
         Adds(tmp, tmp, 1.0f, W * count);
         PipeBarrier<PIPE_V>();

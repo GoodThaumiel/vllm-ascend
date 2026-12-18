@@ -173,6 +173,21 @@ def decode_mask(selected, width):
     return (~valid).half() * -10000.0
 
 
+def decode_metadata(selected, table, graph=None):
+    """Aligned logical quartets and page rows for direct and compact attention."""
+    indices, lengths = selected
+    n = indices.size(0)
+    # Append the length in the last column of each 32-byte aligned row.
+    extra = 8 - table.size(1) % 8
+    metadata = torch.cat((table, lengths[:, None].expand(-1, extra)), 1)
+    ids = indices.int().contiguous()
+    if graph is not None:
+        # At most 512 complete quartets need no ranking. Preserve their
+        # original order, even when a shorter request reuses the graph.
+        ids = torch.where(graph.short[:n], graph.prefix[:n], ids)
+    return ids, metadata
+
+
 def pack_decode(selected, table, key, value, *, fused=True, graph=None):
     """Decode with 512 complete groups and 0–3 tail tokens per request."""
     import torch_npu
@@ -180,13 +195,7 @@ def pack_decode(selected, table, key, value, *, fused=True, graph=None):
     indices, lengths = selected
     n = indices.size(0)
     if fused and table.size(1) < 256:
-        # Hand the logical ids to MTE2 directly. Append each length in
-        # the last column of its table row, padding to a full 32B block.
-        extra = 8 - table.size(1) % 8
-        metadata = torch.cat((table, lengths[:, None].expand(-1, extra)), 1)
-        ids = indices.int().contiguous()
-        if graph is not None:
-            ids = torch.where(graph.short[:n], graph.prefix[:n], ids)
+        ids, metadata = decode_metadata(selected, table, graph)
     else:
         metadata = None
         tail = torch.where(lengths % 4 == 0, 0, lengths // 4)

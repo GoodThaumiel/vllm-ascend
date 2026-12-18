@@ -33,6 +33,13 @@ def projection_rows(n):
     return n
 
 
+@lru_cache(maxsize=1)
+def _signed_gate():
+    # Old libraries accept only two arguments. Keep both halves on the
+    # same convention when swapping between the two builds.
+    return any(a.name == "negative" for a in torch.ops.qwen4_310p.hc_silu.default._schema.arguments)
+
+
 def _can_fuse_up(n, layer):
     # The Q4 replicated projection is bias-free and unquantized. Only the
     # 310P NZ layout has the physical stride consumed directly by L0B.
@@ -85,13 +92,19 @@ class GatedResidual310(GatedResidual):
         n = x.size(0)
         fused = _can_fuse_up(n, self.input_mix_weight_up)
         packed = fused and self.use_combine and hasattr(torch.ops.qwen4_310p, "group_norm")
+        signed = packed and _signed_gate()
         injection = None
         if self.use_combine:
             projected = self.input_mix_weight_down_block_inject(normalized)
             # Trim temporary down-projection padding before transposing K.
-            activated = (
-                torch.ops.qwen4_310p.hc_silu(projected[:n], True) if packed else torch.ops.qwen4_310p.hc_silu(projected)
-            )
+            # Bias-free W: -(W @ low) = W @ (-low). Move the negation
+            # before expansion, preserving positive injection channels.
+            if signed:
+                activated = torch.ops.qwen4_310p.hc_silu(projected[:n], True, True)
+            elif packed:
+                activated = torch.ops.qwen4_310p.hc_silu(projected[:n], True)
+            else:
+                activated = torch.ops.qwen4_310p.hc_silu(projected)
             injection = projected[:, 256:260]
         else:
             down = self.input_mix_weight_down(normalized)
@@ -99,9 +112,12 @@ class GatedResidual310(GatedResidual):
         if fused:
             # Only the low-rank down projection needs the previous shape hint.
             args = normalized[:n], activated[:n], self.input_mix_weight_up.weight
-            mixed = (
-                torch.ops.qwen4_310p.project_gate(*args, True) if packed else torch.ops.qwen4_310p.project_gate(*args)
-            )
+            if signed:
+                mixed = torch.ops.qwen4_310p.project_gate(*args, True, 2)  # pre-negated, 96 rows
+            elif packed:
+                mixed = torch.ops.qwen4_310p.project_gate(*args, True)
+            else:
+                mixed = torch.ops.qwen4_310p.project_gate(*args)
             return x, mixed, injection[:n] if injection is not None else None
         up = self.input_mix_weight_up(activated)
         if normalized.size(0) != n:

@@ -8,12 +8,12 @@ template <HardEvent Event> __aicore__ inline void Sync()
     WaitFlag<Event>(EVENT_ID0);
 }
 
-extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADDR low, GM_ADDR weight,
-                                                           GM_ADDR result, uint32_t rows, uint32_t packed)
+template <uint32_t M> __aicore__ inline void ProjectGate(GM_ADDR input, GM_ADDR low, GM_ADDR weight,
+                                                           GM_ADDR result, uint32_t rows, uint32_t packed, uint32_t mode)
 {
     // One weight panel covers 32 adjacent output columns in each of four
     // streams. Keep it in L0B while walking M rows at a time.
-    constexpr uint32_t M = 64, N = M * 128, W = N / 4;
+    constexpr uint32_t N = M * 128, W = N / 4;
     TPipe pipe;
     TBuf<TPosition::A1> a1;
     TBuf<TPosition::B1> b1;
@@ -122,8 +122,10 @@ extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADD
                 Cast(denom, z, RoundMode::CAST_NONE, N);
                 c2.FreeTensor(z);
                 PipeBarrier<PIPE_V>();
-                Muls(denom, denom, -1.0f, N);
-                PipeBarrier<PIPE_V>();
+                if (mode == 0) {
+                    Muls(denom, denom, -1.0f, N);
+                    PipeBarrier<PIPE_V>();
+                }
                 Exp(denom, denom, N);
                 PipeBarrier<PIPE_V>();
                 Adds(denom, denom, 1.0f, N);
@@ -148,6 +150,16 @@ extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADD
             }
         }
         b2.FreeTensor(b);
+    }
+}
+
+extern "C" __global__ __aicore__ void q4_310p_project_gate(GM_ADDR input, GM_ADDR low, GM_ADDR weight,
+                                                           GM_ADDR result, uint32_t rows, uint32_t packed, uint32_t mode)
+{
+    if (mode == 2) {
+        ProjectGate<96>(input, low, weight, result, rows, packed, mode);
+    } else {
+        ProjectGate<64>(input, low, weight, result, rows, packed, mode);
     }
 }
 

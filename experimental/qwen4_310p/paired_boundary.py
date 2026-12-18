@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Same-process four-layer A/B. Export 581266b:qwen4_hc.py as q4ref581.py."""
 
+import os
 import statistics
 import time
 from contextlib import ExitStack, contextmanager
@@ -16,9 +17,14 @@ from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 
 @contextmanager
 def original():
-    import q4ref581
-
     with ExitStack() as stack:
+        stack.enter_context(patch.object(qwen4_qsa, "_direct_decode", return_value=False))
+        stack.enter_context(patch.object(qwen4_hc, "_signed_gate", lambda: False))
+        if os.getenv("Q4_PAIRED") == "3be80a6":
+            yield
+            return
+        import q4ref581
+
         for name in ("_mix", "mix", "combine"):
             stack.enter_context(patch.object(qwen4_hc.GatedResidual310, name, getattr(q4ref581.GatedResidual310, name)))
         stack.enter_context(patch.object(qwen4_ple, "_use_ple_gate", lambda q: False))

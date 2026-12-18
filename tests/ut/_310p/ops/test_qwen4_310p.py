@@ -15,6 +15,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
         additive_mask,
         compress,
         decode_index,
+        decode_metadata,
         graph_index,
         graph_mask,
         rotate,
@@ -47,6 +48,22 @@ class TestGraph(unittest.TestCase):
         layout, parts = sparse_layout(rows, MixedSelection(2, None, [None, ids[2:]]))
         self.assertEqual(layout[:9, 1].tolist(), [-1] * 6 + [0, 1, 2])
         self.assertEqual(len(parts), 1)
+
+    def test_decode_metadata_alignment_and_short_rows(self):
+        graph = DecodeInputs(8, 4200, "cpu")
+        lengths = [1, 2051, 2052, 3799, 3800, 3801, 3802, 4200]
+        rows = tuple(Row(i, i + 1, length - 1, i) for i, length in enumerate(lengths))
+        graph.stage(Step(rows, None, None, None), len(rows))
+        ranked = torch.arange(511, -1, -1).expand(len(rows), -1)
+        for width in (66, 72, 255):
+            table = torch.arange(len(rows) * width, dtype=torch.int32).view(len(rows), width)
+            ids, meta = decode_metadata((ranked, graph.lengths), table, graph)
+            self.assertEqual(meta.stride(0) % 8, 0)
+            self.assertTrue(torch.equal(meta[:, :width], table))
+            self.assertEqual(meta[:, -1].tolist(), lengths)
+            self.assertEqual(ids.dtype, torch.int32)
+            self.assertTrue(torch.equal(ids[:2], graph.prefix[:2]))
+            self.assertTrue(torch.equal(ids[2:], ranked[2:]))
 
     def test_compact_dynamic_lengths(self):
         graph = DecodeInputs(8, 4200, "cpu")
@@ -138,6 +155,38 @@ class TestProjection(unittest.TestCase):
         self.assertEqual(mixed.shape, (3, 2048))
         self.assertEqual(injection.shape, (3, 4))
         self.assertEqual(injection.stride(), (272, 1))
+
+    def test_packed_hc_sign_convention(self):
+        projected = torch.randn(5, 272)
+        layer = SimpleNamespace(
+            use_combine=True,
+            input_mix_weight_down_block_inject=lambda h: projected,
+            input_mix_weight_up=SimpleNamespace(weight=None),
+        )
+        for signed in (True, False):
+
+            def activate(z, packed, negative=False, signed=signed):
+                self.assertEqual(z.shape, (3, 272))
+                self.assertTrue(packed)
+                self.assertEqual(negative, signed)
+                return z[:, :256]
+
+            def project(x, low, weight, packed, mode=0, signed=signed):
+                self.assertTrue(packed)
+                self.assertEqual(mode, 2 if signed else 0)
+                return x[:, :2048]
+
+            ops = SimpleNamespace(group_norm=None, hc_silu=activate, project_gate=project)
+            with (
+                patch.object(torch.ops, "qwen4_310p", ops),
+                patch.dict(
+                    GatedResidual310._mix.__globals__,
+                    _can_fuse_up=lambda n, w: True,
+                    _signed_gate=lambda signed=signed: signed,
+                ),
+            ):
+                _, _, injection = GatedResidual310._mix(layer, torch.empty(3, 8192), torch.empty(5, 8192))
+                self.assertTrue(torch.equal(injection, projected[:3, 256:260]))
 
     def test_only_projections_see_extra_rows(self):
         x = torch.randn(3, 8192)
