@@ -5,6 +5,8 @@ from pathlib import Path
 
 import torch
 
+from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS
+from vllm_ascend._310p.operator_libraries import load_operator_library
 from vllm_ascend._310p.ops.replayssm_sd_trace import active_trace
 from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
 
@@ -18,10 +20,12 @@ METADATA_ALIGNMENT_BYTES = 32
 
 def load_replayssm_sd_310p_ops() -> None:
     root = Path(__file__).resolve().parents[3]
-    library = root / "experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so"
-    if not library.is_file():
-        raise RuntimeError(f"Build the 310P ReplaySSM extension at {library} before starting the serve pilot")
-    torch.ops.load_library(str(library))
+    name = "libreplayssm_sd_310p_torch.so"
+    fallback = root / "experimental/replayssm_sd_310p_ascendc/build" / name
+    if load_operator_library(
+        name, "replayssm_sd_310p", "cursor_", "verify_", "compact_", fallback=fallback
+    ) is None:
+        raise RuntimeError(f"310P ReplaySSM requires the packaged {name} or a development build at {fallback}")
 
 
 def aligned_metadata_size(size: int, element_size: int) -> int:
@@ -41,11 +45,12 @@ def replayssm_sd_310p_dispatch(speculative_config) -> tuple[int, int, int]:
     """Return the physical verify width, verify variant and compact variant."""
     width = speculative_config.num_speculative_tokens + 1
     if speculative_config.method == "dflash":
+        if not 2 <= width <= DFLASH_MAX_DRAFT_TOKENS + 1:
+            raise ValueError("310P ReplaySSM SD supports DFlash and DFlash2 with K=1–7")
         if width == 6:
             # The K=5 pilot uses the measured Cube verify and compact pair.
             return width, 2, 4
         physical_width = max(4, width + width % 2)
-        # Keep the other DFlash modes on their existing serve variants.
         return physical_width, 2 if physical_width in (4, 8) else STATUS_VARIANT, 2
     return width, STATUS_VARIANT, COMPACT_VARIANT
 

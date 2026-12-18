@@ -354,6 +354,11 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
+        if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
+            from vllm_ascend._310p.qwen36_defaults import apply_qwen36_310p_defaults
+
+            apply_qwen36_310p_defaults(vllm_config)
+
         # TODO: Remove this memory-saving capture-size override and its ceiling
         # restoration once MC2 is no longer used.
         reduced_cg_cap = _get_reduced_cg_cap(vllm_config)
@@ -537,12 +542,11 @@ class NPUPlatform(Platform):
                 if vllm_config.scheduler_config.async_scheduling is not False:
                     raise ValueError("310P ReplaySSM SD pilot requires --no-async-scheduling")
                 prefix_align = (
-                    spec.num_speculative_tokens == 5
-                    and dflash_prefix_align_enabled(spec, vllm_config.cache_config)
+                    dflash_prefix_align_enabled(spec, vllm_config.cache_config)
                     and vllm_config.kv_transfer_config is None
                 )
                 if vllm_config.cache_config.enable_prefix_caching and not prefix_align:
-                    raise ValueError("310P ReplaySSM SD prefix caching requires local DFlash K=5 and Mamba align")
+                    raise ValueError("310P ReplaySSM SD prefix caching requires local DFlash K=1–7 and Mamba align")
                 if enable_sp(vllm_config):
                     raise ValueError("310P ReplaySSM SD pilot requires sequence parallelism disabled")
             elif method != "mtp" or not 1 <= spec.num_speculative_tokens < REPLAYSSM_SD_MAX_TOKENS:
@@ -572,7 +576,7 @@ class NPUPlatform(Platform):
             if vllm_config.cache_config.use_replayssm:
                 raise ValueError("Use additional_config.replayssm_sd without --use-replayssm on vLLM 0.30")
             if vllm_config.cache_config.mamba_cache_mode != "none" and not prefix_align:
-                raise ValueError("Ascend ReplaySSM SD requires Mamba none or the 310P DFlash K=5 prefix-align path")
+                raise ValueError("Ascend ReplaySSM SD requires Mamba none or the 310P DFlash prefix-align path")
             logger.info(
                 "Enabled Ascend ReplaySSM SD for %s K=%d with %s checkpoint and %d-entry ring",
                 method,
