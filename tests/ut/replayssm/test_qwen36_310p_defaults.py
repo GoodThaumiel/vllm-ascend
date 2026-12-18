@@ -70,3 +70,11 @@ def test_explicit_options_and_non_pilot_geometry():
     apply_qwen36_310p_defaults(cfg)
     assert cfg.additional_config == {"replayssm_sd": False}
     assert cfg.compilation_config.cudagraph_mode is None
+
+
+def test_replay_uses_fp16_when_qwen_config_already_resolved_auto_state_dtype():
+    cfg = make_config(5, True)
+    cfg.model_config.hf_text_config.mamba_ssm_dtype = "float32"
+    cfg.cache_config.mamba_ssm_cache_dtype = "float32"
+    apply_qwen36_310p_defaults(cfg)
+    assert cfg.cache_config.mamba_ssm_cache_dtype == "float16"

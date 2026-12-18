@@ -25,6 +25,8 @@ def _load_cpu_modules():
         "vllm_ascend._310p.ops",
     )
     modules = (
+        ("vllm_ascend._310p.dflash_config", root / "_310p/dflash_config.py"),
+        ("vllm_ascend._310p.operator_libraries", root / "_310p/operator_libraries.py"),
         ("vllm_ascend.ops.replayssm.cache", root / "ops/replayssm/cache.py"),
         ("vllm_ascend._310p.ops.replayssm_sd_trace", root / "_310p/ops/replayssm_sd_trace.py"),
         ("vllm_ascend._310p.ops.replayssm_sd", root / "_310p/ops/replayssm_sd.py"),
@@ -42,7 +44,7 @@ def _load_cpu_modules():
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
             spec.loader.exec_module(module)
-        return tuple(sys.modules[name] for name, _ in modules)
+        return tuple(sys.modules[name] for name, _ in modules[2:])
     finally:
         for name, previous in saved.items():
             if previous is None:

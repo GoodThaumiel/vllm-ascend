@@ -37,7 +37,8 @@ optimization defaults. If comparing against an earlier service, keep its KV
 budget and graph capture sizes via `--kv-cache-memory-bytes` and
 `--compilation-config`. The default ReplaySSM history is 16, so the command
 uses the default `--replayssm-buffer-len`. vLLM applies Mamba align when
-prefix caching is enabled.
+prefix caching is enabled. ReplaySSM resolves the model's default GDN cache
+dtype to FP16 on this profile.
 
 The patch selects the prefill, mixed-batch, and decode optimizations for
 the FP16 Qwen 35B-A3B geometry under TP2 / PP1 / DP1 / MRv1. This covers

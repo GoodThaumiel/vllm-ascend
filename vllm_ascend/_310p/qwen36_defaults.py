@@ -77,7 +77,9 @@ def apply_qwen36_310p_defaults(config) -> None:
         cache = config.cache_config
         if cache.mamba_cache_dtype == "auto":
             cache.mamba_cache_dtype = "float16"
-        if cache.mamba_ssm_cache_dtype == "auto":
+        # The model validator runs before platform defaults and can already
+        # have resolved "auto" to the checkpoint's SSM dtype.
+        if cache.mamba_ssm_cache_dtype in ("auto", getattr(text, "mamba_ssm_dtype", None)):
             cache.mamba_ssm_cache_dtype = "float16"
 
     cc = config.compilation_config
