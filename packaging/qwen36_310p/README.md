@@ -20,7 +20,8 @@ installing the wheel or uninstalling it with
 Set `TARGET` and `DRAFT` to the W8A8 target and matching DFlash or DFlash2
 checkpoint. Both draft architectures use `method=dflash`.
 `K` is `num_speculative_tokens` and accepts 1–7. The target verifies
-`K+1` positions per complete request window.
+`K+1` positions per complete request window. The profile selects MRv1
+synchronous scheduling and exact FULL decode graph sizes.
 
 ```bash
 : "${TARGET:?set the target checkpoint}" "${DRAFT:?set the draft checkpoint}"

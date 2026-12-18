@@ -65,6 +65,9 @@ def apply_qwen36_310p_defaults(config) -> None:
         return
     if config.kv_transfer_config is not None:
         return
+    # vLLM resolves its automatic async scheduler before applying platform
+    # defaults. The 310P draft handoff owns request slots under MRv1 sync.
+    config.scheduler_config.async_scheduling = False
     for name in _DFLASH_OPTIONS:
         options.setdefault(name, True)
 

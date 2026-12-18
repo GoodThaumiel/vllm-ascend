@@ -29,7 +29,7 @@ def make_config(k, replay):
         compilation_config=SimpleNamespace(
             cudagraph_mode=None, cudagraph_capture_sizes=None, max_cudagraph_capture_size=None,
         ),
-        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=8192),
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=8192, async_scheduling=True),
     )
 
 
@@ -45,6 +45,7 @@ def test_default_dflash_options_and_replayssm_window(k, physical_width, replay):
         "dflash_fuse_sampled_prepare", "dflash_probe_screened_topk", "decode_probe_gmm1",
     ))
     assert options["replayssm_sd"] is replay
+    assert cfg.scheduler_config.async_scheduling is False
     assert options.get("decode_probe_replayssm_candidate_pairs", False) is replay
     assert cfg.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     assert cfg.compilation_config.cudagraph_capture_sizes[-1] == 64 * (k + 1)
@@ -70,6 +71,7 @@ def test_explicit_options_and_non_pilot_geometry():
     apply_qwen36_310p_defaults(cfg)
     assert cfg.additional_config == {"replayssm_sd": False}
     assert cfg.compilation_config.cudagraph_mode is None
+    assert cfg.scheduler_config.async_scheduling is True
 
 
 def test_replay_uses_fp16_when_qwen_config_already_resolved_auto_state_dtype():
