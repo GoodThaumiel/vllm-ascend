@@ -9,8 +9,18 @@ import torch
 
 # Pure CPU contracts, independent of the optional 310P extension and vLLM install.
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_ascend/_310p/ops"), *sys.path]):
-    from qwen4_index import MixedSelection, _rank, additive_mask, compress, decode_index, rotate, select_blocks
-    from qwen4_state import RequestSlots, Row, Step, ngram_ids
+    from qwen4_index import (
+        MixedSelection,
+        _rank,
+        additive_mask,
+        compress,
+        decode_index,
+        graph_index,
+        graph_mask,
+        rotate,
+        select_blocks,
+    )
+    from qwen4_state import DecodeInputs, RequestSlots, Row, Step, ngram_ids
     from qwen4_weights import quantize_fused_experts, quantize_rows
 
     with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
@@ -21,6 +31,52 @@ def batch(ids, tokens, past):
     return SimpleNamespace(
         req_ids=ids, token_ids_cpu_tensor=torch.tensor(tokens, dtype=torch.int32), num_computed_tokens_cpu=past
     )
+
+
+class TestGraph(unittest.TestCase):
+    def test_compact_dynamic_lengths(self):
+        graph = DecodeInputs(8, 4200, "cpu")
+        for lengths in ([2047, 2048, 2049, 2050, 2051, 2052, 3800, 3801], [2, 3, 4], [4200]):
+            n = len(lengths)
+            rows = tuple(Row(i, i + 1, length - 1, i) for i, length in enumerate(lengths))
+            graph.stage(Step(rows, None, None, None), n)
+            self.assertEqual(graph.lanes(n)[1].tolist(), [x - 1 for x in lengths])
+            for i, length in enumerate(lengths):
+                self.assertEqual(graph.short[i].item(), length < 2052)
+                self.assertEqual(graph.compact_lengths[i].item(), min(length, 2048 + length % 4))
+                self.assertLess(int(graph.prefix[i].max()) * 4, length)
+                self.assertEqual(int((~graph.invalid[i]).sum()), length // 4)
+
+    def test_replay_slots(self):
+        graph = DecodeInputs(8, 4200, "cpu")
+        graph.stage(Step.profile(8, 0), 8)
+        ptrs = graph.indices.data_ptr(), graph.invalid.data_ptr()
+        self.assertTrue((graph.indices[0] >= 8).all())
+        with self.assertRaises(ValueError):
+            graph.stage(Step((Row(0, 2, 5, 1),), None, None, None), 8)
+        with self.assertRaises(ValueError):
+            graph.stage(Step((Row(0, 1, 0, 1), Row(1, 2, 1, 1)), None, None, None), 8)
+        torch.manual_seed(12)
+        cache = torch.randn(4200, 64).half()
+        for positions in ([2050, 2051, 3799, 3800, 0, 4199, 4], [3, 5, 6, 7]):
+            rows = tuple(Row(i, i + 1, p, 7 - i) for i, p in enumerate(positions))
+            graph.stage(Step(rows, None, None, None), 8)
+            self.assertEqual(ptrs, (graph.indices.data_ptr(), graph.invalid.data_ptr()))
+            qk = torch.randn(8, 640).half()
+            keys, tail = torch.randn(9, 1050, 128).half(), torch.randn(16, 3, 128).half()
+            expected_k, expected_t = keys[:8].clone(), tail[:8].clone()
+            norm = torch.nn.Identity()
+            expected = decode_index(qk, rows, expected_k, expected_t, cache, norm, norm)
+            indices = graph_index(qk, graph, keys, tail, cache, norm, norm)
+            torch.testing.assert_close(keys[:8], expected_k)
+            torch.testing.assert_close(tail[:8], expected_t)
+            mask = graph_mask(indices, graph.invalid, 4224, graph.mask_offsets)
+            for i, p in enumerate(positions):
+                if p < 2051:
+                    self.assertTrue((mask[i, : p + 1] == 0).all())
+                else:
+                    expected_mask = additive_mask(*expected, 4224, "cpu")
+                    torch.testing.assert_close(mask[i, : p + 1], expected_mask[i, : p + 1])
 
 
 class TestProjection(unittest.TestCase):

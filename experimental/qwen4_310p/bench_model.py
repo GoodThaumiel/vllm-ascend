@@ -15,7 +15,7 @@ from unittest.mock import patch
 from prepare_w8a8 import description
 
 
-def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
+def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, graph=False):
     from vllm.engine.arg_utils import EngineArgs
 
     shutil.copy(config_path, root / "config.json")
@@ -27,7 +27,10 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
         quantization="ascend",
         tensor_parallel_size=1,
         dtype="float16",
-        enforce_eager=True,
+        enforce_eager=not graph,
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 8, 64]}
+        if graph
+        else {},
         skip_tokenizer_init=True,
         language_model_only=True,
         enable_prefix_caching=False,
@@ -162,8 +165,14 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
         att = layers[3].self_attn
         print("layers", att.attn.layer_name, att.num_heads, att.num_kv_heads)
 
+        # The 310P ATB backend requires page_size * head_dim <= 16384.
+        page_size = 64
+        pages = 4224 // page_size
+
         def cache():
-            return torch_npu.npu_format_cast(torch.zeros(64 * 66, 16, 64, 16, device=dev, dtype=torch.float16), 29)
+            return torch_npu.npu_format_cast(
+                torch.zeros(64 * pages, 16, page_size, 16, device=dev, dtype=torch.float16), 29
+            )
 
         att.attn.kv_cache = (cache(), cache())
         for layer in layers[:3]:
@@ -183,6 +192,8 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
             for layer in layers[:3]:
                 for state in layer.linear_attn.kv_cache:
                     state.zero_()
+
+        captured_graphs = []
 
         def measure(batch, n, past, mixed=False):
             def timed(tag, f):
@@ -244,7 +255,7 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
                 seq_lens=lens.to(dev),
                 seq_lens_cpu=lens,
                 seq_lens_list=lens.tolist(),
-                block_tables=torch.arange(batch * 66, dtype=torch.int32, device=dev).view(batch, 66),
+                block_tables=torch.arange(batch * pages, dtype=torch.int32, device=dev).view(batch, pages),
                 slot_mapping=pos.int()
                 + torch.repeat_interleave(torch.arange(batch, dtype=torch.int32) * 4224, torch.tensor(lengths)).to(dev),
                 query_start_loc=offsets.to(dev),
@@ -269,7 +280,7 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
 
                 def run_q3():
                     get_forward_context().moe_layer_index = 0
-                    h = x
+                    h = m.language_model.model.embed_input_ids(ids_npu) if graph else x
                     for i, layer in enumerate(layers):
                         norm = torch_npu.npu_rms_norm(h, weight, 1e-6)[0]
                         y = (
@@ -279,7 +290,7 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
                         )
                         h = h + y
                         h = h + layer.mlp(torch_npu.npu_rms_norm(h, weight, 1e-6)[0])
-                    return h
+                    return torch_npu.npu_rms_norm(h, weight, 1e-6)[0] if graph else h
 
                 def run_q4(engram=False):
                     get_forward_context().moe_layer_index = 0
@@ -310,6 +321,15 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
                     h = m(input_ids=ids_npu, positions=pos, query_start_loc=offsets, ngram_context=step.history)
                     return m.compute_logits(h.index_select(0, offsets[1:].to(dev) - 1))
 
+                if graph:
+                    from graph_probe import profile_step
+
+                    def forward():
+                        get_forward_context().moe_layer_index = 0
+                        return m(input_ids=ids_npu, positions=pos, query_start_loc=offsets, ngram_context=step.history)
+
+                    profile_step(captured_graphs, cfg, m, step, ids_npu, pos, at, reset, forward, run_q3, decode, mixed)
+                    return
                 if paired:
                     from probe_loop import paired_forward
 
@@ -440,7 +460,14 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False):
                     finally:
                         impl.qwen4_selection = None
 
-        if ablate:
+        if graph:
+            with torch.npu.stream(torch.npu.Stream()):
+                measure(64, 64, 3799)
+                measure(1, 3600, 0)
+                measure(64, 3663, 3799, True)
+                measure(8, 8, 3799)
+                measure(1, 1, 3799)
+        elif ablate:
             measure(64, 3663, 3799, True)
             measure(64, 64, 3799)
             measure(64, 64, 3800)
@@ -468,6 +495,7 @@ if __name__ == "__main__":
         "--paired", action="store_true", help="Compare with exported 723544c Python modules on PYTHONPATH"
     )
     parser.add_argument("--paired-fda", action="store_true", help="Compare with exported fda178e modules")
+    parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
     index = json.loads(args.index.read_text())
     with tempfile.TemporaryDirectory() as temp:
@@ -478,4 +506,5 @@ if __name__ == "__main__":
             args.ablate or args.cuts or args.paired or args.paired_fda,
             args.cuts,
             "fda178e" if args.paired_fda else args.paired,
+            args.graph,
         )

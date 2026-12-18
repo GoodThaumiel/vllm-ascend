@@ -38,12 +38,15 @@ class HostTable(nn.Module):
             param.data, weight, checkpoint_start=checkpoint_start, tp_start=self.start, tp_end=self.end
         )
 
-    def forward(self, indices, device):
+    def lookup_cpu(self, indices):
         indices = indices.flatten()
         valid = (indices >= self.start) & (indices < self.end)
         local = (indices - self.start).masked_fill_(~valid, 0)
         data = self.weight.index_select(0, local).masked_fill_(~valid[:, None], 0)
-        return tensor_model_parallel_all_reduce(data.to(device))
+        return data
+
+    def forward(self, indices, device):
+        return tensor_model_parallel_all_reduce(self.lookup_cpu(indices).to(device))
 
 
 class NGramEmbedding310(ple_layer.Qwen4ExpNGramEmbedding):
@@ -54,12 +57,15 @@ class NGramEmbedding310(ple_layer.Qwen4ExpNGramEmbedding):
         if self.ngram_size != 3 or self.heads_per_ngram != 8:
             raise ValueError("Only Qwen4 2/3-gram with eight heads per order is supported")
 
-    def forward(self, input_ids, query_start_loc, ngram_context):
-        step = get_forward_context().qwen4_step
+    def lookup_cpu(self, step):
         indices = ngram_ids(
             step, self.eos_token_id, self.layer_multipliers, self.ngram_heads_vocab_sizes, self.ngram_heads_offsets
         )
-        result = self.ngram_embedding(indices, input_ids.device).view(-1, self.embedding_dim)
+        return self.ngram_embedding.lookup_cpu(indices).view(-1, self.embedding_dim)
+
+    def forward(self, input_ids, query_start_loc, ngram_context):
+        local = self.lookup_cpu(get_forward_context().qwen4_step)
+        result = tensor_model_parallel_all_reduce(local.to(input_ids.device))
         if input_ids.numel() > result.size(0):
             result = torch.nn.functional.pad(result, (0, 0, 0, input_ids.numel() - result.size(0)))
         return result
@@ -75,13 +81,23 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
             raise ValueError("Unsupported PLE convolution geometry")
         self.register_buffer(
             "history",
-            torch.empty(vllm_config.scheduler_config.max_num_seqs, 9, self.hc_hidden_size, dtype=torch.float16),
+            torch.zeros(
+                vllm_config.scheduler_config.max_num_seqs * (1 if vllm_config.model_config.enforce_eager else 2),
+                9,
+                self.hc_hidden_size,
+                dtype=torch.float16,
+            ),
             persistent=False,
         )
 
     def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
         step = get_forward_context().qwen4_step
-        embedded = self.ple_embedding(input_ids, query_start_loc, ngram_context)
+        graph = getattr(get_forward_context(), "qwen4_decode", None)
+        embedded = (
+            self.ple_embedding(input_ids, query_start_loc, ngram_context)
+            if graph is None
+            else tensor_model_parallel_all_reduce(graph.embeddings[self.ple_embedding][: hidden_states.size(0)])
+        )
         key, _ = self.key_proj(embedded)
         value, _ = self.value_proj(embedded)
         q = self.norm_query(hidden_states)
@@ -92,9 +108,13 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
         normalized = self.norm_conv(gated)
         taps = self.conv1d.weight.view(8192, 4).t().contiguous()
         out = torch.empty_like(normalized)
-        count = len(step.rows)
-        if count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows):
-            slots = torch.tensor([r.slot for r in step.rows], dtype=torch.long, device="cpu").to(out.device)
+        count = len(step.rows) if graph is None else hidden_states.size(0)
+        if graph is not None or (count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows)):
+            slots = (
+                graph.lanes(count)[0]
+                if graph is not None
+                else torch.tensor([r.slot for r in step.rows], dtype=torch.long, device="cpu").to(out.device)
+            )
             previous = self.history.index_select(0, slots)
             windows = torch.cat((previous, normalized[:count, None]), dim=1)
             out[:count] = torch.ops.qwen4_310p.ple_conv(windows.flatten(0, 1), taps, True)

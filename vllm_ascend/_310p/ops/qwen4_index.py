@@ -173,7 +173,7 @@ def decode_mask(selected, width):
     return (~valid).half() * -10000.0
 
 
-def pack_decode(selected, table, key, value, *, fused=True):
+def pack_decode(selected, table, key, value, *, fused=True, graph=None):
     """Decode with 512 complete groups and 0–3 tail tokens per request."""
     import torch_npu
 
@@ -185,6 +185,8 @@ def pack_decode(selected, table, key, value, *, fused=True):
         extra = 8 - table.size(1) % 8
         metadata = torch.cat((table, lengths[:, None].expand(-1, extra)), 1)
         ids = indices.int().contiguous()
+        if graph is not None:
+            ids = torch.where(graph.short[:n], graph.prefix[:n], ids)
     else:
         metadata = None
         tail = torch.where(lengths % 4 == 0, 0, lengths // 4)
@@ -197,9 +199,43 @@ def pack_decode(selected, table, key, value, *, fused=True):
 
     compact_k, compact_v = allocate(), allocate()
     torch.ops.qwen4_310p.pack_pages(key, value, ids.view(-1, 16), compact_k, compact_v, metadata)
+    if graph is not None:
+        return compact_k, compact_v, graph.pages[:n], graph.compact_lengths[:n]
     return (
         compact_k,
         compact_v,
         torch.arange(pages, dtype=torch.int32, device=key.device).view(n, 33),
         2048 + lengths % 4,
+    )
+
+
+def graph_index(qk, inputs, keys, tail, cache, q_norm, k_norm):
+    """Fixed work per lane. The request order and quartet phase change on every replay."""
+    n = qk.size(0)
+    slots, positions, starts, tail_ids, key_ids, key_slots = inputs.lanes(n).unbind()
+    q, k = qk.split((512, 128), -1)
+    previous = tail.index_select(0, slots)
+    pooled = torch.cat((previous, k[:, None]), 1).float().mean(1).half()
+    tail.view(-1, 128).index_copy_(0, tail_ids, k.contiguous())
+    rotated = _decode_rope(k_norm(pooled)[:, None], cache.index_select(0, starts))
+    keys.view(-1, 128).index_copy_(0, key_ids, rotated.squeeze(1))
+    q = _decode_rope(q_norm(q.reshape(-1, 128)).view(n, 4, 128), cache.index_select(0, positions))
+    scores = _score(q, keys.index_select(0, key_slots))
+    scores.masked_fill_(inputs.invalid[:n], -float("inf"))
+    return _rank(scores)
+
+
+def graph_mask(indices, invalid, width, offsets):
+    # Invalid groups include the open quartet, which must stay visible up to
+    # context_lens. With <= TOP complete groups all valid ones are selected.
+    n = indices.size(0)
+    # Scalar scatter_ dispatches AI_CPU ScatterElements on small batches.
+    # Use aligned 32-byte rows for the same AI Core ScatterUpdate as QSA keys.
+    blocks = invalid.half().view(-1, 1).expand(-1, 16).contiguous()
+    targets = (indices + offsets).flatten()
+    updates = torch.ones(n * TOP, 16, dtype=torch.float16, device=indices.device)
+    blocks.index_copy_(0, targets, updates)
+    mask = (blocks[:, 0].reshape(n, -1) - 1.0) * 10000.0
+    return torch.nn.functional.pad(
+        mask.unsqueeze(2).expand(-1, -1, GROUP).reshape(n, -1), (0, width - mask.size(1) * GROUP)
     )

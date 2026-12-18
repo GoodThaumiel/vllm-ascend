@@ -1,6 +1,6 @@
 # 310P3 上的 Qwen4-35B-A3B 文本试验版
 
-在原来的 0.30.0 容器中使用本分支。仅支持 MRv1 同步 eager、纯文本、原生自回归、单机 TP2，先关掉 prefix cache、异步调度、MTP、DFlash 和 ReplaySSM。分块 prefill 保留。现阶段 QSA 和 PLE 的历史按请求管理，尚不能随 KV 页一起复用。**真实 35B 权重、TP2 通信和生成质量需服务验收。** 110 上的结果与限制见 [实验记录](NOTES.md)。
+在原来的 0.30.0 容器中使用本分支。支持 MRv1 同步 eager 或 `FULL_DECODE_ONLY`、纯文本、原生自回归、单机 TP2，先关掉 prefix cache、异步调度、MTP、DFlash 和 ReplaySSM。分块 prefill 保留。现阶段 QSA 和 PLE 的历史按请求管理，尚不能随 KV 页一起复用。**真实 35B 权重、TP2 通信和生成质量需服务验收。** 110 上的结果与限制见 [实验记录](NOTES.md)。
 
 ## 容器内更新
 
@@ -53,12 +53,22 @@ QUANT=(--quantization ascend)
 
 ## 启动与验收
 
+用下方配置启用 ACLGraph。去掉 `--compilation-config` 并加 `--enforce-eager` 即可回退。
+沿用 Qwen3.6 的调度粒度，纯 decode 捕获完整目标模型 forward，prefill 和混批 eager。
+本版只覆盖单步自回归，capture sizes 按每步 token 数设置，等于请求数。下方以最多 4 个请求起步。
+改用 `--max-num-seqs 64` 时可用 `[1,2,4,8,16,32,48,64]`，这是待服务验证的配置建议。
+
+PLE 仍保留 CPU 查表，图前写入固定输入，图内执行 TP 归约和 PLE 计算。QSA 用设备张量更新历史和选择集合。
+ATB 限制注意力物理页的 token 数乘 head_dim 不超过 16384。256 维头使用 64-token 物理页，保留 runner 对逻辑块的拆分。
+使用 9cfe11c 构建的扩展即可。详见 [ACLGraph 验证记录](ACLGRAPH.md)。
+
 ```bash
 vllm serve "$MODEL" "${QUANT[@]}" --tokenizer "$TOKENIZER" \
   --host 127.0.0.1 --port 18083 --served-model-name q4 \
   --tensor-parallel-size 2 --dtype float16 --language-model-only \
   --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
-  --enforce-eager --no-async-scheduling --no-enable-prefix-caching \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4]}' \
+  --no-async-scheduling --no-enable-prefix-caching \
   --max-model-len 4200 --max-num-seqs 4 --max-num-batched-tokens 1024 \
   --gpu-memory-utilization 0.90 2>&1 | tee /data/q4-310p-serve.log
 ```

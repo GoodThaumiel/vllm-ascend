@@ -271,6 +271,8 @@ class NPUModelRunner310(NPUModelRunner):
             logger.info_once("Ngram speculative decoding uses uniform_decode_query_len=1 for graph capture.")
 
         self._q4_dummy = False
+        self._q4_uniform_dummy = False
+        self._q4_decode = None
         self._q4_slots = None
         self._q4_step = None
         if self.model_config.architecture == "Qwen4MoeForConditionalGeneration":
@@ -351,6 +353,10 @@ class NPUModelRunner310(NPUModelRunner):
             if np.any(is_prefilling) or num_tokens not in self.cudagraph_batch_sizes:
                 force_eager = True
         is_all_decode = not np.any(is_prefilling)
+        if self._q4_slots is not None and not self._q4_uniform_dummy:
+            # A one-token final prompt chunk is not a decode. Its PLE
+            # history may still need clearing after slot reuse.
+            force_eager |= not is_all_decode or max_num_scheduled_tokens != 1 or num_tokens != num_reqs
         is_dflash = self.speculative_config is not None and self.speculative_config.method == "dflash"
         if is_dflash and not self._spec_dummy_capture:
             # Uncaptured batches must not be padded to another descriptor:
@@ -1443,6 +1449,7 @@ class NPUModelRunner310(NPUModelRunner):
         )
         with temporary_context:
             self._q4_dummy = True
+            self._q4_uniform_dummy = uniform_decode and not is_profile and not self.model_config.enforce_eager
             self._spec_dummy_capture = is_spec_graph_capture
             try:
                 return super()._dummy_run(
@@ -1464,6 +1471,7 @@ class NPUModelRunner310(NPUModelRunner):
             finally:
                 self._spec_dummy_capture = False
                 self._q4_dummy = False
+                self._q4_uniform_dummy = False
 
     def _model_forward(
         self,
@@ -1520,7 +1528,10 @@ class NPUModelRunner310(NPUModelRunner):
                             # binds the attention backend to the graph wrapper.
                             self.model.set_attn_backend(self.attn_backend)
         if self._q4_slots is not None:
-            from vllm_ascend._310p.ops.qwen4_state import Step
+            from vllm_ascend._310p.ops.qwen4_state import DecodeInputs, Step
+
+            forward_context.skip_compiled = True
+            forward_context.qwen4_decode = None
 
             if self._q4_dummy:
                 step = Step.profile(num_tokens_padded, self._q4_slots.eos)
@@ -1532,6 +1543,13 @@ class NPUModelRunner310(NPUModelRunner):
             model_kwargs.update(query_start_loc=step.offsets, ngram_context=step.history)
             if input_ids is None:
                 input_ids = self.input_ids.gpu[:num_tokens_padded]
+            if self._q4_uniform_dummy or forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
+                if self._q4_decode is None:
+                    self._q4_decode = DecodeInputs(
+                        self.scheduler_config.max_num_seqs, self.model_config.max_model_len, input_ids.device
+                    )
+                self._q4_decode.prepare(step, num_tokens_padded, self.get_model(), input_ids)
+                forward_context.qwen4_decode = self._q4_decode
         model_inputs: dict[str, Any] = {
             "input_ids": input_ids,
             "positions": positions,

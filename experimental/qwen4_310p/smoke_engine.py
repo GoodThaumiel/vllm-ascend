@@ -19,7 +19,7 @@ from vllm import LLM, SamplingParams
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
 
-def run(root, config, manifest, w8a8):
+def run(root, config, manifest, w8a8, graph=False):
     text = config["text_config"]
     text.update(
         num_hidden_layers=4,
@@ -65,7 +65,10 @@ def run(root, config, manifest, w8a8):
             tensor_parallel_size=1,
             skip_tokenizer_init=True,
             dtype="float16",
-            enforce_eager=True,
+            enforce_eager=not graph,
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+            if graph
+            else {},
             language_model_only=True,
             enable_prefix_caching=False,
             async_scheduling=False,
@@ -96,6 +99,13 @@ if __name__ == "__main__":
     parser.add_argument("config", type=Path)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--w8a8", action="store_true")
+    parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        run(Path(directory), json.loads(args.config.read_text()), json.loads(args.manifest.read_text()), args.w8a8)
+        run(
+            Path(directory),
+            json.loads(args.config.read_text()),
+            json.loads(args.manifest.read_text()),
+            args.w8a8,
+            args.graph,
+        )

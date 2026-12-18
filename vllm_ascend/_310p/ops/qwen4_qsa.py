@@ -18,6 +18,8 @@ from .qwen4_index import (
     additive_mask,
     compress,
     decode_index,
+    graph_index,
+    graph_mask,
     pack_decode,
     rotate,
     select_blocks,
@@ -43,14 +45,25 @@ class Indexer310(nn.Module):
         self.k_layernorm = GemmaRMSNorm(128, eps=config.rms_norm_eps)
         count = vllm_config.scheduler_config.max_num_seqs
         capacity = vllm_config.model_config.max_model_len
+        graph = not vllm_config.model_config.enforce_eager
+        # One spare *quartet* per lane rather than a second full KV history.
+        stride = max(1, capacity // GROUP)
+        scratch = (count + stride - 1) // stride if graph else 0
         self.sparse_enabled = capacity >= FIRST_SPARSE
-        self.register_buffer("tail", torch.empty(count, 3, 128, dtype=torch.half), persistent=False)
-        self.register_buffer("keys", torch.empty(count, capacity // GROUP, 128, dtype=torch.half), persistent=False)
+        self.register_buffer(
+            "tail", torch.zeros(2 * count if graph else count, 3, 128, dtype=torch.half), persistent=False
+        )
+        self.register_buffer(
+            "keys", torch.zeros(count + scratch, capacity // GROUP, 128, dtype=torch.half), persistent=False
+        )
 
     def forward(self, hidden, step, cache):
         if not self.sparse_enabled:
             return None
         qk, _ = self.index_qk_proj(hidden)
+        graph = getattr(get_forward_context(), "qwen4_decode", None)
+        if graph is not None:
+            return graph_index(qk, graph, self.keys, self.tail, cache, self.q_layernorm, self.k_layernorm)
         if step.dummy:
             return None
         return self.select(qk, step.rows, cache)
@@ -121,21 +134,27 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
 
     from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, nd_to_nz_spec
 
-    rows, selected = impl.qwen4_selection
-    total = rows[-1].end
-    lengths = [r.end - r.start for r in rows]
-    table = metadata.block_tables[: len(rows)]
-    width = table.size(1) * impl.key_cache.size(2)
-    if any(row.past + length > width for row, length in zip(rows, lengths)) or total > query.size(0):
-        raise RuntimeError("Qwen4 QSA row exceeds the bound paged KV table")
-    # Pack only full sparse decode rows. Never drop a short request, a
-    # prefill chunk, or a partial block because another row reached TOP.
+    graph = (
+        getattr(get_forward_context(), "qwen4_decode", None) if isinstance(impl.qwen4_selection, torch.Tensor) else None
+    )
+    if graph is not None:
+        total = impl.qwen4_selection.size(0)
+        table = metadata.block_tables[:total]
+        selected = (impl.qwen4_selection, graph.lengths[:total])
+        eligible = table.size(1) < 256
+    else:
+        rows, selected = impl.qwen4_selection
+        total = rows[-1].end
+        lengths = [r.end - r.start for r in rows]
+        table = metadata.block_tables[: len(rows)]
+        width = table.size(1) * impl.key_cache.size(2)
+        if any(row.past + length > width for row, length in zip(rows, lengths)) or total > query.size(0):
+            raise RuntimeError("Qwen4 QSA row exceeds the bound paged KV table")
+        eligible = isinstance(selected, tuple) and total == len(rows) and min(r.past for r in rows) >= FIRST_SPARSE - 1
     if (
         compact
-        and isinstance(selected, tuple)
-        and total == len(rows)
+        and eligible
         and 8 <= total <= 64
-        and min(row.past for row in rows) >= FIRST_SPARSE - 1
         and impl.num_heads == 8
         and impl.num_kv_heads == 1
         and impl.key_cache.shape[1:] == (16, 64, 16)
@@ -148,7 +167,8 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
         and torch_npu.get_npu_format(impl.value_cache) == ACL_FORMAT_FRACTAL_NZ
         and hasattr(torch.ops.qwen4_310p, "pack_pages")
     ):
-        k, v, page_ids, lengths_npu = pack_decode(selected, table, impl.key_cache, impl.value_cache)
+        args = (selected, table, impl.key_cache, impl.value_cache)
+        k, v, page_ids, lengths_npu = pack_decode(*args, graph=graph) if graph is not None else pack_decode(*args)
         torch_npu._npu_paged_attention(
             query=query[:total],
             key_cache=k,
@@ -159,6 +179,38 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
             num_kv_heads=1,
             scale_value=impl.scale,
             out=output[:total],
+        )
+        return output
+    if graph is not None:
+        n = total
+        width = table.size(1) * impl.key_cache.size(2)
+        mask = graph_mask(impl.qwen4_selection, graph.invalid[:n], width, graph.mask_offsets[:n])
+        nd = nd_to_nz_spec(mask).contiguous()
+        nz = torch_npu.empty_with_format(
+            size=nd.shape, dtype=nd.dtype, device=query.device, acl_format=ACL_FORMAT_FRACTAL_NZ
+        )
+        # nd_to_nz_spec already tiled the logical mask. Last two dimensions
+        # [16*m, 16] mean no further permutation or physical padding in NZ.
+        # CANN 9.2.1 dispatches non-capturable Identity for cast and copy_.
+        import acl
+
+        size = nd.numel() * nd.element_size()
+        stream = torch.npu.current_stream(query.device).npu_stream
+        rc = acl.rt.memcpy_async(nz.data_ptr(), size, nd.data_ptr(), size, 3, stream)
+        if rc:
+            raise RuntimeError(f"QSA device mask copy failed ({rc})")
+        torch_npu._npu_paged_attention_splitfuse(
+            query=query[:n],
+            key_cache=impl.key_cache,
+            value_cache=impl.value_cache,
+            block_table=table,
+            context_lens=metadata.seq_lens[:n],
+            seq_len=graph.ones[:n],
+            mask=nz,
+            num_heads=impl.num_heads,
+            num_kv_heads=impl.num_kv_heads,
+            scale_value=impl.scale,
+            out=output[:n],
         )
         return output
     mask = additive_mask(rows, selected, width, query.device)

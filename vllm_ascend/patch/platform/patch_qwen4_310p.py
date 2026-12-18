@@ -2,6 +2,7 @@
 """Map released Qwen4 names onto the 0.30 experimental config on 310P."""
 
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, Qwen4ExpForConditionalGenerationConfig
 from vllm.models.qwen4_exp.config import Qwen4ExpConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
@@ -31,8 +32,10 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
             raise ValueError("Qwen4 310P requires --language-model-only")
         if model.dtype != torch.float16 or cache.mamba_ssm_cache_dtype != "float16":
             raise ValueError("Qwen4 310P requires --dtype float16 --mamba-ssm-cache-dtype float16")
-        if vllm_config.use_v2_model_runner or not model.enforce_eager or vllm_config.scheduler_config.async_scheduling:
-            raise ValueError("Qwen4 310P requires VLLM_USE_V2_MODEL_RUNNER=0 --enforce-eager --no-async-scheduling")
+        if vllm_config.use_v2_model_runner or vllm_config.scheduler_config.async_scheduling:
+            raise ValueError("Qwen4 310P requires VLLM_USE_V2_MODEL_RUNNER=0 --no-async-scheduling")
+        if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+            raise ValueError("Qwen4 310P requires FULL_DECODE_ONLY or --enforce-eager")
         if cache.enable_prefix_caching or vllm_config.speculative_config or vllm_config.kv_transfer_config:
             raise ValueError("Qwen4 PLE/QSA slots require --no-enable-prefix-caching, no speculation or KV transfer")
         if vllm_config.parallel_config.tensor_parallel_size not in (1, 2):
