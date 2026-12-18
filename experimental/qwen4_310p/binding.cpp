@@ -22,6 +22,7 @@
 #include "aclrtlaunch_q4_310p_sparse_mask.h"
 #include "aclrtlaunch_q4_310p_index_dot.h"
 #include "aclrtlaunch_q4_310p_ple_conv.h"
+#include "aclrtlaunch_q4_310p_ple_batch.h"
 #include "aclrtlaunch_q4_310p_project_gate.h"
 
 namespace {
@@ -243,6 +244,31 @@ at::Tensor PleConv(const at::Tensor& x, const at::Tensor& weight, bool decode)
     TORCH_CHECK(status == ACL_SUCCESS, "ple_conv launch failed: ", status);
     return out;
 }
+
+at::Tensor PleBatch(const at::Tensor& x, const at::Tensor& gated, const at::Tensor& w,
+                    at::Tensor history, const at::Tensor& meta)
+{
+    Check(x, x, 8192);
+    Check(x, gated, 8192);
+    Check(w, w, 8192);
+    TORCH_CHECK(Plain(x) && Plain(gated) && Plain(w) && w.size(0) == 4 && w.device() == x.device(),
+                "expected ND inputs and [4,8192] taps");
+    TORCH_CHECK(history.device() == x.device() && Plain(history) && history.dim() == 3 &&
+                history.is_contiguous() && history.scalar_type() == at::kHalf && history.storage_offset() % 16 == 0 &&
+                history.size(0) > 0 && history.size(0) < 32768 && history.size(1) == 9 && history.size(2) == 8192,
+                "expected aligned FP16 PLE history");
+    TORCH_CHECK(meta.device() == x.device() && Plain(meta) && meta.dim() == 2 && meta.size(0) > 0 &&
+                meta.size(0) <= 64 && meta.size(1) == 8 && meta.scalar_type() == at::kInt &&
+                meta.is_contiguous() && meta.storage_offset() % 8 == 0, "invalid PLE row descriptors");
+    const c10_npu::OptionalNPUGuard guard(x.device());
+    auto out = at::empty_like(x);
+    const auto status = aclrtlaunch_q4_310p_ple_batch(
+        8, c10_npu::getCurrentNPUStream().stream(), x.data_ptr(), gated.data_ptr(), w.data_ptr(),
+        history.data_ptr(), meta.data_ptr(), out.data_ptr(), x.size(0), history.size(0), meta.size(0));
+    TORCH_CHECK(status == ACL_SUCCESS, "PLE batch launch failed: ", status);
+    return out;
+}
+
 at::Tensor IndexDot(const at::Tensor& q, const at::Tensor& keys, const at::Tensor& slots)
 {
     Check(q, q, 512);
@@ -357,6 +383,7 @@ TORCH_LIBRARY(qwen4_310p, m) {
     m.def("index_rope(Tensor x, Tensor cache) -> Tensor");
     m.def("project_gate(Tensor x, Tensor low, Tensor weight, bool packed=False, int mode=0) -> Tensor");
     m.def("hc_silu(Tensor projected, bool packed=False, bool negative=False) -> Tensor");
+    m.def("ple_batch(Tensor x, Tensor gated, Tensor w, Tensor(a!) history, Tensor meta) -> Tensor");
     m.def("ple_conv(Tensor x, Tensor weight, bool decode=False) -> Tensor");
     m.def("group_norm(Tensor x, Tensor gamma, float eps) -> Tensor");
     m.def("combine(Tensor x, Tensor block, Tensor injection) -> Tensor");
@@ -375,6 +402,7 @@ TORCH_LIBRARY_IMPL(qwen4_310p, PrivateUse1, m) {
     m.impl("index_rope", IndexRope);
     m.impl("project_gate", ProjectGate);
     m.impl("hc_silu", HcSilu);
+    m.impl("ple_batch", PleBatch);
     m.impl("ple_conv", PleConv);
     m.impl("group_norm", GroupNorm);
     m.impl("combine", Combine);

@@ -32,6 +32,7 @@ ascendc_library(qwen4_310p_kernel SHARED
     fusion.cpp
     rope.cpp
     hc.cpp
+    ple_batch.cpp
     ple.cpp)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

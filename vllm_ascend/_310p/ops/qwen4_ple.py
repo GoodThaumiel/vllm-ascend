@@ -103,6 +103,10 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
             if graph is None
             else tensor_model_parallel_all_reduce(graph.embeddings[self.ple_embedding][: hidden_states.size(0)])
         )
+        gated, normalized, taps = self.project_gate(hidden_states, embedded)
+        return self.convolve(gated, normalized, taps, step, graph)
+
+    def project_gate(self, hidden_states, embedded):
         key, _ = self.key_proj(embedded)
         value, _ = self.value_proj(embedded)
         q = grouped_norm(self.norm_query, hidden_states)
@@ -119,8 +123,11 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
             gated = (gate * value.float().unsqueeze(1)).flatten(1).half()
         normalized = grouped_norm(self.norm_conv, gated)
         taps = self.conv1d.weight.view(8192, 4).t().contiguous()
+        return gated, normalized, taps
+
+    def convolve(self, gated, normalized, taps, step, graph):
         out = torch.empty_like(normalized)
-        count = len(step.rows) if graph is None else hidden_states.size(0)
+        count = len(step.rows) if graph is None else normalized.size(0)
         if graph is not None or (count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows)):
             slots = (
                 graph.lanes(count)[0]

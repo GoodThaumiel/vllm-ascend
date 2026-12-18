@@ -15,7 +15,7 @@ from unittest.mock import patch
 from prepare_w8a8 import description
 
 
-def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, graph=False):
+def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, graph=False, ple=False):
     from vllm.engine.arg_utils import EngineArgs
 
     shutil.copy(config_path, root / "config.json")
@@ -328,6 +328,13 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, gra
                         get_forward_context().moe_layer_index = 0
                         return m(input_ids=ids_npu, positions=pos, query_start_loc=offsets, ngram_context=step.history)
 
+                    if ple:
+                        get_forward_context().skip_compiled = True
+                        get_forward_context().qwen4_decode = None
+                        from probe_ple import compare
+
+                        compare(layers[1].ple, step, ids_npu, reset, forward, x, captured_graphs)
+                        return
                     profile_step(captured_graphs, cfg, m, step, ids_npu, pos, at, reset, forward, run_q3, decode, mixed)
                     return
                 if paired:
@@ -462,11 +469,13 @@ def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, gra
 
         if graph:
             with torch.npu.stream(torch.npu.Stream()):
-                measure(64, 64, 3799)
+                if not ple:
+                    measure(64, 64, 3799)
                 measure(1, 3600, 0)
                 measure(64, 3663, 3799, True)
-                measure(8, 8, 3799)
-                measure(1, 1, 3799)
+                if not ple:
+                    measure(8, 8, 3799)
+                    measure(1, 1, 3799)
         elif ablate:
             measure(64, 3663, 3799, True)
             measure(64, 64, 3799)
@@ -496,6 +505,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--paired-fda", action="store_true", help="Compare with exported fda178e modules")
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--ple", action="store_true", help="PLE eager and piecewise forward ablations")
     args = parser.parse_args()
     index = json.loads(args.index.read_text())
     with tempfile.TemporaryDirectory() as temp:
@@ -506,5 +516,6 @@ if __name__ == "__main__":
             args.ablate or args.cuts or args.paired or args.paired_fda,
             args.cuts,
             "fda178e" if args.paired_fda else args.paired,
-            args.graph,
+            args.graph or args.ple,
+            args.ple,
         )
