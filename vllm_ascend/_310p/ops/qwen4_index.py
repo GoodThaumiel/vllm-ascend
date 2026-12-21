@@ -173,7 +173,7 @@ def decode_mask(selected, width):
     return (~valid).half() * -10000.0
 
 
-def decode_metadata(selected, table, graph=None):
+def decode_metadata(selected, table, graph=None, *, mixed_lengths=False):
     """Aligned logical quartets and page rows for direct and compact attention."""
     indices, lengths = selected
     n = indices.size(0)
@@ -185,6 +185,12 @@ def decode_metadata(selected, table, graph=None):
         # At most 512 complete quartets need no ranking. Preserve their
         # original order, even when a shorter request reuses the graph.
         ids = torch.where(graph.short[:n], graph.prefix[:n], ids)
+    elif mixed_lengths:
+        # A short request's TopK includes masked slots in arbitrary order.
+        # Direct attention consumes an ordered dense prefix for such lanes.
+        prefix = torch.arange(TOP, device=ids.device, dtype=torch.int32)[None, :]
+        dense = torch.where(prefix * GROUP < lengths[:, None], prefix, 0)
+        ids = torch.where(lengths[:, None] < FIRST_SPARSE, dense, ids)
     return ids, metadata
 
 

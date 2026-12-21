@@ -15,13 +15,15 @@ from unittest.mock import patch
 from prepare_w8a8 import description
 
 
-def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, graph=False, ple=False):
+def run(config_path, manifest, root, ablate=False, cuts=False, paired=False, graph=False, ple=False, modelslim=False):
     from vllm.engine.arg_utils import EngineArgs
 
     shutil.copy(config_path, root / "config.json")
-    (root / "quant_model_description.json").write_text(
-        json.dumps(description(manifest, {"num_experts": 256, "num_hidden_layers": 4}))
-    )
+    desc = root / "quant_model_description.json"
+    if modelslim:
+        shutil.copyfile(config_path.with_name(desc.name), desc)
+    else:
+        desc.write_text(json.dumps(description(manifest, {"num_experts": 256, "num_hidden_layers": 4})))
     cfg = EngineArgs(
         model=str(root),
         quantization="ascend",
@@ -504,6 +506,7 @@ if __name__ == "__main__":
         "--paired", action="store_true", help="Compare with exported 723544c Python modules on PYTHONPATH"
     )
     parser.add_argument("--paired-fda", action="store_true", help="Compare with exported fda178e modules")
+    parser.add_argument("--modelslim", action="store_true", help="Use the adjacent offline ModelSlim description")
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--ple", action="store_true", help="PLE eager and piecewise forward ablations")
     args = parser.parse_args()
@@ -518,4 +521,5 @@ if __name__ == "__main__":
             "fda178e" if args.paired_fda else args.paired,
             args.graph or args.ple,
             args.ple,
+            args.modelslim,
         )

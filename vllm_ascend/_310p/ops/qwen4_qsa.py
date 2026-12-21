@@ -131,7 +131,7 @@ class QSA310(Qwen3NextAttention):
             impl.qwen4_selection = None
 
 
-def _direct_decode(query, selected, graph, table, impl, output):
+def _direct_decode(query, selected, graph, table, impl, output, *, mixed_lengths=False):
     n = selected[0].size(0)
     if not (
         hasattr(torch.ops.qwen4_310p, "direct")
@@ -141,7 +141,7 @@ def _direct_decode(query, selected, graph, table, impl, output):
         and 0 < table.size(1) < 256
     ):
         return False
-    ids, meta = decode_metadata(selected, table, graph)
+    ids, meta = decode_metadata(selected, table, graph, mixed_lengths=mixed_lengths)
     y = torch.ops.qwen4_310p.direct(query[:n].contiguous().view(n, 2048), impl.key_cache, impl.value_cache, ids, meta)
     output[:n].copy_(y.view_as(output[:n]))
     return True
@@ -155,6 +155,7 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
     graph = (
         getattr(get_forward_context(), "qwen4_decode", None) if isinstance(impl.qwen4_selection, torch.Tensor) else None
     )
+    mixed_lengths = False
     if graph is not None:
         total = impl.qwen4_selection.size(0)
         table = metadata.block_tables[:total]
@@ -168,7 +169,8 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
         width = table.size(1) * impl.key_cache.size(2)
         if any(row.past + length > width for row, length in zip(rows, lengths)) or total > query.size(0):
             raise RuntimeError("Qwen4 QSA row exceeds the bound paged KV table")
-        eligible = isinstance(selected, tuple) and total == len(rows) and min(r.past for r in rows) >= FIRST_SPARSE - 1
+        eligible = isinstance(selected, tuple) and total == len(rows) and table.size(1) < 256
+        mixed_lengths = eligible and min(r.past for r in rows) < FIRST_SPARSE - 1
     if (
         compact
         and eligible
@@ -185,22 +187,25 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
         and torch_npu.get_npu_format(impl.value_cache) == ACL_FORMAT_FRACTAL_NZ
         and hasattr(torch.ops.qwen4_310p, "pack_pages")
     ):
-        if _direct_decode(query, selected, graph, table, impl, output):
+        if _direct_decode(query, selected, graph, table, impl, output, mixed_lengths=mixed_lengths):
             return output
-        args = (selected, table, impl.key_cache, impl.value_cache)
-        k, v, page_ids, lengths_npu = pack_decode(*args, graph=graph) if graph is not None else pack_decode(*args)
-        torch_npu._npu_paged_attention(
-            query=query[:total],
-            key_cache=k,
-            value_cache=v,
-            block_table=page_ids,
-            context_lens=lengths_npu,
-            num_heads=impl.num_heads,
-            num_kv_heads=1,
-            scale_value=impl.scale,
-            out=output[:total],
-        )
-        return output
+        # The old eager compact path assumes every lane has 512 valid
+        # groups. Without direct(), mixed lengths still need SplitFuse.
+        if not mixed_lengths:
+            args = (selected, table, impl.key_cache, impl.value_cache)
+            k, v, page_ids, lengths_npu = pack_decode(*args, graph=graph) if graph is not None else pack_decode(*args)
+            torch_npu._npu_paged_attention(
+                query=query[:total],
+                key_cache=k,
+                value_cache=v,
+                block_table=page_ids,
+                context_lens=lengths_npu,
+                num_heads=impl.num_heads,
+                num_kv_heads=1,
+                scale_value=impl.scale,
+                out=output[:total],
+            )
+            return output
     if graph is not None:
         n = total
         width = table.size(1) * impl.key_cache.size(2)

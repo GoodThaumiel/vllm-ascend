@@ -58,3 +58,26 @@ sim1/2 修正原生扩展注册和 MoE 层计数。sim3 有并行编译和 swap 
 本轮新增 [差异归因与同轮对照](DIFFERENTIAL.md)，覆盖混批解码前缀、紧凑 KV 和 HC 双缓冲。
 
 [从 723544c 开始的 Kernel Loop](LOOP_723544c.md) 包含 HC 物化、投影和门控对照，QSA 页地址融合与 PLE 分阶段数据。
+
+## 离线 ModelSlim W8A8
+
+基线 `10aa8cd` 加本节同提交的 Python 适配，310P3 单卡独立容器，CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、vLLM / vLLM-Ascend 0.30.0、MRv1 同步、FP16 激活与 GDN 状态。纯 AR，无 PC、MTP、DFlash、ReplaySSM，flush 不适用。沿用已有 Qwen4 和 mixed192-serve 扩展，无 ABI 修改。用户入口见[服务清单](MODELSLIM.md)。
+
+### 量化契约
+
+核对 [ModelScope 权重](https://www.modelscope.cn/models/xinyanyy/Qwen4-35B-A3B-W8A8-Ascend) 的 config、量化描述、索引和 22 个 safetensors 头。索引 SHA256 为 `a4116b812ef4a242dadb175e40972ca71025b0d03af63c941bf462913be4e3c2`。94,892 个键中 31,010 个 I8 权重，均有一对 [out, 1] F32 scale 和 offset。头部能验证 dtype 和形状，不能判断 offset 的数值。按 310P 对称动态量化使用零 offset 做模拟，未下载权重数据。
+
+- 与 3.6 相同的 40 层、256 路由专家、top8，复用 TP2 分片及 prefill GMM。共享专家、GDN 输入、QSA Q/K/V/O 和索引 QK 投影也为动态 W8A8。GDN 输出、HC 和 PLE 保持浮点。模型声明为 `Qwen4ExpForConditionalGeneration`，与原版 `Qwen4MoeForConditionalGeneration` 共用注册、配置约束、RoPE 和请求槽。
+- 首轮在共享专家 Gate-Up 报 161002。通用 A8 融合捷径使用 INT32 输出，WeightNZ 要求打包整数 scale。310P 动态 Linear 显式退出此捷径，Gate-Up 和 Down 都走已注册的动态 INT8 Linear，携带 per-token scale 和 FP32 weight scale，保留激活和输出门控。其余 scheme 继续原分派。
+- TP2 仅验证原配置解析、五项 prefill 设置、模型类解析到 310P、逻辑块 640 和 tokenizer-compat 的本地加载。未初始化双卡 HCCL。
+
+### 设备验收与反例
+
+| 范围 | 固定输入及条件 | 结果 |
+|---|---|---|
+| MRv1 离线 LLM，TP1 | 种子 42，四层 3 GDN + 1 QSA，16 专家 top8，词表 4096，缩小 CPU PLE 保留 128 分片，MNBT 1024，max-seqs 4，KV 512 MiB，图档 1/2/4 | 随机写出 ModelSlim safetensors，再走 DefaultModelLoader。逐通道核对全部参与的拼接 scale，INT8 权重、FP32 scale、FP16 CPU 表通过。三组输入 [16,8]、[2111,16]、[3600,3597,2099]，每条贪心生成 8 个 ID，eager 与图模式 56/56 一致，重复输入一致。原版入口的在线量化图回归也生成 56 个 ID，两种权重不互比。 |
+| 四层单卡 TP2 局部形状代理 | 单进程 Gloo，256 专家 top8，路由中间宽度 256，每卡 8 Q 头、1 KV 头，随机参数直填，强制声明 TP2 分片用于 GMM；MNBT 8192 | 3600 行 prefill 和 63 个单步请求加 3600 行 prefill 的混批 eager 通过，GMM1/2 命中。B1/8/64 全图 capture 和 replay 通过，动态换槽和页表、历史 2050/2051、3799/3800、7→8 与 63→64 补齐通过。 |
+| 长短历史混合的单步 QSA | 首次 B64 重放换槽后，eager 走 SplitFuse，图走直接读页 | 隐状态最大绝对差 0.002686，有 1/131072 元素超出 atol 0.002、rtol 0.01。对支持直接读页的 eager 单步批复用图侧语义，短行恢复有效顺序，长行沿用 TopK。原阈值复验三档正常和动态隐状态最大差均为 0，索引键、尾部、PLE 和 GDN 状态逐元素一致。无 direct 时长短混合仍回退 SplitFuse。 |
+| 独立 QSA CPU 对照 | B16，随机页表，未提交页尾注入 NaN，长度 1–5、63–65、2047–2052、3799/3800，换页最长 4200 | eager 及五次图回放对 CPU FP32 参考最大绝对误差 0.001765，沿用同一门槛。 |
+
+开发回归入口为 `smoke_engine.py CONFIG MANIFEST --modelslim`（加 `--graph` 切换）、`bench_model.py CONFIG INDEX --modelslim --graph` 和 `probe_direct.py --stress`。MANIFEST 是按原始键合并各分片头的 [dtype, shape] 字典，INDEX 为原包索引，量化描述与 CONFIG 同目录。CPU 侧 Qwen4 21 项、共享专家 15 项通过。未测真权重文本质量、完整 PLE 常驻内存、TP2 通信及 HTTP 吞吐，单卡对照不可外推为服务性能。

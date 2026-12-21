@@ -291,6 +291,11 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
         are deferred; do not fall back to load-time fp16 dequant / ``F.linear``.
     """
 
+    # 310P WeightNZ requires packed integer scales for the INT32-output
+    # shortcut. Keep per-token activation scales and FP32 weight scales
+    # together in apply() for both linears of a quantized shared expert.
+    supports_shared_a8_int_fusion = False
+
     def get_perchannel_param(
         self,
         output_size: int,

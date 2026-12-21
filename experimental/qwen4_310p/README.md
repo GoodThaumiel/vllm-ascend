@@ -1,5 +1,7 @@
 # 310P3 上的 Qwen4-35B-A3B 文本试验版
 
+**已量化的 xinyanyy W8A8-Ascend 权重请直接使用[离线 ModelSlim TP2 服务清单](MODELSLIM.md)。跳过原版的 prepare_w8a8.py。**
+
 在原来的 0.30.0 容器中使用本分支。支持 MRv1 同步 eager 或 `FULL_DECODE_ONLY`、纯文本、原生自回归、单机 TP2，先关掉 prefix cache、异步调度、MTP、DFlash 和 ReplaySSM。分块 prefill 保留。现阶段 QSA 和 PLE 的历史按请求管理，尚不能随 KV 页一起复用。**真实 35B 权重、TP2 通信和生成质量需服务验收。** 110 上的结果与限制见 [实验记录](NOTES.md)。
 
 ## 容器内更新
@@ -55,7 +57,7 @@ python3 experimental/qwen4_310p/prepare_w8a8.py "$SOURCE" "$MODEL"
 QUANT=(--quantization ascend)
 ```
 
-新目录仅含元数据和指向原始文件的链接。原目录必须保持挂载。每次加载，在 CPU 对各路由专家做逐输出通道对称 INT8 量化，FP32 scale 在 TP 切分前计算，激活动态量化，沿用 310P Ascend W8A8_DYNAMIC 和符合条件的 TP2 prefill GMM。共享专家、注意力、HC、PLE 和输出头保留浮点。没有校准或离线精度承诺。外部 ModelSlim 包需另核对键名和量化范围。
+新目录仅含元数据和指向原始文件的链接。原目录必须保持挂载。每次加载，在 CPU 对各路由专家做逐输出通道对称 INT8 量化，FP32 scale 在 TP 切分前计算，激活动态量化，沿用 310P Ascend W8A8_DYNAMIC 和符合条件的 TP2 prefill GMM。共享专家、注意力、HC、PLE 和输出头保留浮点。没有校准或离线精度承诺。此转换仅适用于原始浮点权重。
 
 ## 启动与验收
 

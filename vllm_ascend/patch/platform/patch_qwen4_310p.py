@@ -7,6 +7,8 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP, Qwen4ExpForCond
 from vllm.models.qwen4_exp.config import Qwen4ExpConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
+from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
     model_type = "qwen4_moe"
@@ -43,4 +45,5 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
 
 
 _CONFIG_REGISTRY.setdefault("qwen4_moe", Qwen4MoeConfig)
-MODELS_CONFIG_MAP["Qwen4MoeForConditionalGeneration"] = Qwen4Moe310Config
+for architecture in QWEN4_ARCHITECTURES:
+    MODELS_CONFIG_MAP[architecture] = Qwen4Moe310Config

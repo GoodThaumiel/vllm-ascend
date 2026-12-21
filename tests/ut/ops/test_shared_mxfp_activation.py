@@ -118,6 +118,14 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.submitted.path = self.executor._select_mlp_path()
         return self.executor._finish_shared_mlp(self.submitted, self.events)
 
+    def test_w8a8_dynamic_shared_expert_can_require_registered_linears(self):
+        self.executor.quant_type = self.quant.W8A8
+        self.assertIs(self.executor._select_mlp_path(), self.paths.A8_INT_FUSED)
+        for proj in (self.executor.layer.gate_up_proj, self.executor.layer.down_proj):
+            scheme = SimpleNamespace(supports_shared_a8_int_fusion=False)
+            with patch.object(proj, "quant_method", SimpleNamespace(quant_method=scheme), create=True):
+                self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
+
     def test_mxfp_path_preserves_gate_up_preparation_and_linear(self):
         prepared_input = self.prepared_cls("quantized_hidden", "input_scale", "bf16")
         self.executor._prepare_linear_input_for_overlap.side_effect = None

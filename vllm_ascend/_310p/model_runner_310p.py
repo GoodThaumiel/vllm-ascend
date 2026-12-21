@@ -69,6 +69,7 @@ from vllm_ascend._310p.ops.replayssm_sd import (
 from vllm_ascend._310p.ops.replayssm_sd_trace import ReplaySSM310Trace
 from vllm_ascend._310p.ops.rgdr_grouped import grouped_rgdr_launch_config
 from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
+from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
 from vllm_ascend._310p.sample.rejection_sampler import AscendRejectionSampler310
 from vllm_ascend._310p.sample.sampler import AscendSampler310
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -275,7 +276,7 @@ class NPUModelRunner310(NPUModelRunner):
         self._q4_decode = None
         self._q4_slots = None
         self._q4_step = None
-        if self.model_config.architecture == "Qwen4MoeForConditionalGeneration":
+        if self.model_config.architecture in QWEN4_ARCHITECTURES:
             from vllm_ascend._310p.ops.qwen4_state import RequestSlots
 
             self._q4_slots = RequestSlots(

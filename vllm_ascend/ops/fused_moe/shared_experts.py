@@ -713,6 +713,11 @@ class AscendSharedExperts:
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
         if has_quantized_shared_without_lora and self.quant_type in (QuantType.W8A8, QuantType.W4A8):
+            for proj in (self.layer.gate_up_proj, self.layer.down_proj):
+                method = getattr(proj, "quant_method", None)
+                scheme = getattr(method, "quant_method", method)
+                if getattr(scheme, "supports_shared_a8_int_fusion", True) is False:
+                    return SharedExpertMLPPath.LINEAR_WRAPPER
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).

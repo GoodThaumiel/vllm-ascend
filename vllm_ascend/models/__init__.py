@@ -5,10 +5,13 @@ def register_model():
     from vllm_ascend.device.device_config import is_310p
 
     if is_310p():
-        ModelRegistry.register_model(
-            "Qwen4MoeForConditionalGeneration",
-            "vllm_ascend.patch.worker.patch_qwen4_310p:Qwen4ExpForConditionalGeneration",
-        )
+        from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+
+        for architecture in QWEN4_ARCHITECTURES:
+            ModelRegistry.register_model(
+                architecture,
+                "vllm_ascend.patch.worker.patch_qwen4_310p:Qwen4ExpForConditionalGeneration",
+            )
 
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration",

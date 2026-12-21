@@ -58,6 +58,9 @@ class TestGraph(unittest.TestCase):
         for width in (66, 72, 255):
             table = torch.arange(len(rows) * width, dtype=torch.int32).view(len(rows), width)
             ids, meta = decode_metadata((ranked, graph.lengths), table, graph)
+            eager_ids, eager_meta = decode_metadata((ranked, graph.lengths), table, mixed_lengths=True)
+            self.assertTrue(torch.equal(eager_ids, ids))
+            self.assertTrue(torch.equal(eager_meta, meta))
             self.assertEqual(meta.stride(0) % 8, 0)
             self.assertTrue(torch.equal(meta[:, :width], table))
             self.assertEqual(meta[:, -1].tolist(), lengths)

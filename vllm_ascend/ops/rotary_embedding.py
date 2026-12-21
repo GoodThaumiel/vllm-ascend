@@ -76,6 +76,7 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
     model_config = vllm_config.model_config
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
 
+    from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
     from vllm_ascend.device.device_config import is_310p
 
     if model_config.use_mla:
@@ -86,7 +87,8 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
         not is_vl_model(vllm_config)
         # Qwen4-310P keeps a vision subconfig even in language-only mode.
         # The 0.30 text adapter removes MRoPE and needs standard RoPE slices.
-        or is_310p() and getattr(model_config, "architecture", None) == "Qwen4MoeForConditionalGeneration"
+        or is_310p()
+        and getattr(model_config, "architecture", None) in QWEN4_ARCHITECTURES
         and not model_config.uses_mrope
     ) and has_rope(vllm_config):
         rope_dim = model_config.get_head_size()

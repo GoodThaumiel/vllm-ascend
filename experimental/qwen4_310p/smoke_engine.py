@@ -9,6 +9,7 @@ Run in one process with VLLM_ENABLE_V1_MULTIPROCESSING=0.
 import argparse
 import json
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -19,7 +20,71 @@ from vllm import LLM, SamplingParams
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
 
-def run(root, config, manifest, w8a8, graph=False):
+def check_modelslim(model, scales):
+    """Before NZ conversion, check all packed scales against the written channels."""
+    layers = model.language_model.model.layers
+    table = layers[1].ple.ple_embedding.ngram_embedding.weight
+    assert table.device.type == "cpu" and table.dtype == torch.float16
+
+    for i, layer in enumerate(layers):
+        stem = f"model.language_model.layers.{i}."
+
+        def check(weight, scale, *names, stem=stem):
+            expected = torch.cat([scales.pop(stem + name + ".weight_scale") for name in names])
+            assert weight.dtype == torch.int8 and scale.dtype == torch.float32, names
+            torch.testing.assert_close(scale.cpu().reshape(-1, 1), expected, atol=0, rtol=0)
+
+        def linear(module, *names, check=check):
+            check(module.weight, module.weight_scale, *names)
+
+        if i < 3:
+            attn = layer.linear_attn
+            linear(attn.in_proj_qkvz, "linear_attn.in_proj_qkv", "linear_attn.in_proj_z")
+            linear(attn.in_proj_ba, "linear_attn.in_proj_b", "linear_attn.in_proj_a")
+            assert attn.out_proj.weight.dtype == torch.float16
+        else:
+            attn = layer.self_attn
+            linear(attn.qkv_proj, "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")
+            linear(attn.o_proj, "self_attn.o_proj")
+            linear(attn.indexer.index_qk_proj, "self_attn.indexer.index_qk_proj")
+        shared = layer.mlp.shared_expert
+        linear(shared.gate_up_proj, "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj")
+        linear(shared.down_proj, "mlp.shared_expert.down_proj")
+        routed = layer.mlp.experts.routed_experts
+        for expert in range(routed.w13_weight.shape[0]):
+            base = f"mlp.experts.{expert}."
+            check(routed.w13_weight[expert], routed.w13_weight_scale[expert], base + "gate_proj", base + "up_proj")
+            check(routed.w2_weight[expert], routed.w2_weight_scale[expert], base + "down_proj")
+    assert not scales, list(scales)[:5]
+    print("ModelSlim INT8 / FP32 packed scales and CPU PLE verified", flush=True)
+
+
+def write_shards(root, tensors):
+    """Exercise 0.30's actual safetensors discovery, iteration and packed loaders."""
+    from safetensors.torch import save_file
+
+    chunk, files, size = {}, [], 0
+    for key, tensor in tensors:
+        chunk[key] = tensor.contiguous()
+        size += tensor.nbytes
+        if size >= 24 * 1024**2:
+            path = root / f"{len(files)}.part"
+            save_file(chunk, str(path))
+            files.append((path, list(chunk)))
+            chunk, size = {}, 0
+    if chunk:
+        path = root / f"{len(files)}.part"
+        save_file(chunk, str(path))
+        files.append((path, list(chunk)))
+    index = {}
+    for i, (path, keys) in enumerate(files, 1):
+        name = f"quant_model_weights-{i:05d}-of-{len(files):05d}.safetensors"
+        path.rename(root / name)
+        index.update(dict.fromkeys(keys, name))
+    (root / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+
+
+def run(root, config, manifest, w8a8, graph=False, modelslim=None):
     text = config["text_config"]
     text.update(
         num_hidden_layers=4,
@@ -33,13 +98,20 @@ def run(root, config, manifest, w8a8, graph=False):
         bos_token_id=4,
     )
     (root / "config.json").write_text(json.dumps(config))
-    if w8a8:
+    if modelslim:
+        shutil.copyfile(modelslim, root / "quant_model_description.json")
+    elif w8a8:
         (root / "quant_model_description.json").write_text(json.dumps(description(manifest, text)))
 
-    def synthetic_weights(loader, model_config, model):
+    scales = {}
+
+    def tensors(model):
         generator = torch.Generator(device="cpu").manual_seed(42)
         for key, (dtype, shape) in sorted(manifest.items()):
             if key.startswith(("model.visual.", "mtp.")):
+                # One sentinel per ignored key tests language-only filtering.
+                if modelslim:
+                    yield key, torch.zeros(1, device="cpu", dtype=torch.bfloat16)
                 continue
             layer = re.search(r"layers\.(\d+)", key)
             if layer and int(layer.group(1)) >= 4:
@@ -47,11 +119,22 @@ def run(root, config, manifest, w8a8, graph=False):
             shape = list(shape)
             if shape[0] == 248320:
                 shape[0] = 4096
-            if "experts." in key or key.endswith(".mlp.gate.weight"):
+            expert = re.search(r"\.experts\.(\d+)\.", key)
+            if expert and int(expert.group(1)) >= text["num_experts"]:
+                continue
+            if ("experts." in key and not expert) or key.endswith(".mlp.gate.weight"):
                 shape[0] = 16
             if ".shard_" in key:
                 shape[0] = 24
-            if dtype == "I64":
+            if dtype == "I8":
+                yield key, torch.randint(-64, 64, shape, dtype=torch.int8, device="cpu", generator=generator)
+            elif dtype == "F32":
+                tensor = torch.zeros(shape, device="cpu", dtype=torch.float32)
+                if key.endswith(".weight_scale"):
+                    tensor.uniform_(0.0001, 0.0002, generator=generator)
+                    scales[key] = tensor
+                yield key, tensor
+            elif dtype == "I64":
                 yield key, getattr(model.language_model.model.layers[1].ple.ple_embedding, key.split(".")[-1])
             else:
                 yield (
@@ -59,7 +142,18 @@ def run(root, config, manifest, w8a8, graph=False):
                     torch.empty(shape, dtype=torch.bfloat16, device="cpu").uniform_(-0.01, 0.01, generator=generator),
                 )
 
-    with patch.object(DefaultModelLoader, "get_all_weights", synthetic_weights):
+    original = DefaultModelLoader.load_weights
+
+    def load(loader, model, model_config):
+        if modelslim:
+            write_shards(root, tensors(model))
+            original(loader, model, model_config)
+            check_modelslim(model, scales)
+        else:
+            with patch.object(loader, "get_all_weights", return_value=tensors(model)):
+                original(loader, model, model_config)
+
+    with patch.object(DefaultModelLoader, "load_weights", load):
         model = LLM(
             model=str(root),
             tensor_parallel_size=1,
@@ -77,8 +171,17 @@ def run(root, config, manifest, w8a8, graph=False):
             max_num_batched_tokens=1024,
             mamba_cache_dtype="float16",
             mamba_ssm_cache_dtype="float16",
-            quantization="ascend" if w8a8 else None,
+            quantization="ascend" if w8a8 or modelslim else None,
             kv_cache_memory_bytes=512 * 1024**2,
+            additional_config={
+                "prefill_gdn_flat_cat": True,
+                "prefill_gdn_index_ops": True,
+                "prefill_qkvz_pad_row": True,
+                "prefill_attn_q_norm": True,
+                "prefill_moe_route_metadata": True,
+            }
+            if modelslim
+            else {},
             disable_log_stats=True,
         )
     params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, detokenize=False)
@@ -98,7 +201,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("--w8a8", action="store_true")
+    quant = parser.add_mutually_exclusive_group()
+    quant.add_argument("--w8a8", action="store_true")
+    quant.add_argument(
+        "--modelslim",
+        action="store_true",
+        help="Simulate offline INT8 shards using the config directory's quant_model_description.json",
+    )
     parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
@@ -108,4 +217,5 @@ if __name__ == "__main__":
             json.loads(args.manifest.read_text()),
             args.w8a8,
             args.graph,
+            args.config.with_name("quant_model_description.json") if args.modelslim else None,
         )
