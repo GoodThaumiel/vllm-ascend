@@ -1,6 +1,15 @@
 # Qwen4-35B-A3B W8A8 · 310P3 TP2 服务验证
 
-适用 [xinyanyy/Qwen4-35B-A3B-W8A8-Ascend](https://www.modelscope.cn/models/xinyanyy/Qwen4-35B-A3B-W8A8-Ascend) 与本仓 `qwen4-310p` 分支。权重原样挂载，保留 `qwen4_exp` 架构、`quant_model_description.json`、22 个分片及 `tokenizer-compat`。无需改配置、重命名权重或执行 `prepare_w8a8.py`。后者只适用于原版浮点专家。
+本清单以 [neusemi/Qwen4-35B-A3B-w8a8](https://www.modelscope.cn/models/neusemi/Qwen4-35B-A3B-w8a8) 为主，使用本仓 `qwen4-310p` 分支。保留原始 `qwen4_moe`、21 个分片、索引和同目录的 `quant_model_description.json`。显式传 `--quantization ascend`。无需修改模型文件、安装导出补丁或执行 `prepare_w8a8.py`。不要套用其他量化包的量化描述。
+
+| 模块 | neusemi | [xinyanyy](https://www.modelscope.cn/models/xinyanyy/Qwen4-35B-A3B-W8A8-Ascend) |
+|---|---|---|
+| 路由专家、QSA 的 Q/K/V/O 与索引投影 | 动态 W8A8 | 动态 W8A8 |
+| GDN 输入投影、共享专家 | 文件内 FP32，按运行 dtype 加载为 FP16 | 动态 W8A8 |
+| PLE 的三个哈希缓冲区 | BF16，加载器先核验编码，再用原配置生成的 INT64 | 保留原 INT64 |
+| 分词器 | 单独指定原版的 tokenizer-compat | 可直接指定包内的 tokenizer-compat |
+
+如果已经按上一版 `bb69ffb` 编译，更新 Python 代码并重启服务即可。保留原有算子库。使用 xinyanyy 时修改下方 MODEL 和 TOKENIZER 两个路径，其余参数相同。
 
 ## 容器内准备
 
@@ -18,19 +27,36 @@ bash scripts/build_310p_dflash_ops.sh /usr/local/Ascend/cann-9.2.1 1 mixed192-se
 bash experimental/qwen4_310p/build.sh
 ```
 
-用两张空闲卡。128 个 PLE 分片以 FP16 按词表切到两个进程，主机常驻表约 19.07 GiB/rank，共 38.15 GiB。给系统和加载工作区留额外内存。磁盘张量合计 74.99 GiB，扣去 PLE 后约 36.84 GiB，含未启用的视觉和 MTP 权重，不能直接当作两卡 HBM 实占。
+用两张空闲卡。128 个 PLE 分片以 FP16 按词表切到两个进程，主机常驻表约 19.07 GiB/rank，共 38.15 GiB。给系统和加载工作区留额外内存。neusemi 的分片张量共 78.60 GiB，含 CPU 表、未启用的视觉和 MTP 权重，以及运行时转换为 FP16 的浮点权重。请以两卡定容日志为准。
+
+## 分词器
+
+neusemi 根目录提供自定义分词器。为复用已验证的 Transformers 路径，服务显式指定 [Qwen 原版 tokenizer-compat](https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/files)。上一份 xinyanyy 包中的五个兼容文件与原版 SHA-256 一致，已有时直接用该目录。否则单独下载以下五个文件，不需要原版模型分片。
+
+```bash
+export TOKENIZER=/data/models/Qwen4-35B-A3B-tokenizer/tokenizer-compat
+(
+  set -e
+  mkdir -p "$TOKENIZER"
+  for f in chat_template.jinja merges.txt tokenizer.json tokenizer_config.json vocab.json; do
+    curl -fsSL --retry 3 "https://www.modelscope.cn/api/v1/models/Qwen/Qwen4-35B-A3B/repo?Revision=master&FilePath=tokenizer-compat/$f" -o "$TOKENIZER/$f.part"
+    mv "$TOKENIZER/$f.part" "$TOKENIZER/$f"
+  done
+)
+```
 
 ## 首次启动
 
-按挂载位置修改 MODEL。下面按容器可见 0、1 卡举例。使用同步 MRv1、纯文本 AR、分块 prefill，纯 decode 回放完整目标模型 forward。CPU PLE 哈希和查表在图外，固定缓冲区之后的 TP 归约、PLE 门控和卷积、HC、QSA 索引和注意力随 decode 入图。prefill 和混批走 eager。
+按挂载位置修改 MODEL 和 TOKENIZER。310P 分支内置 CPU PLE，省略模型卡中 910B 专用镜像的 `--engram-config`。下面按容器可见 0、1 卡举例。使用同步 MRv1、纯文本 AR、分块 prefill，纯 decode 回放完整目标模型 forward。CPU PLE 哈希和查表在图外，固定缓冲区之后的 TP 归约、PLE 门控和卷积、HC、QSA 索引和注意力随 decode 入图。prefill 和混批走 eager。
 
 ```bash
-export MODEL=/data/models/Qwen4-35B-A3B-W8A8-Ascend
+export MODEL=/data/models/Qwen4-35B-A3B-w8a8
+export TOKENIZER=${TOKENIZER:-/data/models/Qwen4-35B-A3B-tokenizer/tokenizer-compat}
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 export VLLM_USE_V2_MODEL_RUNNER=0
 export PYTHONPATH="/vllm-workspace/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
 set -o pipefail
-vllm serve "$MODEL" --tokenizer "$MODEL/tokenizer-compat" \
+vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
   --host 127.0.0.1 --port 18083 --served-model-name q4 \
   --tensor-parallel-size 2 --quantization ascend --dtype float16 \
   --language-model-only --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
@@ -60,4 +86,4 @@ grep -Ei 'ModelSlim|GMM1|GMM2|graph capturing finished|ACL graph replay|error|tr
 2. 稳定后改为 `--max-num-batched-tokens 8192 --max-num-seqs 64` 和 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,48,64]}'`。从 C8、C32 逐级升至 C64。用 192 条请求、3600 输入和 400 输出持续补入，记录总秒数、吞吐、TTFT、TPOT、峰值 running/waiting、抢占、每卡 HBM 与主机 RSS。C64 是发送目标，实际并发由定容和调度决定。
 3. 至少有一段长 prefill 达到 1024 行后检查 GMM1/GMM2 命中。普通 AR decode 不要求触发 3.6 的六位置投机专用 GMM。与 Qwen3.6 比较时先统一关闭投机和前缀缓存。
 
-设备验证的范围见[随机权重实测记录](NOTES.md#离线-modelslim-w8a8)。
+设备验证范围见[随机权重实测记录](NOTES.md#neusemi-w8a8)。若出现 `disagrees with the BF16 encoding`，检查 config 和分片是否来自同一导出，保留报错字段。不要把 BF16 哈希值直接转成整数。

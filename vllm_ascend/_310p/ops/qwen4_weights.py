@@ -1,7 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional on-load conversion of Qwen4 fused BF16 experts into ModelSlim tensors."""
+"""Qwen4 checkpoint compatibility for PLE buffers and optional online expert quantization."""
 
 import torch
+
+PLE_HASH_BUFFERS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+
+
+def restore_ple_hash_buffers(embedding, weights):
+    """Recover exact config-derived integers only for a verified BF16 export."""
+    for name, value in weights:
+        if name in PLE_HASH_BUFFERS and value.dtype == torch.bfloat16:
+            # neusemi exported these int64 buffers as BF16. Casting them back
+            # loses the odd multipliers, per-head primes and exact offsets.
+            # vLLM builds the original integers on CPU before loading shards.
+            exact = getattr(embedding, name)
+            if exact.dtype != torch.int64 or not torch.equal(value.cpu(), exact.to(torch.bfloat16)):
+                raise ValueError(f"Qwen4 PLE {name} disagrees with the BF16 encoding of the configured hash layout")
+            value = exact.clone()
+        yield name, value
 
 
 def quantize_rows(weight):

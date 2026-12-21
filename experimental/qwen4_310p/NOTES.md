@@ -81,3 +81,23 @@ sim1/2 修正原生扩展注册和 MoE 层计数。sim3 有并行编译和 swap 
 | 独立 QSA CPU 对照 | B16，随机页表，未提交页尾注入 NaN，长度 1–5、63–65、2047–2052、3799/3800，换页最长 4200 | eager 及五次图回放对 CPU FP32 参考最大绝对误差 0.001765，沿用同一门槛。 |
 
 开发回归入口为 `smoke_engine.py CONFIG MANIFEST --modelslim`（加 `--graph` 切换）、`bench_model.py CONFIG INDEX --modelslim --graph` 和 `probe_direct.py --stress`。MANIFEST 是按原始键合并各分片头的 [dtype, shape] 字典，INDEX 为原包索引，量化描述与 CONFIG 同目录。CPU 侧 Qwen4 21 项、共享专家 15 项通过。未测真权重文本质量、完整 PLE 常驻内存、TP2 通信及 HTTP 吞吐，单卡对照不可外推为服务性能。
+
+## neusemi W8A8
+
+在 `bb69ffb` 上加入本节同提交的加载修复。使用 [neusemi 权重](https://www.modelscope.cn/models/neusemi/Qwen4-35B-A3B-w8a8) 的真实配置、量化描述、索引和 21 个 safetensors 文件头。逐键核对 93,646 个张量，其中 30,770 个 I8 权重的描述均为 W8A8_DYNAMIC，配对的 scale/offset 均为 FP32 [out,1]。路由专家 40×256×3 和 QSA 10×5 保持量化。相对 xinyanyy，30×4 个 GDN 输入投影和 40×3 个共享专家线性层改为浮点，无需补造 scale。不能照搬另一份权重的量化描述或性能结论。
+
+### 真实分片的小张量检查
+
+读取三份权重的 PLE 哈希参数，未下载完整大权重。原版和 xinyanyy 的三个 INT64 缓冲区与 0.30 的配置生成值逐项相同。neusemi 把它们转成 BF16，直接转 INT64 后，乘数 3/3、各头词表大小 16/16、偏移 15/16 改变。16 个不同的素数都变为 10027008。用原配置生成的整数转成 BF16 可以复现这 35 个值。加载时只对这三个 BF16 键校验并恢复，拒绝不符的布局，INT64 和查表数据沿用原加载流程。BF16 本身不能唯一确定原整数，此处的校准依据是与原版相同的 config 及已比对的原版整数。
+
+CPU 单请求，token ID 10 至 3609，起始历史为两个 EOS 248044，逐位置比较 16 个头。直接回转时 57,600/57,600 个索引与原版不同，修复后 0/57,600 不同。该反例只衡量索引。CPU 单测 24 项通过，含错误值、错误形状、整数和 embedding 透传。
+
+### 随机权重设备验证
+
+Ascend 310P3 单卡，CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、vLLM 0.30.0+empty、vllm-ascend 0.30.0。纯文本 AR，无投机、prefix cache 或 ReplaySSM。启动参数见[服务清单](MODELSLIM.md)。
+
+- TP2 仅完成配置解析。Qwen4MoeForConditionalGeneration 解析到 310P 实现，逻辑块 640，FULL_DECODE_ONLY，五项 prefill 配置生效。试读兼容分词器。原版和 xinyanyy 的 tokenizer-compat 下五份文件 SHA-256 一致。
+- `smoke_engine.py --modelslim` 及 `--graph`，TP1 MRv1，四层 3 GDN + 1 QSA，种子 42，16 专家 top8，词表 4096，缩小 PLE 并保留 128 分片。按导出 dtype 写出随机 safetensors，交给 DefaultModelLoader，逐项检查量化 scale、非量化投影 FP16、CPU PLE 和精确整数。MNBT 1024，max-seqs 4，KV 512 MiB，图档 1/2/4。三组 [16,8]、[2111,16]、[3600,3597,2099] 每条生成 8 个 token，确认实际 ACLGraph replay，eager 与图模式 56/56 一致，重复短输入一致。
+- `bench_model.py --modelslim --graph`，单进程 Gloo，TP2 局部形状四层代理，256 专家 top8、每卡 8 Q 头/1 KV 头，MNBT 8192。3600 行 prefill、3663 行混批 eager 通过，观察到 GMM1/2、Conv1d 和 GDN checkpoint 快路径。B1/8/64 的 decode 回放和动态输入对 eager 隐状态最大绝对差均为 0，7→8 与 63→64 补齐通过。
+
+未验证双卡通信、全量 PLE 常驻内存、真实权重文本质量和 HTTP 服务性能。单卡随机权重结果不能证明实际量化精度。

@@ -23,7 +23,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
         sparse_layout,
     )
     from qwen4_state import DecodeInputs, RequestSlots, Row, Step, ngram_ids
-    from qwen4_weights import quantize_fused_experts, quantize_rows
+    from qwen4_weights import quantize_fused_experts, quantize_rows, restore_ple_hash_buffers
 
     with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
         from qwen4_hc import GatedResidual310, _can_fuse_up, projection_rows
@@ -224,6 +224,40 @@ class TestIndexFallback(unittest.TestCase):
         scores = torch.zeros(64, 950)
         scores[:, :510] = 1
         self.assertTrue(torch.equal(_rank(scores), scores.topk(512, dim=-1, sorted=False).indices))
+
+
+class TestPLEHashBuffers(unittest.TestCase):
+    def test_neusemi_bf16_hash_layout(self):
+        # Samples from the original int64 layout and its ModelSlim BF16 export.
+        exact = SimpleNamespace(
+            layer_multipliers=torch.tensor([23703573157769, 20109073645365, 8052911324071]),
+            ngram_heads_vocab_sizes=torch.tensor([10000019, 10000079, 10000339]),
+            ngram_heads_offsets=torch.tensor([0, 10000019, 150002747]),
+        )
+        values = {
+            "layer_multipliers": [23639499997184, 20066087206912, 8040178778112],
+            "ngram_heads_vocab_sizes": [10027008, 10027008, 10027008],
+            "ngram_heads_offsets": [0, 10027008, 149946368],
+        }
+        weights = ((key, torch.tensor(value, dtype=torch.bfloat16)) for key, value in values.items())
+        restored = dict(restore_ple_hash_buffers(exact, weights))
+        for key, expected in vars(exact).items():
+            torch.testing.assert_close(restored[key], expected, atol=0, rtol=0)
+
+    def test_reject_unknown_bf16_layout(self):
+        exact = SimpleNamespace(ngram_heads_offsets=torch.tensor([0, 10000019]))
+        for values in [[0, 2], [0]]:
+            with self.assertRaisesRegex(ValueError, "ngram_heads_offsets"):
+                list(restore_ple_hash_buffers(exact, [("ngram_heads_offsets", torch.tensor(values).bfloat16())]))
+
+    def test_integer_hash_and_embedding_shards_pass_through(self):
+        weights = {
+            "ngram_heads_offsets": torch.tensor([0, 10000019]),
+            "ngram_embedding.shard_0.weight": torch.ones(3, 4, dtype=torch.bfloat16),
+        }
+        result = dict(restore_ple_hash_buffers(None, weights.items()))
+        for name, value in weights.items():
+            self.assertIs(result[name], value)
 
 
 class TestQuantizedView(unittest.TestCase):

@@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.common.ple import copy_ple_embedding_shard_
 
 from .qwen4_hc import grouped_norm
 from .qwen4_state import ngram_ids
+from .qwen4_weights import restore_ple_hash_buffers
 
 
 class HostTable(nn.Module):
@@ -57,6 +58,9 @@ class NGramEmbedding310(ple_layer.Qwen4ExpNGramEmbedding):
             super().__init__(*args, **kwargs)
         if self.ngram_size != 3 or self.heads_per_ngram != 8:
             raise ValueError("Only Qwen4 2/3-gram with eight heads per order is supported")
+
+    def load_weights(self, weights):
+        return super().load_weights(restore_ple_hash_buffers(self, weights))
 
     def lookup_cpu(self, step):
         indices = ngram_ids(

@@ -34,8 +34,13 @@ def check_modelslim(model, scales):
             assert weight.dtype == torch.int8 and scale.dtype == torch.float32, names
             torch.testing.assert_close(scale.cpu().reshape(-1, 1), expected, atol=0, rtol=0)
 
-        def linear(module, *names, check=check):
-            check(module.weight, module.weight_scale, *names)
+        def linear(module, *names, check=check, stem=stem):
+            flags = [stem + name + ".weight_scale" in scales for name in names]
+            if any(flags):
+                assert all(flags), names
+                check(module.weight, module.weight_scale, *names)
+            else:
+                assert module.weight.dtype == torch.float16, names
 
         if i < 3:
             attn = layer.linear_attn
@@ -104,6 +109,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None):
         (root / "quant_model_description.json").write_text(json.dumps(description(manifest, text)))
 
     scales = {}
+    hashes = {}
 
     def tensors(model):
         generator = torch.Generator(device="cpu").manual_seed(42)
@@ -126,16 +132,21 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None):
                 shape[0] = 16
             if ".shard_" in key:
                 shape[0] = 24
-            if dtype == "I8":
+            if ".ple.ple_embedding." in key and ".shard_" not in key:
+                name = key.split(".")[-1]
+                exact = getattr(model.language_model.model.layers[1].ple.ple_embedding, name).clone()
+                hashes[name] = exact
+                yield key, exact.to({"I64": torch.int64, "BF16": torch.bfloat16}[dtype])
+            elif dtype == "I8":
                 yield key, torch.randint(-64, 64, shape, dtype=torch.int8, device="cpu", generator=generator)
             elif dtype == "F32":
                 tensor = torch.zeros(shape, device="cpu", dtype=torch.float32)
                 if key.endswith(".weight_scale"):
                     tensor.uniform_(0.0001, 0.0002, generator=generator)
                     scales[key] = tensor
+                elif not key.endswith(".weight_offset"):
+                    tensor.uniform_(-0.01, 0.01, generator=generator)
                 yield key, tensor
-            elif dtype == "I64":
-                yield key, getattr(model.language_model.model.layers[1].ple.ple_embedding, key.split(".")[-1])
             else:
                 yield (
                     key,
@@ -148,6 +159,11 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None):
         if modelslim:
             write_shards(root, tensors(model))
             original(loader, model, model_config)
+            embedding = model.language_model.model.layers[1].ple.ple_embedding
+            assert len(hashes) == 3
+            for name, expected in hashes.items():
+                torch.testing.assert_close(getattr(embedding, name), expected, atol=0, rtol=0)
+            print("Exact int64 PLE hash buffers verified", flush=True)
             check_modelslim(model, scales)
         else:
             with patch.object(loader, "get_all_weights", return_value=tensors(model)):
