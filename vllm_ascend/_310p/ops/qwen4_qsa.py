@@ -52,6 +52,12 @@ class Indexer310(nn.Module):
         stride = max(1, capacity // GROUP)
         scratch = (count + stride - 1) // stride if graph else 0
         self.sparse_enabled = capacity >= FIRST_SPARSE
+        if vllm_config.speculative_config is not None:
+            self.register_buffer(
+                "rollback",
+                torch.zeros(count, 3 + vllm_config.num_speculative_tokens + 1, 128, dtype=torch.half),
+                persistent=False,
+            )
         self.register_buffer(
             "tail", torch.zeros(2 * count if graph else count, 3, 128, dtype=torch.half), persistent=False
         )
@@ -68,7 +74,7 @@ class Indexer310(nn.Module):
             return graph_index(qk, graph, self.keys, self.tail, cache, self.q_layernorm, self.k_layernorm)
         if step.dummy:
             return None
-        return self.select(qk, step.rows, cache)
+        return self.select(qk, step.rows, cache, batch_prefix=not hasattr(self, "rollback"))
 
     def select(self, qk, rows, cache, *, batch_prefix=True):
         # MRv1 normally orders decode rows first. Only batch the contiguous
@@ -85,6 +91,10 @@ class Indexer310(nn.Module):
         for row in rows[n:]:
             q, k = qk[row.start : row.end].split((512, 128), -1)
             first = row.past // GROUP
+            if row.drafts or row.previous_start is not None:
+                from .qwen4_state import stage_quartet
+
+                stage_quartet(row, k, self.tail[row.slot], self.rollback[row.slot])
             pooled = compress(row, k, self.tail[row.slot])
             keys = self.keys[row.slot]
             if pooled is not None:
@@ -127,6 +137,62 @@ class QSA310(Qwen3NextAttention):
         impl.qwen4_selection = self.indexer(hidden_states, step, self.rotary_emb.cos_sin_cache)
         try:
             return super().forward(positions, hidden_states)
+        finally:
+            impl.qwen4_selection = None
+
+
+class DraftQSA310(QSA310):
+    """MTP has its own QSA weights, keys and mutable quartet tail."""
+
+    def __init__(self, vllm_config, *args, **kwargs):
+        super().__init__(vllm_config, *args, **kwargs)
+        # MTP may overwrite rejected rows in its very next substep. Keep
+        # raw keys request-local so we can restart at any accepted offset.
+        self.register_buffer(
+            "raw",
+            self.indexer.tail.new_empty(
+                vllm_config.scheduler_config.max_num_seqs, vllm_config.model_config.max_model_len, 128
+            ),
+            persistent=False,
+        )
+
+    def forward(self, positions, hidden_states):
+        from .qwen4_state import Row
+        from .rotary_embedding import set_mrope_apply_rotary_slices
+
+        # Text-only MTP shifts positions at every substep. Never reuse target slices.
+        set_mrope_apply_rotary_slices(self.rotary_emb.cos_sin_cache, positions[0] if positions.ndim == 2 else positions)
+        ctx = get_forward_context()
+        step = getattr(ctx, "qwen4_draft_step", None)
+        selection = None
+        first = step is not None and ctx.qwen4_first_pass
+        if first:
+            ctx.qwen4_first_pass = False
+        if step is not None and self.indexer.sparse_enabled:
+            rows = step.rows
+            if not first:
+                pos = positions[0] if positions.ndim == 2 else positions
+                starts = pos[: len(rows)].cpu().tolist()
+                rows = [Row(i, i + 1, past, r.slot) for i, (r, past) in enumerate(zip(rows, starts, strict=True))]
+            qk, _ = self.indexer.index_qk_proj(hidden_states)
+            if rows[-1].end > len(qk):
+                raise RuntimeError("MTP padded draft batch is shorter than the target")
+            clean = []
+            for row in rows:
+                raw = self.raw[row.slot]
+                rem = row.past % GROUP
+                if rem:
+                    self.indexer.tail[row.slot, :rem].copy_(raw[row.past - rem : row.past])
+                raw[row.past : row.past + row.end - row.start].copy_(qk[row.start : row.end, 512:])
+                clean.append(Row(row.start, row.end, row.past, row.slot))
+            selection = self.indexer.select(qk, clean, self.rotary_emb.cos_sin_cache, batch_prefix=False)
+        impl = self.attn.impl
+        impl.qwen4_selection = selection
+        try:
+            out = Qwen3NextAttention.forward(self, positions, hidden_states)
+            if first:
+                step.prefix.publish(step)
+            return out
         finally:
             impl.qwen4_selection = None
 

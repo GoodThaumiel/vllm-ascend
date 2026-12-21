@@ -47,7 +47,7 @@ def replayssm_sd_310p_dispatch(speculative_config) -> tuple[int, int, int]:
         physical_width = max(4, width + width % 2)
         # Keep the other DFlash modes on their existing serve variants.
         return physical_width, 2 if physical_width in (4, 8) else STATUS_VARIANT, 2
-    return width, STATUS_VARIANT, COMPACT_VARIANT
+    return max(4, width + width % 2), STATUS_VARIANT, COMPACT_VARIANT
 
 
 def initialize_replayssm_sd_310p(layer, vllm_config) -> None:

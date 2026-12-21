@@ -14,6 +14,9 @@ class Row:
     slot: int
     ple_slot: int | None = None
     completed: tuple[tuple[int, int], ...] = ()  # (exclusive sequence end, physical full-attention block)
+    drafts: int = 0
+    previous_start: int | None = None
+    history_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -42,15 +45,17 @@ class RequestSlots:
     def __init__(self, capacity, eos):
         self.eos = eos
         self.free = list(reversed(range(capacity)))
+        self.candidates = {}
         self.owners: dict[str, tuple[int, int]] = {}
 
     def release(self, ids):
         for req_id in ids:
+            self.candidates.pop(req_id, None)
             old = self.owners.pop(req_id, None)
             if old is not None:
                 self.free.append(old[0])
 
-    def prepare(self, batch, lengths, prefix=None, requests=None):
+    def prepare(self, batch, lengths, prefix=None, requests=None, scheduled_drafts=None):
         rows = []
         offsets = [0]
         history = torch.full((len(lengths), 2), self.eos, device="cpu", dtype=torch.long)
@@ -63,7 +68,11 @@ class RequestSlots:
                     raise RuntimeError("Qwen4 cannot restore missing QSA history")
                 self.owners[req_id] = (self.free.pop(), past)
             slot, expected = self.owners[req_id]
-            if past != expected or count <= 0:
+            drafts = len((scheduled_drafts or {}).get(req_id, ()))
+            previous = self.candidates.pop(req_id, None)
+            if drafts > 7 or (drafts and count != drafts + 1):
+                raise RuntimeError("Qwen4 verify requires one anchor plus up to seven draft tokens")
+            if not ((past == expected if previous is None else previous < past <= expected) and count > 0):
                 raise RuntimeError(f"Qwen4 discontinuous request state, expected {expected}, got {past}")
             ids = batch.token_ids_cpu_tensor[i]
             if past:
@@ -79,7 +88,9 @@ class RequestSlots:
                 if not 0 < ple_slot < len(prefix.ends):
                     raise RuntimeError("Invalid Qwen4 PLE Mamba slot")
                 completed = prefix.prepare(tables[prefix.group], slot, past, int(count), fresh)
-            rows.append(Row(start, end, past, slot, ple_slot, completed))
+            if drafts:
+                self.candidates[req_id] = past
+            rows.append(Row(start, end, past, slot, ple_slot, () if drafts else completed, drafts, previous))
             offsets.append(end)
             self.owners[req_id] = (slot, past + int(count))
         if prefix is not None and len({r.ple_slot for r in rows}) != len(rows):
@@ -208,7 +219,10 @@ class PrefixPages:
         indexers = [idx for idx in indexers if idx is not None and idx.sparse_enabled]
         self.page_bytes = sum(self.groups * idx.keys.size(-1) * idx.keys.element_size() for idx in indexers)
         if self.page_bytes > padding:
-            raise ValueError(f"Qwen4 prefix needs {self.page_bytes} bytes per block, GDN padding provides {padding}")
+            raise ValueError(
+                f"Qwen4 prefix needs {self.page_bytes} bytes per block, GDN padding provides {padding}. "
+                "For 35B-A3B TP2 MTP use --block-size 768 or automatic sizing."
+            )
         self.keys = [(idx, idx.keys.new_empty((blocks, self.groups, idx.keys.size(-1)))) for idx in indexers]
 
     def prepare(self, ids, slot, past, count, fresh):
@@ -243,3 +257,15 @@ class PrefixPages:
                 for idx, snapshots in self.keys:
                     snapshots[block].copy_(idx.keys[row.slot, end // 4 - self.groups : end // 4])
                 self.ends[block] = end
+
+
+def stage_quartet(row, keys, tail, saved):
+    """Restore the incomplete accepted quartet before replacing the speculative suffix."""
+    offset = row.past % 4
+    if row.previous_start is not None and offset:
+        start = row.past - offset - (row.previous_start // 4) * 4
+        tail[:offset].copy_(saved[start : start + offset])
+    if row.drafts:
+        if offset:
+            saved[:offset].copy_(tail[:offset])
+        saved[offset : offset + len(keys)].copy_(keys)

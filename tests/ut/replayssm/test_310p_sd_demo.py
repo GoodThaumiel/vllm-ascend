@@ -321,14 +321,14 @@ class TestReplaySSM310PServe(unittest.TestCase):
             self.assertEqual(view.numel(), 65)
 
     def test_verify_dispatch_for_full_windows(self):
-        for k in (3, 7):
+        for k, width in enumerate((4, 4, 4, 6, 6, 8, 8), start=1):
             with self.subTest(k=k):
-                self._check_verify_dispatch((k + 1, k + 1), k, "mtp", (k + 1, 1, 1))
+                self._check_verify_dispatch((k + 1, k + 1), k, "mtp", (width, 1, 1))
 
     def test_verify_dispatch_for_short_windows(self):
-        for k in (3, 7):
+        for k, width in enumerate((4, 4, 4, 6, 6, 8, 8), start=1):
             with self.subTest(k=k):
-                self._check_verify_dispatch((k + 1, 1, 2), k, "mtp", (k + 1, 1, 1))
+                self._check_verify_dispatch((k + 1, 1, 2), k, "mtp", (width, 1, 1))
 
     def test_dflash_dispatch_for_full_and_short_windows(self):
         dispatches = ((1, 4, 2, 2), (2, 4, 2, 2), (3, 4, 2, 2), (4, 6, 1, 2), (5, 6, 2, 4), (6, 8, 2, 2), (7, 8, 2, 2))

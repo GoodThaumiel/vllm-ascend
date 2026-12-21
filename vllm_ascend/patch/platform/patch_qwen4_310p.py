@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Map released Qwen4 names onto the 0.30 experimental config on 310P."""
 
+from functools import wraps
+
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, Qwen4ExpForConditionalGenerationConfig
 from vllm.models.qwen4_exp.config import Qwen4ExpConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
+from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.engine.core import EngineCore
 
 from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
 
@@ -38,19 +43,24 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
             raise ValueError("Qwen4 310P requires VLLM_USE_V2_MODEL_RUNNER=0 --no-async-scheduling")
         if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
             raise ValueError("Qwen4 310P requires FULL_DECODE_ONLY or --enforce-eager")
-        if (
-            vllm_config.speculative_config
-            or vllm_config.kv_transfer_config
-            or cache.use_replayssm
-            or (vllm_config.additional_config or {}).get("replayssm_sd")
-        ):
-            raise ValueError("Qwen4 310P supports AR only, without speculation or KV transfer")
+        spec = vllm_config.speculative_config
+        if vllm_config.kv_transfer_config or cache.use_replayssm:
+            raise ValueError("Qwen4 310P does not support KV transfer or AR ReplaySSM")
+        if spec is not None:
+            if spec.method != "mtp" or not 1 <= spec.num_speculative_tokens <= 7:
+                raise ValueError("Qwen4 310P requires native MTP with 1–7 draft tokens")
+            if not (vllm_config.additional_config or {}).get("replayssm_sd"):
+                raise ValueError("Qwen4 310P MTP requires additional_config.replayssm_sd")
+            if not cache.enable_prefix_caching or spec.disable_padded_drafter_batch:
+                raise ValueError("Qwen4 310P MTP requires prefix caching and padded draft batches")
+            if not model.enforce_eager:
+                raise ValueError("Qwen4 310P MTP currently requires --enforce-eager")
         if cache.enable_prefix_caching and (
             cache.mamba_cache_mode != "align"
             or cache.prefix_match_unit not in (None, cache.block_size)
             or cache.enable_mamba_fine_grained_prefix_cache
         ):
-            raise ValueError("Qwen4 310P prefix caching requires whole pages, --mamba-cache-mode align and native GDN")
+            raise ValueError("Qwen4 310P prefix caching requires whole pages, --mamba-cache-mode align")
         if vllm_config.parallel_config.tensor_parallel_size not in (1, 2):
             raise ValueError("Qwen4 310P supports TP1 for reduced tests and TP2 for serving")
 
@@ -58,3 +68,37 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
 _CONFIG_REGISTRY.setdefault("qwen4_moe", Qwen4MoeConfig)
 for architecture in QWEN4_ARCHITECTURES:
     MODELS_CONFIG_MAP[architecture] = Qwen4Moe310Config
+
+
+_original_init = EngineCore.__init__
+
+
+@wraps(_original_init)
+def _init_with_mtp_prefix(self, vllm_config, *args, **kwargs):
+    _original_init(self, vllm_config, *args, **kwargs)
+    if (
+        vllm_config.model_config.architecture not in QWEN4_ARCHITECTURES
+        or getattr(vllm_config.speculative_config, "method", None) != "mtp"
+        or self.request_block_hasher is None
+    ):
+        return
+    # Local 310P skips EAGLE's whole-block drop. A draft KV row at
+    # position p also consumes token p+1. Disambiguate only that boundary,
+    # keeping the original chained hashes (including salts and LoRA) intact.
+    base = self.request_block_hasher
+    size = self.scheduler.hash_block_size
+    digest = get_hash_fn_by_name(vllm_config.cache_config.prefix_caching_hash_algo)
+
+    def hash_prompt(request):
+        hashes = base(request)
+        prompt = request.prompt_token_ids
+        for i, key in enumerate(hashes):
+            end = (len(request.block_hashes) + i + 1) * size
+            if end < request.num_prompt_tokens:
+                hashes[i] = BlockHash(digest((key, prompt[end])))
+        return hashes
+
+    self.request_block_hasher = hash_prompt
+
+
+EngineCore.__init__ = _init_with_mtp_prefix

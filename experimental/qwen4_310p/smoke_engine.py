@@ -89,7 +89,7 @@ def write_shards(root, tensors):
     (root / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
 
 
-def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False, mnbt=1024):
+def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False, mnbt=1024, mtp=0):
     text = config["text_config"]
     text.update(
         num_hidden_layers=4,
@@ -102,6 +102,9 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
         eos_token_id=4,
         bos_token_id=4,
     )
+    if mtp:
+        # Match per-rank TP2 GDN geometry in this TP1 test.
+        text.update(linear_num_key_heads=8, linear_num_value_heads=16)
     (root / "config.json").write_text(json.dumps(config))
     if modelslim:
         shutil.copyfile(modelslim, root / "quant_model_description.json")
@@ -114,7 +117,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
     def tensors(model):
         generator = torch.Generator(device="cpu").manual_seed(42)
         for key, (dtype, shape) in sorted(manifest.items()):
-            if key.startswith(("model.visual.", "mtp.")):
+            if key.startswith("model.visual.") or (not mtp and key.startswith("mtp.")):
                 # One sentinel per ignored key tests language-only filtering.
                 if modelslim:
                     yield key, torch.zeros(1, device="cpu", dtype=torch.bfloat16)
@@ -123,6 +126,8 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             if layer and int(layer.group(1)) >= 4:
                 continue
             shape = list(shape)
+            if mtp and ".linear_attn." in key and not key.endswith(".norm.weight"):
+                shape[1 if key.endswith("out_proj.weight") else 0] //= 2
             if shape[0] == 248320:
                 shape[0] = 4096
             expert = re.search(r"\.experts\.(\d+)\.", key)
@@ -157,6 +162,10 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
 
     def load(loader, model, model_config):
         if modelslim:
+            if mtp and hasattr(model, "model") and hasattr(model.model, "mtp_start_layer_idx"):
+                original(loader, model, model_config)
+                print("MTP weights loaded", flush=True)
+                return
             write_shards(root, tensors(model))
             original(loader, model, model_config)
             embedding = model.language_model.model.layers[1].ple.ple_embedding
@@ -168,6 +177,37 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
         else:
             with patch.object(loader, "get_all_weights", return_value=tensors(model)):
                 original(loader, model, model_config)
+
+    # Diagnostic hooks live only in this single-process probe.
+    checks = {"verify": 0, "mixed": 0, "flush": 0, "max_width": 0, "draft": 0}
+    if mtp:
+        from vllm_ascend._310p.ops.fla import gdn_310
+        from vllm_ascend._310p.ops.qwen4_qsa import DraftQSA310
+
+        verify = gdn_310.replayssm_sd_310p_decode
+        draft = DraftQSA310.forward
+
+        def check_verify(layer, query, key, value, g, beta, metadata):
+            result = verify(layer, query, key, value, g, beta, metadata)
+            rows = metadata.replayssm_sd_lengths.numel()
+            for status in (
+                metadata.replayssm_sd_cursor_status[:rows],
+                layer._replayssm_sd_verify_status[: rows * 32],
+                layer._replayssm_sd_compact_status[: rows * 64],
+            ):
+                assert not status.cpu().any(), status
+            checks["verify"] += 1
+            checks["mixed"] += int(metadata.num_prefills > 0)
+            checks["flush"] += int(metadata.replayssm_sd_flush.cpu().sum())
+            checks["max_width"] = max(checks["max_width"], int(metadata.replayssm_sd_lengths.cpu().max()))
+            return result
+
+        def check_draft(layer, *args, **kwargs):
+            checks["draft"] += 1
+            return draft(layer, *args, **kwargs)
+
+        gdn_310.replayssm_sd_310p_decode = check_verify
+        DraftQSA310.forward = check_draft
 
     with patch.object(DefaultModelLoader, "load_weights", load):
         model = LLM(
@@ -183,7 +223,9 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             enable_prefix_caching=prefix,
             mamba_cache_mode="align" if prefix else "none",
             async_scheduling=False,
+            speculative_config={"method": "mtp", "num_speculative_tokens": mtp} if mtp else None,
             max_model_len=4200,
+            block_size=640 if mtp else None,
             max_num_seqs=4,
             max_num_batched_tokens=mnbt,
             mamba_cache_dtype="float16",
@@ -194,6 +236,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             # card for a four-layer proxy. Leave space for graph capture.
             num_gpu_blocks_override=128 if prefix else None,
             additional_config={
+                "replayssm_sd": bool(mtp),
                 "prefill_gdn_flat_cat": True,
                 "prefill_gdn_index_ops": True,
                 "prefill_qkvz_pad_row": True,
@@ -274,6 +317,73 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
         assert (single_hit.num_cached_tokens, single_repeat.num_cached_tokens) == (1280, 3200)
         match(single_cold, single_hit, "single request, 0 vs 1280")
         match(single_cold, single_repeat, "single request, 0 vs 3200")
+        if mtp:
+            # Cross a page and at least two ring windows. Subsequent queries
+            # must not reuse the generated suffix as part of a prompt hit.
+            # A different token immediately after the boundary invalidates
+            # the draft key at the last position of the otherwise equal page.
+            changed = ids[:3200] + [7] + ids[3201:]
+            assert generate([changed])[0].num_cached_tokens < 3200
+            params.max_tokens = 40
+            result = generate([ids[:3198]])[0]
+            assert len(result.outputs[0].token_ids) == 40
+            # Random draft weights rarely accept anything. Feed the real
+            # proposer alternating greedy prefixes and a deliberate rejection,
+            # without bypassing model execution or the rejection sampler.
+            from vllm_ascend.spec_decode.llm_base_proposer import AscendSpecDecodeBaseProposer
+
+            prompt_length = 3198
+            expected = list(result.outputs[0].token_ids)
+            original_propose = AscendSpecDecodeBaseProposer._propose
+            offsets = []
+
+            def controlled(proposer, **kwargs):
+                (row,) = proposer.runner._q4_draft_step.rows
+                indices = kwargs["token_indices_to_sample"]
+                last = row.end - 1 if indices is None else int(indices[0].item())
+                start = row.past + last + 2 - prompt_length
+                proposed = original_propose(proposer, **kwargs)
+                if start > 0:
+                    offsets.append(start)
+                if 0 < start < len(expected):
+                    tokens = expected[start : start + mtp]
+                    keep = (mtp, 0, mtp // 2)[(len(offsets) - 1) % 3]
+                    if keep < len(tokens):
+                        tokens[keep] = (tokens[keep] + 1) % 4096
+                    # 310P can corrupt the unused tail of a partial device slice.
+                    # Construct a complete row with in-vocabulary filler instead.
+                    proposed = proposed.new_tensor([tokens + [0] * (mtp - len(tokens))])
+                    assert proposed.cpu().tolist() == [tokens + [0] * (mtp - len(tokens))]
+                return proposed
+
+            with patch.object(AscendSpecDecodeBaseProposer, "_propose", controlled):
+                forced = generate([ids[:3198]])[0]
+            print(json.dumps({"controlled_offsets": offsets, "tokens": forced.outputs[0].token_ids}), flush=True)
+            first = next((i for i, t in enumerate(forced.outputs[0].token_ids) if t != expected[i]), None)
+            assert len(forced.outputs[0].token_ids) == len(expected)
+            if first is not None:
+                pair = {expected[first], forced.outputs[0].token_ids[first]}
+                for req in (result, forced):
+                    scores = req.outputs[0].logprobs[first]
+                    best = sorted(scores, key=lambda token: scores[token].logprob, reverse=True)[:2]
+                    assert set(best) == pair and scores[best[0]].logprob - scores[best[1]].logprob < 0.01, scores
+                print(json.dumps({"controlled_near_tie": first, "pair": sorted(pair)}), flush=True)
+                # A near tie can itself prevent full acceptance. Exercise a
+                # separate, unambiguous full window and the following step.
+                offsets.clear()
+                expected = list(single_hit.outputs[0].token_ids)
+                params.max_tokens = mtp + 3
+                prompt_length = len(ids)
+                with patch.object(AscendSpecDecodeBaseProposer, "_propose", controlled):
+                    extra = generate([ids])[0]
+                assert list(extra.outputs[0].token_ids)[: mtp + 1] == expected[: mtp + 1]
+                assert offsets[:2] == [1, mtp + 2], offsets
+            else:
+                assert offsets[:3] == [1, mtp + 2, mtp + 3], offsets
+            params.max_tokens = 8
+            assert checks["draft"] and checks["verify"] and checks["flush"]
+            assert checks["max_width"] == mtp + 1
+            print(json.dumps({"mtp": mtp, "status": "PASSED", **checks}), flush=True)
         return
     previous = {}
     for lengths in [[16, 8], [2111, 16], [3600, 3597, 2099]]:
@@ -299,9 +409,12 @@ if __name__ == "__main__":
         help="Simulate offline INT8 shards using the config directory's quant_model_description.json",
     )
     parser.add_argument("--mnbt", type=int, default=1024)
+    parser.add_argument("--mtp", type=int, choices=range(1, 8), default=0)
     parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
+    if args.mtp and (not args.modelslim or not args.prefix or args.graph):
+        parser.error("--mtp requires --modelslim --prefix and eager mode")
     with tempfile.TemporaryDirectory() as directory:
         run(
             Path(directory),
@@ -312,4 +425,5 @@ if __name__ == "__main__":
             args.config.with_name("quant_model_description.json") if args.modelslim else None,
             args.prefix,
             args.mnbt,
+            args.mtp,
         )

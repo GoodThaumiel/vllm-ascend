@@ -2,6 +2,7 @@
 """Text-only Engram on 310P. Only the requested embedding rows travel to HBM."""
 
 import math
+from dataclasses import replace
 
 import torch
 from torch import nn
@@ -121,6 +122,10 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
             persistent=False,
         )
 
+    def get_kv_cache_spec(self, vllm_config):
+        # Candidates fit in the convolution time axis, never in extra pages.
+        return replace(super().get_kv_cache_spec(vllm_config), num_speculative_blocks=0)
+
     def get_attn_backend(self):
         return PLEBackend310
 
@@ -159,7 +164,9 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
         bank = self.kv_cache[0] if paged else self.history
         out = torch.empty_like(normalized)
         count = len(step.rows) if graph is None else normalized.size(0)
-        if graph is not None or (count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows)):
+        if graph is not None or (
+            not self.num_spec_tokens and count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows)
+        ):
             slots = (
                 (graph.ple_slots[:count] if paged else graph.lanes(count)[0])
                 if graph is not None
@@ -175,10 +182,15 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
             return gated + out
         for row in step.rows:
             history = bank[row.ple_slot if paged else row.slot]
-            previous = history if row.past else torch.zeros_like(history)
+            # Mamba align may have copied a shifted window to a new page.
+            # Its accepted count is reset to one in that case.
+            offset = row.history_offset
+            previous = history[offset : offset + 9] if row.past else torch.zeros_like(history[:9])
             inputs = torch.cat((previous, normalized[row.start : row.end]))
             out[row.start : row.end] = torch.ops.qwen4_310p.ple_conv(inputs, taps)
             if not step.dummy:
-                history.copy_(inputs[-9:])
+                # Store every candidate window overlapping the same nine taps.
+                width = 9 + row.drafts
+                history[:width].copy_(inputs[-width:])
         out[step.rows[-1].end :].zero_()
         return gated + out

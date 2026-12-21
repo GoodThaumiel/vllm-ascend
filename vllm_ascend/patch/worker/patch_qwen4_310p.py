@@ -3,11 +3,11 @@
 
 from unittest.mock import patch
 
-from vllm.models.qwen4_exp.amd import model, ple_layer
+from vllm.models.qwen4_exp.amd import model, mtp, ple_layer
 
 from vllm_ascend._310p.ops.qwen4_hc import GatedResidual310
 from vllm_ascend._310p.ops.qwen4_ple import PLE310, HostTable, NGramEmbedding310
-from vllm_ascend._310p.ops.qwen4_qsa import QSA310
+from vllm_ascend._310p.ops.qwen4_qsa import QSA310, DraftQSA310
 
 
 class Qwen4ExpForConditionalGeneration(model.Qwen4ExpForConditionalGeneration):
@@ -37,5 +37,23 @@ class Qwen4ExpForConditionalGeneration(model.Qwen4ExpForConditionalGeneration):
         loaded = super().load_weights(weights)
         # 0.30's MoERunner delegates to RoutedExperts, but its loader reports
         # w13/w2 relative to the runner. Match only parameters actually loaded.
+        names = dict(self.named_parameters())
+        return {name if name in names else name.replace(".experts.w", ".experts.routed_experts.w") for name in loaded}
+
+
+class Qwen4ExpMTP(mtp.Qwen4ExpMTP):
+    """neusemi keeps MTP floating point, including the routed experts."""
+
+    def __init__(self, *, vllm_config, prefix=""):
+        with (
+            patch.object(model, "GatedResidual", GatedResidual310),
+            patch.object(mtp, "GatedResidual", GatedResidual310),
+            patch.object(mtp, "get_draft_quant_config", return_value=None),
+            patch.object(model, "Qwen4ExpQSAAttention", DraftQSA310),
+        ):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def load_weights(self, weights):
+        loaded = super().load_weights(weights)
         names = dict(self.named_parameters())
         return {name if name in names else name.replace(".experts.w", ".experts.routed_experts.w") for name in loaded}

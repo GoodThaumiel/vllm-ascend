@@ -11,6 +11,8 @@
 
 如果已经按上一版 `bb69ffb` 编译，更新 Python 代码并重启服务即可。保留原有算子库。使用 xinyanyy 时修改下方 MODEL 和 TOKENIZER 两个路径，其余参数相同。
 
+本文是 AR 对照路径。使用 neusemi 自带的 MTP 层时请看 [MTP K=1–7 + ReplaySSM SD + 前缀缓存](MTP.md)。
+
 ## 容器内准备
 
 使用原有 0.30.0-310p 可编辑安装，vLLM 需包含 `vllm/models/qwen4_exp/amd`。分支在用户 fork，容器的 origin 可能指向官方仓。以下命令假定干净工作树，已有本地修改时先保留。

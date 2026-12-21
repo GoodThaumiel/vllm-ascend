@@ -399,6 +399,20 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # Upstream sizes a page for the largest individual Mamba state.
+        # Our TP2 Qwen4 layout also stores PLE and all 11 QSA snapshots
+        # in reclaimed GDN padding. 640 tokens runs out of space at K=5.
+        if (
+            getattr(vllm_config.speculative_config, "method", None) == "mtp"
+            and get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY)
+            and vllm_config.parallel_config.tensor_parallel_size == 2
+            and not vllm_config.cache_config.user_specified_block_size
+        ):
+            from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+
+            if vllm_config.model_config.architecture in QWEN4_ARCHITECTURES:
+                vllm_config.cache_config.block_size = max(768, vllm_config.cache_config.block_size)
+
         super()._align_hybrid_block_size(vllm_config, backend_cls)
         if not vllm_config.use_v2_model_runner and get_current_hardware_profile().supports(
             HardwareCapability.GDN_COMPATIBILITY
@@ -519,17 +533,24 @@ class NPUPlatform(Platform):
                 raise ValueError("additional_config.replayssm_sd requires speculative decoding")
             method = spec.method
             prefix_align = False
+            q4_mtp = False
             if is_310p:
+                from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+
+                q4_mtp = method == "mtp" and vllm_config.model_config.architecture in (
+                    *QWEN4_ARCHITECTURES,
+                    "Qwen4ExpMTP",
+                )
                 from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
 
-                if vllm_config.parallel_config.tensor_parallel_size != 2:
+                if vllm_config.parallel_config.tensor_parallel_size != 2 and not q4_mtp:
                     raise ValueError("310P ReplaySSM SD pilot requires TP2")
-                if method == "dflash":
+                if method == "dflash" or q4_mtp:
                     if not 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS:
-                        raise ValueError("310P ReplaySSM SD supports DFlash K=1–7")
+                        raise ValueError("310P ReplaySSM SD supports DFlash or Qwen4 MTP K=1–7")
                 elif method != "mtp" or spec.num_speculative_tokens not in REPLAYSSM_SD_310P_SPEC_TOKENS:
                     raise ValueError("310P ReplaySSM SD supports MTP3/7 and DFlash K=1–7")
-                if vllm_config.model_config.architecture not in (
+                if not q4_mtp and vllm_config.model_config.architecture not in (
                     "Qwen3_5MoeForCausalLM",
                     "Qwen3_5MoeForConditionalGeneration",
                 ):
@@ -537,19 +558,24 @@ class NPUPlatform(Platform):
                 if vllm_config.scheduler_config.async_scheduling is not False:
                     raise ValueError("310P ReplaySSM SD pilot requires --no-async-scheduling")
                 prefix_align = (
-                    spec.num_speculative_tokens == 5
-                    and dflash_prefix_align_enabled(spec, vllm_config.cache_config)
-                    and vllm_config.kv_transfer_config is None
-                )
+                    (spec.num_speculative_tokens == 5 and dflash_prefix_align_enabled(spec, vllm_config.cache_config))
+                    or (
+                        q4_mtp
+                        and vllm_config.cache_config.enable_prefix_caching
+                        and vllm_config.cache_config.mamba_cache_mode == "align"
+                    )
+                ) and vllm_config.kv_transfer_config is None
                 if vllm_config.cache_config.enable_prefix_caching and not prefix_align:
-                    raise ValueError("310P ReplaySSM SD prefix caching requires local DFlash K=5 and Mamba align")
+                    raise ValueError(
+                        "310P ReplaySSM SD prefix caching requires local DFlash K=5 or Qwen4 MTP with Mamba align"
+                    )
                 if enable_sp(vllm_config):
                     raise ValueError("310P ReplaySSM SD pilot requires sequence parallelism disabled")
             elif method != "mtp" or not 1 <= spec.num_speculative_tokens < REPLAYSSM_SD_MAX_TOKENS:
                 raise ValueError("Ascend ReplaySSM SD currently supports MTP1/2/3 on this device")
             replayssm_sd_ring_len(vllm_config.cache_config.replayssm_buffer_len, spec.num_speculative_tokens)
             replayssm_sd_ring_capacity(vllm_config)
-            if vllm_config.model_config.architecture not in (
+            if not q4_mtp and vllm_config.model_config.architecture not in (
                 "Qwen3NextForCausalLM",
                 "Qwen3_5ForCausalLM",
                 "Qwen3_5MoeForCausalLM",

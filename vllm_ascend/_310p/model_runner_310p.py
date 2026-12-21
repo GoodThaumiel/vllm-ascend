@@ -280,6 +280,16 @@ class NPUModelRunner310(NPUModelRunner):
         if self.model_config.architecture in QWEN4_ARCHITECTURES:
             from vllm_ascend._310p.ops.qwen4_state import RequestSlots
 
+            if self.speculative_config is not None:
+                # 0.30 allocates a single H vector except for DeepSeek V4.
+                # Qwen4 feeds the four uncollapsed HC streams to every MTP step.
+                text = self.model_config.hf_text_config
+                width = text.hidden_size * text.hc_count
+                if self.drafter.hidden_size != width:
+                    self.drafter.hidden_size = width
+                    self.drafter.hidden_states = self.drafter.hidden_states.new_zeros(
+                        (self.drafter.max_num_tokens, width)
+                    )
             self._q4_slots = RequestSlots(
                 self.scheduler_config.max_num_seqs, self.model_config.hf_text_config.eos_token_id
             )
@@ -462,7 +472,10 @@ class NPUModelRunner310(NPUModelRunner):
         copy_funcs = super()._get_ascend_mamba_state_copy_funcs()
         if self._replayssm_sd_ring_slots is None or self.cache_config.mamba_cache_mode != "align":
             return copy_funcs
-        return {mamba_type: (funcs[0], _replay_checkpoint_copy_spec) for mamba_type, funcs in copy_funcs.items()}
+        return {
+            mamba_type: (funcs[0], _replay_checkpoint_copy_spec) if len(funcs) == 2 else funcs
+            for mamba_type, funcs in copy_funcs.items()
+        }
 
     def _wait_num_accepted_tokens(self) -> None:
         if not self._accepted_tokens_ready_on_host:
@@ -724,7 +737,11 @@ class NPUModelRunner310(NPUModelRunner):
 
         if self._q4_slots is not None:
             self._q4_step = self._q4_slots.prepare(
-                self.input_batch, num_scheduled_tokens, self._q4_prefix, self.requests
+                self.input_batch,
+                num_scheduled_tokens,
+                self._q4_prefix,
+                self.requests,
+                scheduler_output.scheduled_spec_decode_tokens,
             )
         self.query_lens = torch.from_numpy(num_scheduled_tokens)
 
@@ -1547,6 +1564,22 @@ class NPUModelRunner310(NPUModelRunner):
                 step, self._q4_step = self._q4_step, None
                 if step is None or step.rows[-1].end > num_tokens_padded:
                     raise RuntimeError("Qwen4 real batch has inconsistent request metadata")
+            if self.speculative_config is not None and not step.dummy:
+                from dataclasses import replace
+
+                step = replace(
+                    step,
+                    rows=tuple(
+                        replace(
+                            row,
+                            history_offset=int(self.input_batch.num_accepted_tokens_cpu[i]) - 1
+                            if row.previous_start is not None
+                            else 0,
+                        )
+                        for i, row in enumerate(step.rows)
+                    ),
+                )
+                self._q4_draft_step = step
             forward_context.qwen4_step = step
             model_kwargs.update(query_start_loc=step.offsets, ngram_context=step.history)
             if input_ids is None:
@@ -1631,7 +1664,9 @@ class NPUModelRunner310(NPUModelRunner):
             )
 
         if self._q4_prefix is not None and not self._q4_dummy:
-            self._q4_prefix.publish(forward_context.qwen4_step)
+            # MTP publishes after the draft has updated its own index.
+            if self.speculative_config is None:
+                self._q4_prefix.publish(forward_context.qwen4_step)
             if self._q4_prefix.hits:
                 logger.info_once("310P Qwen4 prefix restored PLE and QSA pages", scope="process")
 
@@ -1869,19 +1904,23 @@ class NPUModelRunner310(NPUModelRunner):
                 raise RuntimeError("Qwen4 prefix caching requires one attention and one PLE group")
             ple_gid, ple_group = ple[0]
             short = ple_group.kv_cache_spec
-            if tuple(short.shapes) != ((9, 8192),) or tuple(short.dtypes) != (torch.float16,):
+            ple_width = 9 + self.num_spec_tokens
+            if tuple(short.shapes) != ((ple_width, 8192),) or tuple(short.dtypes) != (torch.float16,):
                 raise RuntimeError(f"Unsupported Qwen4 PLE layout: {short}")
             blocks = kv_cache_config.num_blocks
             kv_cache[ple_group.layer_names[0]] = [
                 torch.zeros(
-                    (blocks + self.scheduler_config.max_num_seqs, 9, 8192), dtype=torch.half, device=self.device
+                    (blocks + self.scheduler_config.max_num_seqs, ple_width, 8192), dtype=torch.half, device=self.device
                 )
             ]
             size = groups[full[0]].kv_cache_spec.block_size
             if any(group.kv_cache_spec.block_size != size for group in groups):
                 raise RuntimeError("Qwen4 prefix caching needs aligned GDN and attention pages")
+            layers = list(self.get_model().language_model.model.layers)
+            if self.speculative_config is not None:
+                layers.extend(self.drafter.model.model.layers)
             self._q4_prefix = PrefixPages(
-                self.get_model().language_model.model.layers,
+                layers,
                 full[0],
                 ple_gid,
                 size,

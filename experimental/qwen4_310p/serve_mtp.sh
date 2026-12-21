@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# neusemi Qwen4-35B-A3B-w8a8, 310P3 MRv1, local prefix caching.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$root"
+export VLLM_USE_V2_MODEL_RUNNER=0
+export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1}
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+
+MODEL=${MODEL:-/data/models/Qwen4-35B-A3B-w8a8}
+TOKENIZER=${TOKENIZER:-/data/models/Qwen4-35B-A3B-tokenizer/tokenizer-compat}
+K=${K:-3}
+if [[ ! "$K" =~ ^[1-7]$ ]]; then
+    echo "K must be a draft count from 1 to 7" >&2
+    exit 2
+fi
+if [[ ! -f experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so ]]; then
+    echo "Missing ReplaySSM SD library. See experimental/qwen4_310p/MTP.md" >&2
+    exit 1
+fi
+
+exec vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
+    --host "${HOST:-127.0.0.1}" --port "${PORT:-18083}" --served-model-name q4 \
+    --tensor-parallel-size 2 --quantization ascend --dtype float16 \
+    --language-model-only --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
+    --enable-prefix-caching --mamba-cache-mode align --block-size 768 \
+    --enforce-eager --no-async-scheduling \
+    --max-model-len 4200 --max-num-batched-tokens "${MNBT:-1024}" --max-num-seqs "${C:-4}" \
+    --gpu-memory-utilization "${UTIL:-0.90}" \
+    --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" \
+    --replayssm-buffer-len 16 \
+    --additional-config '{"replayssm_sd":true,"prefill_gdn_flat_cat":true,"prefill_gdn_index_ops":true,"prefill_qkvz_pad_row":true,"prefill_attn_q_norm":true,"prefill_moe_route_metadata":true}'

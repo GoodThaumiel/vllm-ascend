@@ -42,6 +42,14 @@ class AscendSpecDecodeBaseProposer310(AscendSpecDecodeBaseProposer):
         is_prefill=None,
         sampling_metadata: SamplingMetadata | None = None,
     ) -> torch.Tensor:
+        step = getattr(self.runner, "_q4_draft_step", None)
+        if step is not None:
+            from vllm.forward_context import get_forward_context
+
+            ctx = get_forward_context()
+            ctx.qwen4_draft_step = step
+            ctx.qwen4_first_pass = True
+            self.runner._q4_draft_step = None
         AscendRotaryEmbedding310.set_rope_position_flag_310p(True)
         try:
             result = _original_run_merged_draft(
@@ -57,6 +65,8 @@ class AscendSpecDecodeBaseProposer310(AscendSpecDecodeBaseProposer):
                 sampling_metadata,
             )
         finally:
+            if step is not None:
+                ctx.qwen4_draft_step = None
             AscendRotaryEmbedding310.set_rope_position_flag_310p(False)
         return result
 
@@ -92,6 +102,20 @@ class AscendSpecDecodeBaseProposer310(AscendSpecDecodeBaseProposer):
             self.input_ids[num_tokens - 1] = tail_save
 
             # Replace the last token with the next token.
+            step = getattr(self.runner, "_q4_draft_step", None)
+            if step is not None:
+                # Intermediate prompt chunks have no sampled bonus. Their
+                # next input is known and participates in the draft page key.
+                batch = self.runner.input_batch
+                lookahead = [
+                    (i, int(batch.token_ids_cpu[i, end]))
+                    for i, row in enumerate(step.rows)
+                    if (end := row.past + row.end - row.start) < batch.num_prompt_tokens[i]
+                ]
+                if lookahead:
+                    next_token_ids = next_token_ids.clone()
+                    for i, token in lookahead:
+                        next_token_ids[i] = token
             self.input_ids[token_indices_to_sample] = next_token_ids
 
             assert self.runner is not None

@@ -7,6 +7,7 @@ def register_model():
     if is_310p():
         from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
 
+        ModelRegistry.register_model("Qwen4ExpMTP", "vllm_ascend.patch.worker.patch_qwen4_310p:Qwen4ExpMTP")
         for architecture in QWEN4_ARCHITECTURES:
             ModelRegistry.register_model(
                 architecture,

@@ -708,6 +708,11 @@ def _ascend_get_kv_cache_config_from_groups(
         )
     kv_cache_config.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     speculative_config = getattr(vllm_config, "speculative_config", None)
+    if speculative_config is not None and speculative_config.method == "mtp" and replayssm_sd_enabled(vllm_config):
+        from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+
+        if vllm_config.model_config.architecture in QWEN4_ARCHITECTURES:
+            kv_cache_config.dflash_310p_prefill_only_prefix = True
     if (
         dflash_prefix_align_enabled(speculative_config, getattr(vllm_config, "cache_config", None))
         and not vllm_config.use_v2_model_runner

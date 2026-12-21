@@ -22,7 +22,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
         select_blocks,
         sparse_layout,
     )
-    from qwen4_state import DecodeInputs, PrefixPages, RequestSlots, Row, Step, ngram_ids
+    from qwen4_state import DecodeInputs, PrefixPages, RequestSlots, Row, Step, ngram_ids, stage_quartet
     from qwen4_weights import quantize_fused_experts, quantize_rows, restore_ple_hash_buffers
 
     with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
@@ -355,6 +355,40 @@ class TestPrefixPages(unittest.TestCase):
                 self.pages.prepare(ids, 0, past, 1, True)
         with self.assertRaisesRegex(ValueError, "padding"):
             PrefixPages(self.layers, 1, 0, 16, 8, 1)
+
+
+class TestMTP(unittest.TestCase):
+    def test_every_accepted_quartet(self):
+        for k in range(1, 8):
+            for start in (2049, 2050, 2051, 2052, 3799, 3800):
+                seq = torch.arange(start - start % 4, start + k + 1).float()[:, None].expand(-1, 128)
+                for accepted in range(1, k + 2):
+                    tail = torch.zeros(3, 128)
+                    tail[: start % 4] = seq[: start % 4]
+                    saved = torch.empty(k + 4, 128)
+                    row = Row(0, k + 1, start, 0, drafts=k)
+                    keys = seq[start % 4 :]
+                    stage_quartet(row, keys, tail, saved)
+                    compress(row, keys, tail)
+                    past = start + accepted
+                    new = Row(0, k + 1, past, 0, drafts=k, previous_start=start)
+                    revised = -torch.ones_like(keys)
+                    stage_quartet(new, revised, tail, saved)
+                    self.assertEqual(tail[: past % 4, 0].tolist(), list(range(past - past % 4, past)))
+                    self.assertTrue(torch.equal(saved[past % 4 : past % 4 + k + 1], revised))
+
+    def test_rejection_reorder_and_release(self):
+        slots = RequestSlots(2, 4)
+        ids = list(range(32))
+        slots.prepare(batch(["a", "b"], [ids, ids], [0, 0]), [4, 6])
+        slots.prepare(batch(["a", "b"], [ids, ids], [4, 6]), [8, 4], scheduled_drafts={"a": ids[:7], "b": ids[:3]})
+        step = slots.prepare(batch(["b", "a"], [ids, ids], [9, 5]), [1, 1])
+        self.assertEqual([r.previous_start for r in step.rows], [6, 4])
+        self.assertEqual(step.history.tolist(), [[7, 8], [3, 4]])
+        slots.release(["b"])
+        self.assertIsNone(slots.prepare(batch(["c"], [ids], [0]), [2]).rows[0].previous_start)
+        with self.assertRaises(RuntimeError):
+            slots.prepare(batch(["a"], [ids], [5]), [1])
 
 
 class TestSlots(unittest.TestCase):
