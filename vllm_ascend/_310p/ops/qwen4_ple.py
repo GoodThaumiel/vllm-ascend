@@ -13,6 +13,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.models.qwen4_exp.common.ple import copy_ple_embedding_shard_
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 
 from .qwen4_hc import grouped_norm
 from .qwen4_state import ngram_ids
@@ -80,24 +81,48 @@ def _use_ple_gate(q):
     return q.device.type == "npu" and q.size(0) > 64 and hasattr(torch.ops.qwen4_310p, "ple_gate")
 
 
+class PLEBuilder310(AttentionMetadataBuilder):
+    # The runner stages short-conv slots from the same MRv1 block table
+    # used by Mamba copy-on-write, without the GPU speculative metadata.
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    reorder_batch_threshold = 1
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs):
+        return common_attn_metadata
+
+
+class PLEBackend310(ple_layer.PleShortConvAttentionBackend):
+    @staticmethod
+    def get_builder_cls():
+        return PLEBuilder310
+
+
 class PLE310(ple_layer.Qwen4ExpPLELayer):
     def __init__(self, config, vllm_config, **kwargs):
         super().__init__(config, vllm_config, **kwargs)
-        # ShortConv is not a GDN cache group. The runner owns its lifetime
-        # through RequestSlots. Never ask the GPU Triton backend for metadata.
-        del vllm_config.compilation_config.static_forward_context[self.prefix]
+        self.paged = vllm_config.cache_config.enable_prefix_caching
+        if not self.paged:
+            del vllm_config.compilation_config.static_forward_context[self.prefix]
         if self.conv_state_len != 9 or self.conv_kernel_size != 4:
             raise ValueError("Unsupported PLE convolution geometry")
         self.register_buffer(
             "history",
             torch.zeros(
-                vllm_config.scheduler_config.max_num_seqs * (1 if vllm_config.model_config.enforce_eager else 2),
+                1
+                if self.paged
+                else vllm_config.scheduler_config.max_num_seqs * (1 if vllm_config.model_config.enforce_eager else 2),
                 9,
                 self.hc_hidden_size,
                 dtype=torch.float16,
             ),
             persistent=False,
         )
+
+    def get_attn_backend(self):
+        return PLEBackend310
 
     def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
         step = get_forward_context().qwen4_step
@@ -130,22 +155,26 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
         return gated, normalized, taps
 
     def convolve(self, gated, normalized, taps, step, graph):
+        paged = self.paged and (not step.dummy or graph is not None)
+        bank = self.kv_cache[0] if paged else self.history
         out = torch.empty_like(normalized)
         count = len(step.rows) if graph is None else normalized.size(0)
         if graph is not None or (count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows)):
             slots = (
-                graph.lanes(count)[0]
+                (graph.ple_slots[:count] if paged else graph.lanes(count)[0])
                 if graph is not None
-                else torch.tensor([r.slot for r in step.rows], dtype=torch.long, device="cpu").to(out.device)
+                else torch.tensor(
+                    [r.ple_slot if paged else r.slot for r in step.rows], dtype=torch.long, device="cpu"
+                ).to(out.device)
             )
-            previous = self.history.index_select(0, slots)
+            previous = bank.index_select(0, slots)
             windows = torch.cat((previous, normalized[:count, None]), dim=1)
             out[:count] = torch.ops.qwen4_310p.ple_conv(windows.flatten(0, 1), taps, True)
-            self.history.index_copy_(0, slots, windows[:, 1:].contiguous())
+            bank.index_copy_(0, slots, windows[:, 1:].contiguous())
             out[count:].zero_()
             return gated + out
         for row in step.rows:
-            history = self.history[row.slot]
+            history = bank[row.ple_slot if paged else row.slot]
             previous = history if row.past else torch.zeros_like(history)
             inputs = torch.cat((previous, normalized[row.start : row.end]))
             out[row.start : row.end] = torch.ops.qwen4_310p.ple_conv(inputs, taps)

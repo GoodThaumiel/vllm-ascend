@@ -274,6 +274,7 @@ class NPUModelRunner310(NPUModelRunner):
         self._q4_dummy = False
         self._q4_uniform_dummy = False
         self._q4_decode = None
+        self._q4_prefix = None
         self._q4_slots = None
         self._q4_step = None
         if self.model_config.architecture in QWEN4_ARCHITECTURES:
@@ -285,7 +286,11 @@ class NPUModelRunner310(NPUModelRunner):
 
     def _update_states(self, scheduler_output: SchedulerOutput):
         if self._q4_slots is not None:
-            self._q4_slots.release(scheduler_output.finished_req_ids | (scheduler_output.preempted_req_ids or set()))
+            self._q4_slots.release(
+                scheduler_output.finished_req_ids
+                | (scheduler_output.preempted_req_ids or set())
+                | scheduler_output.scheduled_cached_reqs.resumed_req_ids
+            )
         if self._keep_dflash_drafts_on_device:
             for req_id in (
                 scheduler_output.finished_req_ids
@@ -718,7 +723,9 @@ class NPUModelRunner310(NPUModelRunner):
             )
 
         if self._q4_slots is not None:
-            self._q4_step = self._q4_slots.prepare(self.input_batch, num_scheduled_tokens)
+            self._q4_step = self._q4_slots.prepare(
+                self.input_batch, num_scheduled_tokens, self._q4_prefix, self.requests
+            )
         self.query_lens = torch.from_numpy(num_scheduled_tokens)
 
         token_indices = positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
@@ -1549,7 +1556,13 @@ class NPUModelRunner310(NPUModelRunner):
                     self._q4_decode = DecodeInputs(
                         self.scheduler_config.max_num_seqs, self.model_config.max_model_len, input_ids.device
                     )
-                self._q4_decode.prepare(step, num_tokens_padded, self.get_model(), input_ids)
+                self._q4_decode.prepare(
+                    step,
+                    num_tokens_padded,
+                    self.get_model(),
+                    input_ids,
+                    len(self._q4_prefix.ends) if self._q4_prefix is not None else None,
+                )
                 forward_context.qwen4_decode = self._q4_decode
         model_inputs: dict[str, Any] = {
             "input_ids": input_ids,
@@ -1616,6 +1629,11 @@ class NPUModelRunner310(NPUModelRunner):
                 forward_context,
                 num_tokens_padded,
             )
+
+        if self._q4_prefix is not None and not self._q4_dummy:
+            self._q4_prefix.publish(forward_context.qwen4_step)
+            if self._q4_prefix.hits:
+                logger.info_once("310P Qwen4 prefix restored PLE and QSA pages", scope="process")
 
         if trace_eager:
             from vllm_ascend._310p.attention.splitfuse_prefill import prefill_schedule_groups
@@ -1717,12 +1735,14 @@ class NPUModelRunner310(NPUModelRunner):
         # init kv cache tensors
         kv_cache: dict[str, list[torch.Tensor] | tuple[torch.Tensor, torch.Tensor]] = {}
         groups = kv_cache_config.kv_cache_groups
+        q4_pc = self._q4_slots is not None and self.cache_config.enable_prefix_caching
+        q4_padding = 0
         shared = dflash_shared_kv_layout(self.vllm_config, groups)
         private_pages = get_310p_dflash_private_page_bytes(self.vllm_config, groups) if shared is None else None
         layout_resolver = getattr(self.cache_config, "get_resolved_kv_cache_layout", None)
         share_slots = shared.state_slots if shared is not None else {}
         if shared is None and private_pages is None and callable(layout_resolver):
-            share_slots = get_310p_shared_cache_slots(groups, layout_resolver())
+            share_slots = get_310p_shared_cache_slots(groups, layout_resolver(), qwen4_prefix=q4_pc)
         mamba_slot_caches: dict[int, list[torch.Tensor]] = {}
         attention_slot_caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         # get kv cache spec for each layer
@@ -1746,7 +1766,7 @@ class NPUModelRunner310(NPUModelRunner):
                     num_blocks = kv_cache_config.num_blocks
                     page_bytes = (
                         cache_spec.real_page_size_bytes
-                        if shared is not None or private_pages is not None
+                        if shared is not None or private_pages is not None or q4_pc
                         else cache_spec.page_size_bytes
                     )
                     per_layer_size = num_blocks * page_bytes
@@ -1758,6 +1778,9 @@ class NPUModelRunner310(NPUModelRunner):
                             if slot is not None and slot in mamba_slot_caches:
                                 kv_cache[layer_name_inner] = mamba_slot_caches[slot]
                                 continue
+                            # Reclaim only backing actually allocated, once per shared slot.
+                            if q4_pc:
+                                q4_padding += cache_spec.page_size_bytes - page_bytes
                             raw_tensor = torch.zeros(per_layer_size, dtype=torch.int8, device=self.device)
                             state_tensors = []
                             target_idx = 0
@@ -1835,6 +1858,46 @@ class NPUModelRunner310(NPUModelRunner):
                             kv_cache[layer_name_inner] = pair
                             if slot is not None:
                                 attention_slot_caches[slot] = pair
+        if q4_pc:
+            from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+            from vllm_ascend._310p.ops.qwen4_state import PrefixPages
+
+            full = [i for i, group in enumerate(groups) if isinstance(group.kv_cache_spec, FullAttentionSpec)]
+            ple = [(i, g) for i, g in enumerate(groups) if any(n.endswith(".ple") for n in g.layer_names)]
+            if len(full) != 1 or len(ple) != 1 or len(ple[0][1].layer_names) != 1:
+                raise RuntimeError("Qwen4 prefix caching requires one attention and one PLE group")
+            ple_gid, ple_group = ple[0]
+            short = ple_group.kv_cache_spec
+            if tuple(short.shapes) != ((9, 8192),) or tuple(short.dtypes) != (torch.float16,):
+                raise RuntimeError(f"Unsupported Qwen4 PLE layout: {short}")
+            blocks = kv_cache_config.num_blocks
+            kv_cache[ple_group.layer_names[0]] = [
+                torch.zeros(
+                    (blocks + self.scheduler_config.max_num_seqs, 9, 8192), dtype=torch.half, device=self.device
+                )
+            ]
+            size = groups[full[0]].kv_cache_spec.block_size
+            if any(group.kv_cache_spec.block_size != size for group in groups):
+                raise RuntimeError("Qwen4 prefix caching needs aligned GDN and attention pages")
+            self._q4_prefix = PrefixPages(
+                self.get_model().language_model.model.layers,
+                full[0],
+                ple_gid,
+                size,
+                blocks,
+                q4_padding - short.real_page_size_bytes,
+            )
+            logger.info(
+                "310P Qwen4 prefix group=%d ple_group=%d block_size=%d blocks=%d "
+                "PLE/QSA bytes/block=%d GDN padding/block=%d",
+                full[0],
+                ple_gid,
+                size,
+                blocks,
+                short.real_page_size_bytes + self._q4_prefix.page_bytes,
+                q4_padding,
+            )
         layer_names = set()
         for group in kv_cache_config.kv_cache_groups:
             for layer_name in group.layer_names:

@@ -89,7 +89,7 @@ def write_shards(root, tensors):
     (root / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
 
 
-def run(root, config, manifest, w8a8, graph=False, modelslim=None):
+def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False, mnbt=1024):
     text = config["text_config"]
     text.update(
         num_hidden_layers=4,
@@ -180,15 +180,19 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None):
             if graph
             else {},
             language_model_only=True,
-            enable_prefix_caching=False,
+            enable_prefix_caching=prefix,
+            mamba_cache_mode="align" if prefix else "none",
             async_scheduling=False,
             max_model_len=4200,
             max_num_seqs=4,
-            max_num_batched_tokens=1024,
+            max_num_batched_tokens=mnbt,
             mamba_cache_dtype="float16",
             mamba_ssm_cache_dtype="float16",
             quantization="ascend" if w8a8 or modelslim else None,
             kv_cache_memory_bytes=512 * 1024**2,
+            # The 310P automatic planner may otherwise occupy the entire
+            # card for a four-layer proxy. Leave space for graph capture.
+            num_gpu_blocks_override=128 if prefix else None,
             additional_config={
                 "prefill_gdn_flat_cat": True,
                 "prefill_gdn_index_ops": True,
@@ -200,7 +204,77 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None):
             else {},
             disable_log_stats=True,
         )
-    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, detokenize=False)
+    params = SamplingParams(
+        temperature=0, max_tokens=8, ignore_eos=True, detokenize=False, logprobs=3 if prefix else None
+    )
+    if prefix:
+
+        def generate(ids):
+            result = model.generate([{"prompt_token_ids": seq} for seq in ids], params, use_tqdm=False)
+            for seq, req in zip(ids, result, strict=True):
+                print(
+                    json.dumps(
+                        {
+                            "size": len(seq),
+                            "top": [
+                                {k: round(v.logprob, 5) for k, v in row.items()} for row in req.outputs[0].logprobs
+                            ],
+                            "cached": req.num_cached_tokens,
+                            "output": list(req.outputs[0].token_ids),
+                        }
+                    ),
+                    flush=True,
+                )
+            return result
+
+        def match(a, b, label):
+            left, right = a.outputs[0].token_ids, b.outputs[0].token_ids
+            assert len(left) == len(right) == 8
+            assert left == right, (label, left, right)
+
+        ids = list(range(10, 3610))
+        warm = ids[:1600]
+        other = ids[:1600] + list(reversed(ids[1600:]))
+        assert generate([warm])[0].num_cached_tokens == 0
+        hot = generate([ids, other])
+        assert all(req.num_cached_tokens == 1280 for req in hot)
+        repeat = generate([other, ids])
+        same = generate([ids, other])
+        for req, ref in zip(same, reversed(repeat), strict=True):
+            assert req.num_cached_tokens == ref.num_cached_tokens == 3200
+            match(req, ref, "reordered cache hits")
+
+        # Changing the prefill split also changes whether early decode steps
+        # share a forward with another prompt. Report that comparison separately.
+        for a, b in zip(hot, same, strict=True):
+            left, right = a.outputs[0], b.outputs[0]
+            first = next((i for i in range(8) if left.token_ids[i] != right.token_ids[i]), None)
+            print(json.dumps({"cross_split_first_difference": first}), flush=True)
+            if first is not None:
+                # Only report a near tie when both runs actually rank the
+                # differing tokens first and second on the same history.
+                pair = {left.token_ids[first], right.token_ids[first]}
+                for scores in (left.logprobs[first], right.logprobs[first]):
+                    best = sorted(scores, key=lambda token: scores[token].logprob, reverse=True)[:2]
+                    assert set(best) == pair, (first, pair, scores)
+                    assert scores[best[0]].logprob - scores[best[1]].logprob < 0.01, (first, scores)
+
+        assert model.reset_prefix_cache()
+        cold = generate([ids, other])
+        assert cold[0].num_cached_tokens == 0
+        for a, b in zip(hot, cold, strict=True):
+            match(a, b, "two requests, warm vs reset")
+        assert model.reset_prefix_cache()
+        single_cold = generate([ids])[0]
+        assert single_cold.num_cached_tokens == 0
+        assert model.reset_prefix_cache()
+        assert generate([warm])[0].num_cached_tokens == 0
+        single_hit = generate([ids])[0]
+        single_repeat = generate([ids])[0]
+        assert (single_hit.num_cached_tokens, single_repeat.num_cached_tokens) == (1280, 3200)
+        match(single_cold, single_hit, "single request, 0 vs 1280")
+        match(single_cold, single_repeat, "single request, 0 vs 3200")
+        return
     previous = {}
     for lengths in [[16, 8], [2111, 16], [3600, 3597, 2099]]:
         out = model.generate([{"prompt_token_ids": list(range(10, 10 + n))} for n in lengths], params, use_tqdm=False)
@@ -224,6 +298,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Simulate offline INT8 shards using the config directory's quant_model_description.json",
     )
+    parser.add_argument("--mnbt", type=int, default=1024)
+    parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
@@ -234,4 +310,6 @@ if __name__ == "__main__":
             args.w8a8,
             args.graph,
             args.config.with_name("quant_model_description.json") if args.modelslim else None,
+            args.prefix,
+            args.mnbt,
         )

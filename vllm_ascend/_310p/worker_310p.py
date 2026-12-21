@@ -41,6 +41,7 @@ from vllm_ascend._310p.ops.prefill_q_norm import (
     load_prefill_hidden_norm_library,
     load_prefill_q_norm_library,
 )
+from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
 from vllm_ascend.ops.replayssm.cache import replayssm_sd_enabled
 from vllm_ascend.utils import is_rc_device
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
@@ -95,7 +96,11 @@ class NPUWorker310(NPUWorker):
                     mode,
                 )
                 return num_blocks * max(logical_group_bytes)
-            share_slots = get_310p_shared_cache_slots(groups, layout_resolver()) if groups else {}
+            q4_pc = (
+                self.vllm_config.cache_config.enable_prefix_caching
+                and self.vllm_config.model_config.architecture in QWEN4_ARCHITECTURES
+            )
+            share_slots = get_310p_shared_cache_slots(groups, layout_resolver(), qwen4_prefix=q4_pc) if groups else {}
         else:
             share_slots = {}
         if mode not in ("auto", "physical"):

@@ -101,3 +101,22 @@ Ascend 310P3 单卡，CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、v
 - `bench_model.py --modelslim --graph`，单进程 Gloo，TP2 局部形状四层代理，256 专家 top8、每卡 8 Q 头/1 KV 头，MNBT 8192。3600 行 prefill、3663 行混批 eager 通过，观察到 GMM1/2、Conv1d 和 GDN checkpoint 快路径。B1/8/64 的 decode 回放和动态输入对 eager 隐状态最大绝对差均为 0，7→8 与 63→64 补齐通过。
 
 未验证双卡通信、全量 PLE 常驻内存、真实权重文本质量和 HTTP 服务性能。单卡随机权重结果不能证明实际量化精度。
+
+## Qwen4 prefix align · 基于 b421dad3e
+
+参照上游 [Qwen4 缓存布局](https://github.com/vllm-project/vllm-ascend/blob/b8b08b0d2a77fe9a8650d92dae87a50f277bc324/vllm_ascend/models/qwen4_exp/cache_config.py#L998-L1061) 和 [PLE 短卷积](https://github.com/vllm-project/vllm-ascend/blob/b8b08b0d2a77fe9a8650d92dae87a50f277bc324/vllm_ascend/models/qwen4_exp/ple.py#L270-L315) 的状态归属，适配 0.30 MRv1。启用整页前缀缓存时，PLE 单独注册 short-conv Mamba 组，与 GDN 一起走 align 复制。每个请求写入当步最后一个私有 Mamba 块，图补齐行写入独立尾部空间。CPU n-gram 从请求中读取命中边界前两枚 token。310P 仍按请求槽执行 QSA，完整四元组压缩键随主 KV 的物理页号保存，命中后拷回请求槽。页长必须是 4 的倍数。主 KV 页的生命周期由调度器决定，无额外哈希或淘汰表。
+
+### 单卡四层随机权重验证
+
+Ascend 310P3，CANN 9.2.1，torch 2.10.0+cpu，torch_npu 2.10.0.post7，vLLM 和 vllm-ascend 0.30.0。neusemi 的 ModelSlim 描述与权重键，随机种子 42，4 层、16 专家、缩小词表与 PLE，FP16 状态、CPU PLE。同步 MRv1 离线 LLM，TP1，max-model-len 4200，max-num-seqs 4，实际 C1/C2，FULL_DECODE_ONLY 捕获 1/2/4，greedy 8 token，Mamba align，未开启投机或 ReplaySSM，flush 不适用。对照使用相同权重，重置前缀缓存、单发 1600 token 预热、两条相同开头不同后缀的 3600 token 请求、交换顺序和单请求复测。
+
+- 第一版把 PLE 也保存到主 KV 侧表，MNBT 1024 命中正常但跨批形状有一条第 7 个 token 分叉。最终采用单独的 Mamba 组。最初在分配完整性断言后才创建 PLE 张量，调整到断言前。自动规划 15309 块的一次捕图在 Mul 报 207001 分配失败，后续代理固定 128 块。该限制仅用于小模型回归，未改服务定容。
+- MNBT 8192 的主机 CPU FP16 锁页缓冲 [8192,2048] 在测试机初始化时出现段错误。宽泛替换 torch.zeros 的诊断版又触发 grouped affine 检查，已弃用。只在测试进程为上述尺寸的 CpuGpuBuffer 指定 pin_memory=False 后，13 条请求完成，双请求冷跑均为 0 命中，预热后均为 1280，换序均为 3200。两条对应后缀输出逐 token 一致，单请求 0/1280/3200 也一致。未修改生产的锁页策略。该结果不覆盖默认锁页条件下的 8192 启动。
+
+- MNBT 1024，默认锁页，13 条请求完成，ACLGraph 实际回放。单请求冷跑、命中 1280 和命中 3200 均逐 token 一致。双请求预热后与清缓存后结果一致，后者第二条调度时已经复用了第一条的 1280 个 token。3200 命中时交换顺序也一致。跨切分比较时一条第 7 个 token 在 132 和 1395 之间互换，两侧 top-2 间距约 0.00074 和 0.00219。未命中时也能复现两种结果，保留为数值敏感性观察，未确认根因。先前强制所有切分逐 token 一致的测试在此失败。当前单请求与同条件复测仍要求一致，跨切分单列首分叉，仅当两边 top-2 均为分叉的两枚 token、双侧间距都小于 0.01 时记录放行。用这两轮设备输出回放了该检查。
+
+### TP2 配置与分组验证
+
+使用 neusemi 配置和独立 tokenizer，TP2、C64 上限、MNBT 8192、4200 上下文，FP16，align，FULL_DECODE_ONLY。EngineArgs 解析得到块长 640 和指定图档。按模型构造 40 层模拟规格，在指定 LBNHC 后通过实际分组函数得到 GDN 3×10、主注意力 1×10、PLE 1×1。GDN 物理槽为 10 个，每块每槽可回收 655360 − 548864 = 106496 字节。10 个 QSA 索引占 409600 字节，PLE 占 147456 字节，合计 557056 字节，未超出 1064960 字节的原填充。额外图补齐行按 max-num-seqs 分配，C64 约 9 MiB/卡。以上是页布局核算，不能直接换算成有效并发或吞吐。
+
+本地 27 项 Qwen4 单测通过，容器内 8 项无参数共享槽测试通过。未验证完整 35B 权重、真实 TP2 通信、C64 持续补入、抢占恢复、长输出质量和服务性能。服务参数见 [Prefix align](MODELSLIM.md#prefix-align)。

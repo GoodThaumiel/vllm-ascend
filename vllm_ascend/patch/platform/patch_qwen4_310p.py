@@ -38,8 +38,19 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
             raise ValueError("Qwen4 310P requires VLLM_USE_V2_MODEL_RUNNER=0 --no-async-scheduling")
         if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
             raise ValueError("Qwen4 310P requires FULL_DECODE_ONLY or --enforce-eager")
-        if cache.enable_prefix_caching or vllm_config.speculative_config or vllm_config.kv_transfer_config:
-            raise ValueError("Qwen4 PLE/QSA slots require --no-enable-prefix-caching, no speculation or KV transfer")
+        if (
+            vllm_config.speculative_config
+            or vllm_config.kv_transfer_config
+            or cache.use_replayssm
+            or (vllm_config.additional_config or {}).get("replayssm_sd")
+        ):
+            raise ValueError("Qwen4 310P supports AR only, without speculation or KV transfer")
+        if cache.enable_prefix_caching and (
+            cache.mamba_cache_mode != "align"
+            or cache.prefix_match_unit not in (None, cache.block_size)
+            or cache.enable_mamba_fine_grained_prefix_cache
+        ):
+            raise ValueError("Qwen4 310P prefix caching requires whole pages, --mamba-cache-mode align and native GDN")
         if vllm_config.parallel_config.tensor_parallel_size not in (1, 2):
             raise ValueError("Qwen4 310P supports TP1 for reduced tests and TP2 for serving")
 

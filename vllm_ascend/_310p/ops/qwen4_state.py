@@ -12,6 +12,8 @@ class Row:
     end: int
     past: int
     slot: int
+    ple_slot: int | None = None
+    completed: tuple[tuple[int, int], ...] = ()  # (exclusive sequence end, physical full-attention block)
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,7 @@ class Step:
     offsets: torch.Tensor
     history: torch.Tensor
     dummy: bool = False
+    prefix: "PrefixPages | None" = None
 
     @classmethod
     def profile(cls, tokens, eos):
@@ -47,17 +50,18 @@ class RequestSlots:
             if old is not None:
                 self.free.append(old[0])
 
-    def prepare(self, batch, lengths):
+    def prepare(self, batch, lengths, prefix=None, requests=None):
         rows = []
         offsets = [0]
         history = torch.full((len(lengths), 2), self.eos, device="cpu", dtype=torch.long)
         for i, count in enumerate(lengths):
             req_id = batch.req_ids[i]
             past = int(batch.num_computed_tokens_cpu[i])
-            if req_id not in self.owners:
-                if past != 0 or not self.free:
-                    raise RuntimeError("Qwen4 cannot restore missing PLE/QSA history")
-                self.owners[req_id] = (self.free.pop(), 0)
+            fresh = req_id not in self.owners
+            if fresh:
+                if (past != 0 and prefix is None) or not self.free:
+                    raise RuntimeError("Qwen4 cannot restore missing QSA history")
+                self.owners[req_id] = (self.free.pop(), past)
             slot, expected = self.owners[req_id]
             if past != expected or count <= 0:
                 raise RuntimeError(f"Qwen4 discontinuous request state, expected {expected}, got {past}")
@@ -67,13 +71,23 @@ class RequestSlots:
                 history[i, -n:] = ids[past - n : past]
             start = offsets[-1]
             end = start + int(count)
-            rows.append(Row(start, end, past, slot))
+            completed = ()
+            ple_slot = None
+            if prefix is not None:
+                tables = requests[req_id].block_ids
+                ple_slot = tables[prefix.ple_group][(past + int(count) - 1) // prefix.size]
+                if not 0 < ple_slot < len(prefix.ends):
+                    raise RuntimeError("Invalid Qwen4 PLE Mamba slot")
+                completed = prefix.prepare(tables[prefix.group], slot, past, int(count), fresh)
+            rows.append(Row(start, end, past, slot, ple_slot, completed))
             offsets.append(end)
             self.owners[req_id] = (slot, past + int(count))
+        if prefix is not None and len({r.ple_slot for r in rows}) != len(rows):
+            raise RuntimeError("Qwen4 requests cannot share a writable PLE slot")
         ids = torch.cat(
             [batch.token_ids_cpu_tensor[i, row.past : row.past + row.end - row.start] for i, row in enumerate(rows)]
         ).long()
-        return Step(tuple(rows), ids, torch.tensor(offsets, device="cpu"), history)
+        return Step(tuple(rows), ids, torch.tensor(offsets, device="cpu"), history, prefix=prefix)
 
 
 def ngram_ids(step, eos, multipliers, sizes, offsets):
@@ -98,6 +112,7 @@ class DecodeInputs:
     def __init__(self, capacity, limit, device):
         self.capacity = capacity
         self.limit = limit
+        self.ple_slots = torch.empty(capacity, device=device, dtype=torch.long)
         self.indices = torch.empty(6, capacity, device=device, dtype=torch.long)
         self.invalid = torch.empty(capacity, limit // 4, device=device, dtype=torch.bool)
         self.mask_offsets = (torch.arange(capacity, device="cpu") * (limit // 4)).view(-1, 1).to(device)
@@ -112,7 +127,7 @@ class DecodeInputs:
     def lanes(self, n):
         return self.indices.view(-1)[: n * 6].view(6, n)
 
-    def stage(self, step, n):
+    def stage(self, step, n, ple_blocks=None):
         if not 0 < n <= self.capacity:
             raise ValueError("Qwen4 graph size exceeds request capacity")
         rows = () if step.dummy else step.rows
@@ -135,6 +150,11 @@ class DecodeInputs:
             lanes.append((slot, pos, first, tail, key, min(slot, self.capacity)))
         data = torch.tensor(lanes, device="cpu", dtype=torch.long).t().contiguous()
         self.lanes(n).copy_(data)
+        if ple_blocks is not None:
+            # No graph padding write can touch a cache block, even when it is
+            # unreferenced by the current batch but still eligible for a hit.
+            slots = [r.ple_slot for r in rows] + [ple_blocks + i for i in range(len(rows), n)]
+            self.ple_slots[:n].copy_(torch.tensor(slots, device="cpu", dtype=torch.long))
         groups = torch.arange(stride, device="cpu")
         lengths = data[1].int() + 1
         self.invalid[:n].copy_(groups[None, :] >= (lengths // 4)[:, None])
@@ -146,8 +166,8 @@ class DecodeInputs:
         prefix = torch.arange(512, device="cpu", dtype=torch.int32)[None, :]
         self.prefix[:n].copy_(torch.where(prefix * 4 < lengths[:, None], prefix, 0))
 
-    def prepare(self, step, n, model, input_ids):
-        self.stage(step, n)
+    def prepare(self, step, n, model, input_ids, ple_blocks=None):
+        self.stage(step, n, ple_blocks)
         if not self.embeddings:
             for layer in model.language_model.model.layers:
                 ple = getattr(layer, "ple", None)
@@ -165,3 +185,61 @@ class DecodeInputs:
                 target[: len(step.rows)].copy_(local)
                 if n > len(step.rows):
                     target[len(step.rows) :].zero_()
+
+
+class PrefixPages:
+    """Mirror complete full-attention pages, never the relocatable Mamba slots.
+
+    Only the scheduler selects hits. Each full block owns its QSA quartets
+    while PLE uses a separate short-conv Mamba group. No token hashes
+    or separate eviction policy are needed. Copies use the model stream.
+    """
+
+    def __init__(self, layers, group, ple_group, size, blocks, padding):
+        if size < 9 or size % 4:
+            raise ValueError("Qwen4 prefix pages must hold the PLE window and complete QSA quartets")
+        self.ple_group = ple_group
+        self.group = group
+        self.size = size
+        self.groups = size // 4
+        self.ends = [0] * blocks
+        self.hits = 0
+        indexers = [getattr(getattr(layer, "self_attn", None), "indexer", None) for layer in layers]
+        indexers = [idx for idx in indexers if idx is not None and idx.sparse_enabled]
+        self.page_bytes = sum(self.groups * idx.keys.size(-1) * idx.keys.element_size() for idx in indexers)
+        if self.page_bytes > padding:
+            raise ValueError(f"Qwen4 prefix needs {self.page_bytes} bytes per block, GDN padding provides {padding}")
+        self.keys = [(idx, idx.keys.new_empty((blocks, self.groups, idx.keys.size(-1)))) for idx in indexers]
+
+    def prepare(self, ids, slot, past, count, fresh):
+        end = past + count
+        if end // self.size == past // self.size and past % self.size and not fresh:
+            return ()
+        if fresh and past % self.size:
+            raise RuntimeError(f"Qwen4 unaligned prefix hit: {past}")
+        last = (end - 1) // self.size
+        if last >= len(ids) or any(not 0 < b < len(self.ends) for b in ids[: last + 1]):
+            raise RuntimeError("Qwen4 invalid full attention page table")
+        if fresh and past:
+            pages = ids[: past // self.size]
+            if any(self.ends[b] != (i + 1) * self.size for i, b in enumerate(pages)):
+                raise RuntimeError("Qwen4 prefix hit has missing QSA pages")
+            for idx, snapshots in self.keys:
+                for i, b in enumerate(pages):
+                    idx.keys[slot, i * self.groups : (i + 1) * self.groups].copy_(snapshots[b])
+                idx.tail[slot].zero_()
+            self.hits += 1
+        # Invalidate reused block IDs before the first write, including
+        # partially filled pages. A shared hit is never in the write range.
+        for i in range((past + self.size - 1) // self.size, last + 1):
+            self.ends[ids[i]] = 0
+        return tuple(((i + 1) * self.size, ids[i]) for i in range(past // self.size, end // self.size))
+
+    def publish(self, step):
+        # Runs after eager forward or ACLGraph replay, including a decode
+        # step that just completed a page. Ignore all padded graph lanes.
+        for row in step.rows:
+            for end, block in row.completed:
+                for idx, snapshots in self.keys:
+                    snapshots[block].copy_(idx.keys[row.slot, end // 4 - self.groups : end // 4])
+                self.ends[block] = end

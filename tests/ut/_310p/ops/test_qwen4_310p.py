@@ -22,7 +22,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
         select_blocks,
         sparse_layout,
     )
-    from qwen4_state import DecodeInputs, RequestSlots, Row, Step, ngram_ids
+    from qwen4_state import DecodeInputs, PrefixPages, RequestSlots, Row, Step, ngram_ids
     from qwen4_weights import quantize_fused_experts, quantize_rows, restore_ple_hash_buffers
 
     with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
@@ -292,6 +292,69 @@ class TestQuantizedView(unittest.TestCase):
                 stem = f"{name}.{i}.{part}"
                 decoded = data[stem + ".weight"] * data[stem + ".weight_scale"]
                 self.assertTrue(torch.all((decoded - expected.float()).abs() <= data[stem + ".weight_scale"] * 0.501))
+
+
+class TestPrefixPages(unittest.TestCase):
+    def setUp(self):
+        self.idx = SimpleNamespace(sparse_enabled=True, keys=torch.zeros(3, 12, 2), tail=torch.ones(3, 3, 2))
+        self.layers = [SimpleNamespace(self_attn=SimpleNamespace(indexer=self.idx))]
+        self.pages = PrefixPages(self.layers, 1, 0, 16, 8, 256)
+
+    def test_cross_page_snapshot_fanout_and_reuse(self):
+        state = RequestSlots(3, 99)
+        # Different Mamba and attention block IDs; two pages plus a partial tail.
+        requests = {
+            k: SimpleNamespace(block_ids=([1, 2, 3] if k != "a" else [0, 0, 5], pages))
+            for k, pages in zip("abc", [[6, 4, 2], [6, 3], [6, 4, 5]])
+        }
+        ids = list(range(39))
+        first = state.prepare(batch(["a"], [ids], [0]), [39], self.pages, requests)
+        row = first.rows[0]
+        self.assertEqual(row.completed, ((16, 6), (32, 4)))
+        self.assertEqual(row.ple_slot, 5)
+        keys = torch.arange(24).reshape(12, 2).float()
+        self.idx.keys[0].copy_(keys)
+        self.pages.publish(first)
+        self.idx.keys.zero_()
+        hit = state.prepare(batch(["b", "c"], [ids, ids], [16, 32]), [1, 2], self.pages, requests)
+        self.assertEqual(hit.history.tolist(), [[14, 15], [30, 31]])
+        for r in hit.rows:
+            self.assertEqual(r.ple_slot, r.past // 16 + 1)
+            torch.testing.assert_close(self.idx.keys[r.slot, : r.past // 4], keys[: r.past // 4])
+            self.assertFalse(self.idx.tail[r.slot].any())
+        self.idx.keys[hit.rows[1].slot].zero_()
+        torch.testing.assert_close(self.pages.keys[0][1][4], keys[4:8])
+        state.release(["c"])
+        # A physical page reused by a new, incomplete request loses its old checkpoint.
+        self.pages.prepare([6], 0, 0, 1, True)
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            self.pages.prepare([6, 7], 1, 16, 1, True)
+
+    def test_reject_shared_or_reserved_writable_ple_slots(self):
+        inputs = batch(["a", "b"], [[1, 2], [1, 3]], [0, 0])
+        for bad in (0, -1, 8, 1):
+            reqs = {
+                "a": SimpleNamespace(block_ids=([1], [2])),
+                "b": SimpleNamespace(block_ids=([bad], [3])),
+            }
+            with self.assertRaisesRegex(RuntimeError, "PLE"):
+                RequestSlots(2, 99).prepare(inputs, [2, 2], self.pages, reqs)
+
+    def test_decode_boundary_and_invalid_hits(self):
+        self.assertEqual(self.pages.prepare([7], 2, 0, 15, True), ())
+        completed = self.pages.prepare([7], 2, 15, 1, False)
+        self.idx.keys[2].fill_(6)
+        self.pages.publish(SimpleNamespace(rows=[Row(0, 1, 15, 2, completed=completed)]))
+        self.pages.prepare([7, 3], 1, 16, 1, True)
+        graph = DecodeInputs(3, 48, "cpu")
+        graph.stage(SimpleNamespace(rows=[Row(0, 1, 15, 2, ple_slot=6)], dummy=False), 3, 8)
+        self.assertEqual(graph.ple_slots.tolist(), [6, 9, 10])
+        self.assertTrue(torch.all(self.idx.keys[1, :4] == 6))
+        for ids, past in [([7], 16), ([7], 15), ([0], 0), ([8], 0), ([1, 2], 16)]:
+            with self.assertRaises(RuntimeError):
+                self.pages.prepare(ids, 0, past, 1, True)
+        with self.assertRaisesRegex(ValueError, "padding"):
+            PrefixPages(self.layers, 1, 0, 16, 8, 1)
 
 
 class TestSlots(unittest.TestCase):

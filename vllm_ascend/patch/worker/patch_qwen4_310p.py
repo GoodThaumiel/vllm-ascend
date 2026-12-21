@@ -25,8 +25,8 @@ class Qwen4ExpForConditionalGeneration(model.Qwen4ExpForConditionalGeneration):
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config):
-        # Only GDN participates in paging. PLE lives in request-owned slots.
-        return super().get_mamba_specs_from_config(vllm_config)[:1]
+        specs = super().get_mamba_specs_from_config(vllm_config)
+        return specs if vllm_config.cache_config.enable_prefix_caching else specs[:1]
 
     def load_weights(self, weights):
         description = getattr(self.quant_config, "quant_description", {})

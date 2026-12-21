@@ -46,6 +46,15 @@ def test_shares_matching_mamba_slots_across_groups_only() -> None:
     }
 
 
+def test_qwen4_short_conv_bank_does_not_break_gdn_sharing() -> None:
+    groups = _make_groups()
+    expected = get_310p_shared_cache_slots(groups, KVCacheLayout.LBNHC)
+    short = MambaSpec(block_size=4, shapes=((9, 2),), dtypes=(torch.float16,))
+    groups.append(KVCacheGroupSpec(["model.layers.1.ple"], short))
+    assert get_310p_shared_cache_slots(groups, KVCacheLayout.LBNHC) == {}
+    assert get_310p_shared_cache_slots(groups, KVCacheLayout.LBNHC, qwen4_prefix=True) == expected
+
+
 def test_mtp_attention_layer_does_not_disable_mamba_slot_sharing() -> None:
     groups = _make_groups()
     expected_slots = get_310p_shared_cache_slots(groups, KVCacheLayout.LBNHC)

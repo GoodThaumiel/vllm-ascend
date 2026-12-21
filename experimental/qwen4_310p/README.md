@@ -2,7 +2,7 @@
 
 **已量化的 neusemi/Qwen4-35B-A3B-w8a8 或 xinyanyy W8A8-Ascend 权重请直接使用[离线 ModelSlim TP2 服务清单](MODELSLIM.md)。跳过原版的 prepare_w8a8.py。**
 
-在原来的 0.30.0 容器中使用本分支。支持 MRv1 同步 eager 或 `FULL_DECODE_ONLY`、纯文本、原生自回归、单机 TP2，先关掉 prefix cache、异步调度、MTP、DFlash 和 ReplaySSM。分块 prefill 保留。现阶段 QSA 和 PLE 的历史按请求管理，尚不能随 KV 页一起复用。**真实 35B 权重、TP2 通信和生成质量需服务验收。** 110 上的结果与限制见 [实验记录](NOTES.md)。
+在原来的 0.30.0 容器中使用本分支。支持 MRv1 同步 eager 或 `FULL_DECODE_ONLY`、纯文本、原生自回归、单机 TP2，关闭异步调度、MTP、DFlash 和 ReplaySSM。保留分块 prefill。可选 [整页前缀缓存与 Mamba align](MODELSLIM.md#prefix-align)，默认对照命令仍关闭缓存。**真实 35B 权重、TP2 通信和生成质量需服务验收。** 110 上的结果与限制见 [实验记录](NOTES.md)。
 
 ## 容器内更新
 

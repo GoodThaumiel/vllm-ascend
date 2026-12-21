@@ -660,6 +660,16 @@ def _ascend_get_kv_cache_groups(
         return get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
     if dflash_groups := _get_dflash_bucket_kv_cache_groups(vllm_config, kv_cache_spec):
         return dflash_groups
+    # Keep the singleton short-conv bank out of the group-size calculation.
+    # Otherwise one PLE layer forces all GDN and attention groups to size one.
+    ple = {k: v for k, v in kv_cache_spec.items() if k.endswith(".ple") and isinstance(v, MambaSpec)}
+    if ple:
+        from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+        from vllm_ascend.device.device_config import is_310p
+
+        if is_310p() and vllm_config.model_config.architecture in QWEN4_ARCHITECTURES:
+            groups = _orig_get_kv_cache_groups(vllm_config, {k: v for k, v in kv_cache_spec.items() if k not in ple})
+            return groups + [KVCacheGroupSpec(layer_names=[k], kv_cache_spec=v) for k, v in ple.items()]
     return _orig_get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 

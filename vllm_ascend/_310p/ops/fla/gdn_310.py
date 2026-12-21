@@ -339,6 +339,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             and (
                 (self.cache_config.mamba_cache_mode == "none" and not self.cache_config.enable_prefix_caching)
                 or dflash_prefix_align_enabled(self.speculative_config, self.cache_config)
+                or getattr(getattr(forward_context, "qwen4_step", None), "prefix", None) is not None
             )
             and not _EXTRA_CTX.capturing
         )

@@ -68,7 +68,7 @@ vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
   2>&1 | tee /tmp/q4-w8a8-tp2.log
 ```
 
-不叠加旧 RGDR 插件、DFlash、MTP、ReplaySSM 或 prefix cache。PLE 与 QSA 的请求历史尚不支持跨请求共享。若在捕获或回放时报错，保留首错和 rank，去掉整个 `--compilation-config` 并加 `--enforce-eager` 作对照。
+上面保留关闭前缀缓存的对照组。开启前缀缓存见 [Prefix align](#prefix-align)。两组都不叠加旧 RGDR 插件、DFlash、MTP 或 ReplaySSM。若在捕获或回放时报错，保留首错和 rank，去掉整个 `--compilation-config` 并加 `--enforce-eager` 作对照。
 
 ## 只需做服务验收
 
@@ -87,3 +87,33 @@ grep -Ei 'ModelSlim|GMM1|GMM2|graph capturing finished|ACL graph replay|error|tr
 3. 至少有一段长 prefill 达到 1024 行后检查 GMM1/GMM2 命中。普通 AR decode 不要求触发 3.6 的六位置投机专用 GMM。与 Qwen3.6 比较时先统一关闭投机和前缀缓存。
 
 设备验证范围见[随机权重实测记录](NOTES.md#neusemi-w8a8)。若出现 `disagrees with the BF16 encoding`，检查 config 和分片是否来自同一导出，保留报错字段。不要把 BF16 哈希值直接转成整数。
+
+## Prefix align
+
+在已经跑通 neusemi 的容器中，更新 `qwen4-310p` 并重启服务。从 `b421dad` 更新无需编译。保留 CPU PLE、FP16 状态、已验证的 prefill 路径和纯 decode ACLGraph。只增加整页前缀缓存，使用 vLLM 标准参数。下面是 TP2、C64、MNBT 8192 目标组。若要先按 C4 验证，将两项改成 4 和 1024，捕图列表用 `[1,2,4]`。做 A/B 时保持并发、MNBT、图尺寸与显存预算不变，把 `--enable-prefix-caching --mamba-cache-mode align` 换为 `--no-enable-prefix-caching` 后重启。
+
+```bash
+export MODEL=/data/models/Qwen4-35B-A3B-w8a8
+export TOKENIZER=${TOKENIZER:-/data/models/Qwen4-35B-A3B-tokenizer/tokenizer-compat}
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+export VLLM_USE_V2_MODEL_RUNNER=0
+export PYTHONPATH="/vllm-workspace/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+set -o pipefail
+vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
+  --host 127.0.0.1 --port 18083 --served-model-name q4 \
+  --tensor-parallel-size 2 --quantization ascend --dtype float16 \
+  --language-model-only --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
+  --enable-prefix-caching --mamba-cache-mode align --no-async-scheduling \
+  --max-model-len 4200 --max-num-batched-tokens 8192 --max-num-seqs 64 \
+  --gpu-memory-utilization 0.90 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64]}' \
+  --additional-config '{"prefill_gdn_flat_cat":true,"prefill_gdn_index_ops":true,"prefill_qkvz_pad_row":true,"prefill_attn_q_norm":true,"prefill_moe_route_metadata":true}' \
+  2>&1 | tee /tmp/q4-w8a8-tp2-pc.log
+```
+
+测试机主机内存只有 3.3 GiB，四层代理使用 8192 时曾在分配 32 MiB 的 CPU 锁页输入缓冲区时崩溃。验证进程单独将这个缓冲区改为普通主机内存才完成 8192 测试。服务未带入此修改。若启动阶段在 CPU 的 `zeros` / `fill_kernel` 退出，先回到 C4、MNBT 1024，检查容器主机内存及锁页资源。真实模型的 PLE 表还需约 38 GiB 主机内存，另留加载和运行空间。
+
+1. 两个 rank 都应完成定容和捕图。查 `310P Qwen4 prefix group=`，核对 `ple_group`、`block_size`、`blocks` 和每块字节数。记录实际块长，避免强制设置成 3.6 其他场景的值。
+2. 先单发一条只包含公共前缀的约 1600 token 请求，等它结束。再发两个共享前缀、后缀不同的 3600 token 请求，交换顺序重发。优先传相同的开头 token ID，注意聊天模板、BOS 及分词边界。查看 `310P Qwen4 prefix restored`、响应缓存 token 数或 `/metrics` 前缀命中与查询计数的增量。首次共享按整页向下取整。若页长 640 且公共部分为 1600 token，可复用 1280，即 3600 的 35.56%。完整重复的命中量更高，不计入业务命中率。
+3. 用 temperature 0 对比冷跑、命中、交换顺序的输出与 top-5，记录首个分叉位置、两侧候选差距和实际命中长度。检查命中后不同后缀是否串扰。另测 2051/2052 附近、持续补入和抢占恢复。
+4. 性能轮重启后仅预热公共前缀一次，预热不计时。192 条不同后缀、每条约 3600 输入和 400 输出、C64 持续补入。记录总秒数、吞吐、TTFT/TPOT、峰值 running/waiting、抢占、命中率、HBM 和主机 RSS。不把小模型测试用的块数上限带到服务。

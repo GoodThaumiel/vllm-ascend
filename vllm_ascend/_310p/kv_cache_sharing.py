@@ -49,7 +49,7 @@ def get_310p_dflash_private_page_bytes(vllm_config, groups) -> list[int] | None:
     return pages
 
 
-def get_310p_shared_cache_slots(kv_cache_groups, layout) -> dict[str, int]:
+def get_310p_shared_cache_slots(kv_cache_groups, layout, *, qwen4_prefix=False) -> dict[str, int]:
     """Map layers to slots when uniform Mamba groups can share storage."""
     if not (layout.is_layer_compact and layout.is_block_compact) or not kv_cache_groups:
         return {}
@@ -62,6 +62,13 @@ def get_310p_shared_cache_slots(kv_cache_groups, layout) -> dict[str, int]:
     for group in kv_cache_groups:
         if not group.layer_names:
             return {}
+        # Qwen4 PLE has its own bank, independent of the shared GDN slots.
+        if (
+            qwen4_prefix
+            and isinstance(group.kv_cache_spec, MambaSpec)
+            and all(n.endswith(".ple") for n in group.layer_names)
+        ):
+            continue
         has_attention = False
         has_mamba = False
         for slot, layer_name in enumerate(group.layer_names):
