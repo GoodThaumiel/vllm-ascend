@@ -1189,6 +1189,13 @@ class NPUModelRunner310(NPUModelRunner):
         if trace is None or not trace.record:
             projected = logits if greedy_target_ids is None else greedy_target_ids
             assert projected is not None
+            audit = getattr(getattr(self, "drafter", None), "precision_audit", None)
+            auditing = audit is not None and (audit.remaining or audit.previous is not None)
+            if auditing:
+                winners = greedy_target_ids
+                if winners is None and spec_decode_metadata is not None and audit.previous is not None:
+                    # Preserve unprocessed greedy winners before any in-place logit filters.
+                    winners = logits[: audit.width].cpu().float().argmax(dim=-1)
             self._trace_dflash("target_sample_begin", logits_rows=projected.shape[0])
             output = None
             if greedy_target_ids is not None or self._can_use_uniform_dflash_sampler(spec_decode_metadata):
@@ -1213,6 +1220,8 @@ class NPUModelRunner310(NPUModelRunner):
                 self._read_back_consumed_dflash_drafts(restore_cpu_mirror=output is None)
             if output is None:
                 output = super()._sample(logits, spec_decode_metadata)
+            if auditing:
+                audit.verify(self, spec_decode_metadata, winners, output.sampled_token_ids)
             self._trace_dflash("target_sample_end")
             return output
         if self._keep_dflash_drafts_on_device:

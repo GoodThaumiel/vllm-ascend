@@ -58,6 +58,11 @@ PYSPEC
     runtime+=(--hf-overrides '{"aux_hidden_state":"hc_mix"}')
 fi
 
+extra='{"replayssm_sd":true,"prefill_gdn_flat_cat":true,"prefill_gdn_index_ops":true,"prefill_qkvz_pad_row":true,"prefill_attn_q_norm":true,"prefill_moe_route_metadata":true}'
+if [[ ${DFLASH_AUDIT:-0} == 1 && -n ${DFLASH2_MODEL:-} ]]; then
+    extra=${extra%\}}',"dflash_precision_audit":true}'
+fi
+
 exec vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
     --host "${HOST:-127.0.0.1}" --port "${PORT:-18083}" --served-model-name q4 \
     --tensor-parallel-size 2 --quantization ascend --dtype float16 \
@@ -68,4 +73,4 @@ exec vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
     --gpu-memory-utilization "${UTIL:-0.90}" \
     --speculative-config "$spec" \
     --replayssm-buffer-len 16 \
-    --additional-config '{"replayssm_sd":true,"prefill_gdn_flat_cat":true,"prefill_gdn_index_ops":true,"prefill_qkvz_pad_row":true,"prefill_attn_q_norm":true,"prefill_moe_route_metadata":true}'
+    --additional-config "$extra"

@@ -229,3 +229,11 @@ K7 ma04/06/08 三组输出 ID 和缓存命中数一致，原 14 条的 144 个�
 基于 d94ad2487。原路径优先加载镜像里的 DFlash，新编译的绑定即使有 mask_copy_ 也可能被旧绑定遮住。现按单库依次检查 build、build-c921、镜像，覆盖 12 种绑定。损坏或缺注册的本地库不重试另一个版本，避免进程中的部分注册冲突。
 
 本地 macOS arm64、Python 3.12、PyTorch 2.14.1。用两份同名 C++ Torch 注册库独立起进程，新版和旧版并存时 mask_copy_ 存在，移开本地绑定后命中仅有 prepare_ 的镜像替身。启动脚本使用模拟 vllm 命令，TP2、K7、C64、MNBT 8192，三种目录、混用、缺 DFlash、缺 ReplaySSM 共六种结果符合预期。首次 CPU 回归中九项旧 WY 测试桩缺 compute_raw_wy_for_prefill，补齐后 310P 相关 80 项及 Qwen4 31 项通过。ReplaySSM 全集因本机未装 vLLM 和原生扩展有四项跳过。只验证加载和启动参数，未执行 NPU、真实模型或服务性能测试，无实际请求及 flush 数据。
+
+## K7 greedy 低接收率定位
+
+基于 494e8fdd1。用户反馈多种 Qwen4 DFlash2 草稿接受率都很低，尚无逐位置数据。上次 310P3 CANN 9.2.1 TP1 四层随机权重仅验证图回放和 target 输出一致性，不能验收预测质量。
+
+- 直接按 safetensors 文件头及行偏移读取 ModelScope neusemi/Qwen4-35B-A3B-w8a8 第 10 片和 Qwen/Qwen4-35B-A3B 对应 embedding。248044 到 248077 共 34×2048 个 BF16 元素逐位相同。两端行的 L2 范数分别约 0.6054、0.4019。仅排除这段原始 embedding 导出差异，不能排除 TP 装载或其他权重差异。
+- 本地 macOS arm64、Python 3.12.15、PyTorch 2.14.1 CPU、safetensors 0.7.0，无 NPU。B1 K7 合成测试，词表 248320、5 层、隐藏宽 32、4 Q/2 KV 头、head_dim 8、19 行上下文，平铺 causal 与嵌套 noncausal 两种配置。全词表分块 Top16 与完整投影重合 16/16，第二索引层 attention 置零触发 relative L2=1。另覆盖 0–7 接受数、跨页 3581–3588、2048 滑窗、错误页表、拒绝尾部和候选错位。没有运行 ReplaySSM flush。首轮未安装 safetensors，补齐临时依赖重测四项全部通过。
+- tests/ut/replayssm 用 unittest 程序化 discover 跑 196 项，跳过 4 项（缺少 vLLM 或 Meta 扩展）。最初 CLI discover 被 Meta 用例误读为库路径，改为不带参数调用。Qwen4 另 31 项通过。stub vllm 命令校验 TP2 K7 C4 MNBT 1024 的 eager/graph × 开关共四组配置。真实 310P3 TP2、完整权重、缓存命中与接收率尚未复验。诊断路径会额外同步，未测性能，默认关闭。

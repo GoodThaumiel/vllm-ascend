@@ -173,6 +173,10 @@ class AscendDFlashProposer310(AscendDflashProposer):
         self._rope = None
         self._draft_route_logged = set()
         self._selector_route_logged = set()
+        self.precision_audit = None
+        self._audit_requested = bool(additional_config.get("dflash_precision_audit", False))
+        if self._audit_requested and not (qwen4 and self.use_dflash2_selector):
+            raise ValueError("dflash_precision_audit requires Qwen4 DFlash2")
 
     def can_propose_device_draft(self, batch_desc, common_attn_metadata, spec_decode_metadata):
         if not self.device_handoff_enabled or common_attn_metadata is None or spec_decode_metadata is None:
@@ -225,6 +229,15 @@ class AscendDFlashProposer310(AscendDflashProposer):
             if layer.self_attn.rotary_emb is not self._rope.rope:
                 raise ValueError("310P DFlash requires one RoPE configuration across draft layers")
             layer.self_attn.rotary_emb = self._rope
+
+        if self._audit_requested and get_tensor_model_parallel_rank() == 0:
+            from vllm_ascend._310p.dflash_precision import DraftPrecisionAudit
+
+            self.precision_audit = DraftPrecisionAudit(self)
+            logger.info(
+                "Q4_DFLASH_AUDIT enabled taps=%s mask=%s lanes=%d",
+                core.config.eagle_aux_hidden_state_layer_ids, self.parallel_drafting_token_id, self.query_width,
+            )
 
     def initialize_attn_backend(self, kv_cache_config, kernel_block_sizes=None):
         core = self.model.model
@@ -621,6 +634,8 @@ class AscendDFlashProposer310(AscendDflashProposer):
                 candidates, unary.view_as(candidates), sampled_hidden, anchors,
             )
             tokens = greedy_selector_tokens(candidates, scores)
+            if self.precision_audit is not None:
+                self.precision_audit.candidates(hidden, candidates, unary, scores)
         return tokens if invalid is None else torch.where(invalid[:, None], INVALID_DRAFT_TOKEN, tokens)
 
     def _forward(self, rows, mode, descriptor=None, *, is_profile=False, device_prepare=False):
@@ -724,6 +739,10 @@ class AscendDFlashProposer310(AscendDflashProposer):
         self.runner._trace_dflash("draft_forward_begin", mode=mode.name, tokens=rows * self.query_width)
         hidden = self._forward(rows, mode, descriptor, device_prepare=sampled_gpu is not None)
         self.runner._trace_dflash("draft_forward_enqueued")
+        if self.precision_audit is not None:
+            self.precision_audit.proposal(
+                self, mode.name, target_hidden_states, target_positions, hidden, sampled_gpu is not None
+            )
         if mode == CUDAGraphMode.FULL and rows not in self._draft_route_logged:
             self._draft_route_logged.add(rows)
             logger.info(

@@ -433,6 +433,7 @@ class AscendConfig:
             "dflash_sharded_target_argmax": false,
             "dflash_probe_screened_topk": false,
             "dflash_timing_trace": false,
+            "dflash_precision_audit": false,
             "decode_probe_gmm1": false,
             "decode_probe_gmm2": false,
             "decode_probe_moe_router": false,
@@ -605,6 +606,7 @@ class AscendConfig:
     dflash_sharded_target_argmax: StrictBool = False
     dflash_probe_screened_topk: StrictBool = False
     dflash_timing_trace: StrictBool = False
+    dflash_precision_audit: StrictBool = False
     decode_probe_gmm1: StrictBool = False
     decode_probe_gmm2: StrictBool = False
     decode_probe_moe_router: StrictBool = False
