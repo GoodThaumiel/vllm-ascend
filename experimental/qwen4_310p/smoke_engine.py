@@ -187,8 +187,40 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
         verify = gdn_310.replayssm_sd_310p_decode
         draft = DraftQSA310.forward
 
+        from vllm.forward_context import get_forward_context
+
+        from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+
+        replay = ACLGraphWrapper.__call__
+        captured = {}
+        checks.update(target_replays=0, draft_replays=0)
+
+        def count_replay(wrapper, *args, **kwargs):
+            ctx = get_forward_context()
+            desc = ctx.batch_descriptor
+            entry = wrapper.concrete_aclgraph_entries.get(desc)
+            ready = entry and entry.aclgraph is not None and ctx.cudagraph_runtime_mode == wrapper.runtime_mode
+            result = replay(wrapper, *args, **kwargs)
+            if ready:
+                if getattr(ctx, "qwen4_decode", None) is not None and not ctx.qwen4_step.dummy:
+                    checks["target_replays"] += 1
+                    for layer, meta in captured[desc]:
+                        check_status(layer, meta)
+                elif getattr(wrapper.runnable, "__name__", None) == "_run_merged_draft":
+                    checks["draft_replays"] += 1
+            return result
+
+        ACLGraphWrapper.__call__ = count_replay
+
         def check_verify(layer, query, key, value, g, beta, metadata):
             result = verify(layer, query, key, value, g, beta, metadata)
+            if graph and torch.npu.is_current_stream_capturing():
+                captured.setdefault(get_forward_context().batch_descriptor, []).append((layer, metadata))
+            elif not getattr(get_forward_context().qwen4_step, "dummy", False):
+                check_status(layer, metadata)
+            return result
+
+        def check_status(layer, metadata):
             rows = metadata.replayssm_sd_lengths.numel()
             for status in (
                 metadata.replayssm_sd_cursor_status[:rows],
@@ -200,7 +232,6 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             checks["mixed"] += int(metadata.num_prefills > 0)
             checks["flush"] += int(metadata.replayssm_sd_flush.cpu().sum())
             checks["max_width"] = max(checks["max_width"], int(metadata.replayssm_sd_lengths.cpu().max()))
-            return result
 
         def check_draft(layer, *args, **kwargs):
             checks["draft"] += 1
@@ -216,7 +247,10 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             skip_tokenizer_init=True,
             dtype="float16",
             enforce_eager=not graph,
-            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+            compilation_config={
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [i * (mtp + 1) for i in (1, 2)],
+            }
             if graph
             else {},
             language_model_only=True,
@@ -383,6 +417,8 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             params.max_tokens = 8
             assert checks["draft"] and checks["verify"] and checks["flush"]
             assert checks["max_width"] == mtp + 1
+            if graph:
+                assert checks["target_replays"] and checks["draft_replays"], checks
             print(json.dumps({"mtp": mtp, "status": "PASSED", **checks}), flush=True)
         return
     previous = {}
@@ -413,8 +449,8 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
-    if args.mtp and (not args.modelslim or not args.prefix or args.graph):
-        parser.error("--mtp requires --modelslim --prefix and eager mode")
+    if args.mtp and (not args.modelslim or not args.prefix):
+        parser.error("--mtp requires --modelslim --prefix")
     with tempfile.TemporaryDirectory() as directory:
         run(
             Path(directory),

@@ -123,6 +123,7 @@ class DecodeInputs:
     def __init__(self, capacity, limit, device):
         self.capacity = capacity
         self.limit = limit
+        self.tokens = capacity
         self.ple_slots = torch.empty(capacity, device=device, dtype=torch.long)
         self.indices = torch.empty(6, capacity, device=device, dtype=torch.long)
         self.invalid = torch.empty(capacity, limit // 4, device=device, dtype=torch.bool)
@@ -185,7 +186,7 @@ class DecodeInputs:
                 if ple is not None:
                     embed = ple.ple_embedding
                     self.embeddings[embed] = torch.empty(
-                        self.capacity, embed.embedding_dim, device=input_ids.device, dtype=torch.half
+                        self.tokens, embed.embedding_dim, device=input_ids.device, dtype=torch.half
                     )
         for embed, buffer in self.embeddings.items():
             target = buffer[:n]
@@ -193,9 +194,111 @@ class DecodeInputs:
                 target.zero_()
             else:
                 local = embed.lookup_cpu(step)
-                target[: len(step.rows)].copy_(local)
-                if n > len(step.rows):
-                    target[len(step.rows) :].zero_()
+                target[: len(local)].copy_(local)
+                if n > len(local):
+                    target[len(local) :].zero_()
+
+
+class WindowInputs(DecodeInputs):
+    """Static decode buffers. Only real B x W batches use this descriptor."""
+
+    def __init__(self, capacity, limit, device, width, *, draft=False):
+        self.capacity, self.limit, self.width = capacity, limit, width
+        self.draft = draft
+        self.tokens = n = capacity * width
+        self.groups = g = (width + 3) // 4
+        self.embeddings = {}
+
+        def ids(count):
+            return torch.empty(count, device=device, dtype=torch.long)
+
+        self.slots = ids(capacity)
+        self.key_slots = ids(capacity)
+        self.order = ids(capacity * (3 + width))
+        self.positions = ids(n)
+        self.key_ids = ids(capacity * g)
+        self.starts = ids(capacity * g)
+        self.lengths = torch.empty(capacity, device=device, dtype=torch.int32)
+        self.query_lens = torch.full((capacity,), width, device="cpu", dtype=torch.int32)
+        self.layout = torch.empty(((n + 15) // 16 * 16, 2), device=device, dtype=torch.int32)
+        self.invalid = torch.empty(n, limit // 4, device=device, dtype=torch.bool)
+        if draft:
+            self.raw_ids = ids(n)
+        else:
+            self.history = ids(capacity * 9)
+            self.ple_slots = ids(capacity)
+            start = torch.arange(capacity, device="cpu")[:, None, None] * (9 + width)
+            offsets = torch.arange(width, device="cpu")[:, None] + torch.arange(10, device="cpu")
+            self.windows = (start + offsets).flatten().to(device)
+
+    def stage(self, step, n, ple_blocks=None):
+        w, stride = self.width, self.limit // 4
+        b = n // w
+        rows = () if step.dummy else step.rows
+        if not 0 < b <= self.capacity or n != b * w or (not step.dummy and len(rows) != b):
+            raise ValueError("Expected exact Qwen4 speculative descriptor")
+        if len({r.slot for r in rows}) != len(rows) or any(
+            r.start != i * w
+            or r.end != r.start + w
+            or not 0 <= r.slot < self.capacity
+            or not 0 <= r.past <= self.limit - w
+            for i, r in enumerate(rows)
+        ):
+            raise ValueError("Invalid Qwen4 speculative row")
+        slots, positions, order, starts, key_ids, ple, history, raw = [], [], [], [], [], [], [], []
+        for i in range(b):
+            r = rows[i] if rows else Row(i * w, (i + 1) * w, 0, self.capacity + i)
+            slots.append(r.slot)
+            positions.extend(range(r.past, r.past + w))
+            off = r.past % 4
+            if self.draft:
+                base = r.slot * self.limit + r.past
+                raw.extend(range(base, base + w))
+                order.extend(range(base - off, base + w))
+            else:
+                if ple_blocks is None or not 0 <= r.history_offset < w or (rows and not 0 <= r.ple_slot < ple_blocks):
+                    raise ValueError("Invalid Qwen4 PLE window")
+                ple.append(r.ple_slot if rows else ple_blocks + i)
+                base = ple[-1] * (8 + w) + r.history_offset
+                history.extend(range(base, base + 9))
+                # Source per lane = eager tail, previous rollback, new raw keys.
+                base = i * (6 + 2 * w)
+                start = 0
+                if r.previous_start is not None:
+                    if not 1 <= r.past - r.previous_start <= w:
+                        raise ValueError("Invalid Qwen4 accepted window")
+                    start = 3 + (r.past // 4 - r.previous_start // 4) * 4
+                order.extend(range(base + start, base + start + off))
+                order.extend(range(base + 6 + w, base + 6 + 2 * w))
+            order.extend([0] * (3 - off))
+            for j in range(self.groups):
+                valid = bool(rows) and j < (off + w) // 4
+                group = r.past // 4 + j
+                starts.append(4 * group if valid else 0)
+                key_ids.append(r.slot * stride + group if valid else self.capacity * stride + i * self.groups + j)
+
+        def put(dst, values):
+            dst[: len(values)].copy_(torch.as_tensor(values, device="cpu", dtype=dst.dtype))
+
+        put(self.slots, slots)
+        put(self.key_slots, [min(s, self.capacity) for s in slots])
+        put(self.order, order)
+        put(self.positions, positions)
+        put(self.key_ids, key_ids)
+        put(self.starts, starts)
+        if self.draft:
+            put(self.raw_ids, raw)
+        else:
+            put(self.history, history)
+            put(self.ple_slots, ple)
+        length = torch.tensor(positions, device="cpu", dtype=torch.int32) + 1
+        put(self.lengths, length[w - 1 :: w].contiguous())
+        put(self.invalid, torch.arange(stride, device="cpu")[None, :] >= (length // 4)[:, None])
+        layout = torch.zeros(((n + 15) // 16 * 16, 2), dtype=torch.int32, device="cpu")
+        layout[:, 1] = -1
+        layout[:n, 0] = length
+        layout[:n, 1] = torch.where(length >= 2052, torch.arange(n, device="cpu"), -1)
+        put(self.layout, layout)
 
 
 class PrefixPages:

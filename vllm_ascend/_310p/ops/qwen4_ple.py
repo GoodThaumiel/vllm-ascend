@@ -164,6 +164,13 @@ class PLE310(ple_layer.Qwen4ExpPLELayer):
         bank = self.kv_cache[0] if paged else self.history
         out = torch.empty_like(normalized)
         count = len(step.rows) if graph is None else normalized.size(0)
+        if graph is not None and self.num_spec_tokens:
+            b = count // graph.width
+            previous = bank.flatten(0, 1).index_select(0, graph.history[: b * 9]).view(b, 9, -1)
+            windows = torch.cat((previous, normalized.view(b, graph.width, -1)), dim=1)
+            bank.index_copy_(0, graph.ple_slots[:b], windows[:, 1:].contiguous())
+            inputs = windows.flatten(0, 1).index_select(0, graph.windows[: 10 * count])
+            return gated + torch.ops.qwen4_310p.ple_conv(inputs, taps, True)
         if graph is not None or (
             not self.num_spec_tokens and count > 1 and count == step.rows[-1].end and all(r.past for r in step.rows)
         ):

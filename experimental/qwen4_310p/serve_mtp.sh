@@ -20,13 +20,29 @@ if [[ ! -f experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_tor
     exit 1
 fi
 
+C=${C:-4}
+MNBT=${MNBT:-1024}
+graph=(--enforce-eager)
+if [[ ${EAGER:-0} == 0 ]]; then
+    config=$(python3 - "$K" "$C" "$MNBT" "${CAPTURE_BATCHES:-1,2,4,8,16,32,48,64}" <<'PYGRAPH'
+import json,sys
+k,c,limit = map(int,sys.argv[1:4])
+sizes = sorted({b*(k+1) for b in map(int,sys.argv[4].split(",")) if 0 < b <= c and b*(k+1) <= limit})
+if not sizes:
+    raise SystemExit("No complete decode batch fits C and MNBT")
+print(json.dumps({"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":sizes}))
+PYGRAPH
+)
+    graph=(--compilation-config "$config")
+fi
+
 exec vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
     --host "${HOST:-127.0.0.1}" --port "${PORT:-18083}" --served-model-name q4 \
     --tensor-parallel-size 2 --quantization ascend --dtype float16 \
     --language-model-only --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
     --enable-prefix-caching --mamba-cache-mode align --block-size 768 \
-    --enforce-eager --no-async-scheduling \
-    --max-model-len 4200 --max-num-batched-tokens "${MNBT:-1024}" --max-num-seqs "${C:-4}" \
+    "${graph[@]}" --no-async-scheduling \
+    --max-model-len 4200 --max-num-batched-tokens "$MNBT" --max-num-seqs "$C" \
     --gpu-memory-utilization "${UTIL:-0.90}" \
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" \
     --replayssm-buffer-len 16 \

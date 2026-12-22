@@ -239,6 +239,34 @@ def graph_scores(q, keys, key_slots):
     return _score(q, keys.index_select(0, key_slots))
 
 
+def window_index(qk, graph, keys, tail, cache, q_norm, k_norm, *, rollback=None, raw=None):
+    """Overwrite rejected quartets before scoring. Mask future keys per query."""
+    n, w = qk.size(0), graph.width
+    b = n // w
+    slots = graph.slots[:b]
+    q, k = qk.split((512, 128), -1)
+    order = graph.order[: b * (3 + w)]
+    if raw is not None:
+        source = raw.view(-1, 128)
+        source.index_copy_(0, graph.raw_ids[:n], k.contiguous())
+    else:
+        source = torch.cat(
+            (tail.index_select(0, slots), rollback.index_select(0, slots), k.reshape(b, w, 128)), 1
+        ).view(-1, 128)
+    saved = source.index_select(0, order).view(b, 3 + w, 128)
+    if raw is None:
+        rollback.index_copy_(0, slots, saved)
+    groups = graph.groups
+    pooled = saved[:, : groups * 4].reshape(-1, 4, 128).float().mean(1).half()
+    rotated = _decode_rope(k_norm(pooled)[:, None], cache.index_select(0, graph.starts[: b * groups]))
+    keys.view(-1, 128).index_copy_(0, graph.key_ids[: b * groups], rotated.squeeze(1))
+    q = _decode_rope(q_norm(q.reshape(-1, 128)).view(n, 4, 128), cache.index_select(0, graph.positions[:n]))
+    visible = keys.index_select(0, graph.key_slots[:b])
+    scores = torch.bmm(q.reshape(b, w * 4, 128), visible.transpose(1, 2)).view(n, 4, -1).float().relu().sum(1)
+    scores.masked_fill_(graph.invalid[:n], -float("inf"))
+    return _rank(scores)
+
+
 def graph_index(qk, inputs, keys, tail, cache, q_norm, k_norm):
     """Fixed work per lane. The request order and quartet phase change on every replay."""
     n = qk.size(0)

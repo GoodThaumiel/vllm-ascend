@@ -53,8 +53,6 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
                 raise ValueError("Qwen4 310P MTP requires additional_config.replayssm_sd")
             if not cache.enable_prefix_caching or spec.disable_padded_drafter_batch:
                 raise ValueError("Qwen4 310P MTP requires prefix caching and padded draft batches")
-            if not model.enforce_eager:
-                raise ValueError("Qwen4 310P MTP currently requires --enforce-eager")
         if cache.enable_prefix_caching and (
             cache.mamba_cache_mode != "align"
             or cache.prefix_match_unit not in (None, cache.block_size)

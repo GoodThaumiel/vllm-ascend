@@ -25,6 +25,7 @@ from .qwen4_index import (
     rotate,
     select_blocks,
     sparse_nz,
+    window_index,
 )
 
 
@@ -50,12 +51,15 @@ class Indexer310(nn.Module):
         graph = not vllm_config.model_config.enforce_eager
         # One spare *quartet* per lane rather than a second full KV history.
         stride = max(1, capacity // GROUP)
-        scratch = (count + stride - 1) // stride if graph else 0
+        groups = (vllm_config.num_speculative_tokens + 4) // 4 if vllm_config.speculative_config else 1
+        scratch = (count * groups + stride - 1) // stride if graph else 0
         self.sparse_enabled = capacity >= FIRST_SPARSE
         if vllm_config.speculative_config is not None:
             self.register_buffer(
                 "rollback",
-                torch.zeros(count, 3 + vllm_config.num_speculative_tokens + 1, 128, dtype=torch.half),
+                torch.zeros(
+                    2 * count if graph else count, 3 + vllm_config.num_speculative_tokens + 1, 128, dtype=torch.half
+                ),
                 persistent=False,
             )
         self.register_buffer(
@@ -71,6 +75,10 @@ class Indexer310(nn.Module):
         qk, _ = self.index_qk_proj(hidden)
         graph = getattr(get_forward_context(), "qwen4_decode", None)
         if graph is not None:
+            if hasattr(self, "rollback"):
+                return window_index(
+                    qk, graph, self.keys, self.tail, cache, self.q_layernorm, self.k_layernorm, rollback=self.rollback
+                )
             return graph_index(qk, graph, self.keys, self.tail, cache, self.q_layernorm, self.k_layernorm)
         if step.dummy:
             return None
@@ -151,7 +159,9 @@ class DraftQSA310(QSA310):
         self.register_buffer(
             "raw",
             self.indexer.tail.new_empty(
-                vllm_config.scheduler_config.max_num_seqs, vllm_config.model_config.max_model_len, 128
+                vllm_config.scheduler_config.max_num_seqs * (1 if vllm_config.model_config.enforce_eager else 2),
+                vllm_config.model_config.max_model_len,
+                128,
             ),
             persistent=False,
         )
@@ -168,7 +178,23 @@ class DraftQSA310(QSA310):
         first = step is not None and ctx.qwen4_first_pass
         if first:
             ctx.qwen4_first_pass = False
-        if step is not None and self.indexer.sparse_enabled:
+        graphs = getattr(ctx, "qwen4_draft_graphs", None)
+        if graphs is not None and self.indexer.sparse_enabled:
+            graph = next(graphs)
+            ctx.qwen4_decode = graph
+            idx = self.indexer
+            qk, _ = idx.index_qk_proj(hidden_states[: graph.width * ctx.qwen4_draft_rows])
+            selection = window_index(
+                qk,
+                graph,
+                idx.keys,
+                idx.tail,
+                self.rotary_emb.cos_sin_cache,
+                idx.q_layernorm,
+                idx.k_layernorm,
+                raw=self.raw,
+            )
+        elif step is not None and self.indexer.sparse_enabled:
             rows = step.rows
             if not first:
                 pos = positions[0] if positions.ndim == 2 else positions
@@ -224,6 +250,32 @@ def sparse_splitfuse(impl, query, metadata, output, *, compact=True):
     mixed_lengths = False
     if graph is not None:
         total = impl.qwen4_selection.size(0)
+        if hasattr(graph, "width"):
+            b = total // graph.width
+            table = metadata.block_tables[:b]
+            width = table.size(1) * impl.key_cache.size(2)
+            padded = (total + 15) // 16 * 16
+            nz = torch_npu.empty_with_format(
+                size=(1, width // 16, padded, 16),
+                dtype=query.dtype,
+                device=query.device,
+                acl_format=ACL_FORMAT_FRACTAL_NZ,
+            )
+            torch.ops.qwen4_310p.sparse_mask(impl.qwen4_selection.int().contiguous(), graph.layout[:padded], nz)
+            torch_npu._npu_paged_attention_splitfuse(
+                query=query[:total],
+                key_cache=impl.key_cache,
+                value_cache=impl.value_cache,
+                block_table=table,
+                context_lens=graph.lengths[:b],
+                seq_len=graph.query_lens[:b],
+                mask=nz,
+                num_heads=impl.num_heads,
+                num_kv_heads=impl.num_kv_heads,
+                scale_value=impl.scale,
+                out=output[:total],
+            )
+            return output
         table = metadata.block_tables[:total]
         selected = (impl.qwen4_selection, graph.lengths[:total])
         eligible = table.size(1) < 256

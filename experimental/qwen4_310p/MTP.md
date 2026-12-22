@@ -2,7 +2,7 @@
 
 适用 neusemi/Qwen4-35B-A3B-w8a8、vLLM 和 vllm-ascend 0.30.0、TP2、MRv1 同步调度、纯文本、CPU PLE。target 继续使用 ModelSlim W8A8 和原 prefill 优化，使用同一份 checkpoint 的浮点 MTP 层，运行时转成 FP16。需要保留 mtp 权重。
 
-本轮先验收 **eager**。草稿子步根据接受位置恢复 QSA 的四元组尾部，目前有设备到主机的位置读取。AR 原有的 FULL_DECODE_ONLY 仍可单独使用。不要把 DFlash 的图参数或开关传给这一组。DFlash 和 DFlash2 还没有接到 Qwen4 上。
+默认使用 **FULL_DECODE_ONLY**。只有每行完整 K+1 个位置、无 prefill 且命中指定批量的步骤回放 target 和 MTP 两张图。混批、chunked prefill、尾批未命中走 eager。CPU PLE 查表、QSA 描述准备和草稿采样位置读取仍在图外。K=1 时无需读回子步位置。保留 EAGER=1 作为对照。
 
 ## 在已经跑通 AR 的容器里
 
@@ -34,6 +34,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1
 set -o pipefail
 K=3 C=4 MNBT=1024 bash experimental/qwen4_310p/serve_mtp.sh 2>&1 | tee /tmp/q4-mtp3-c4.log
 ```
+
+CAPTURE_BATCHES 传请求数，脚本按 K+1 转成 token 数，默认取 1、2、4、8、16、32、48、64 中符合 C 和 MNBT 的档位。图多时主机及设备内存压力更高。建议先用 CAPTURE_BATCHES=1,2 测 C1/C2 和 C3 混批回退，再加 4 及高并发档位。不要用向上补齐的批量更新历史。
 
 首轮通过后停上一个进程，逐组切换，保持显存预算、输入、采样与输出长度不变。例如
 

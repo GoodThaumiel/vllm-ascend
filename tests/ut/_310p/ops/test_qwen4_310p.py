@@ -21,8 +21,9 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_
         rotate,
         select_blocks,
         sparse_layout,
+        window_index,
     )
-    from qwen4_state import DecodeInputs, PrefixPages, RequestSlots, Row, Step, ngram_ids, stage_quartet
+    from qwen4_state import DecodeInputs, PrefixPages, RequestSlots, Row, Step, WindowInputs, ngram_ids, stage_quartet
     from qwen4_weights import quantize_fused_experts, quantize_rows, restore_ple_hash_buffers
 
     with patch.dict(sys.modules, {"vllm.models.qwen4_exp.amd.hyperconnection": SimpleNamespace(GatedResidual=object)}):
@@ -358,6 +359,70 @@ class TestPrefixPages(unittest.TestCase):
 
 
 class TestMTP(unittest.TestCase):
+    def test_graph_rollback_ple_and_sparse_windows(self):
+        rng = torch.Generator().manual_seed(24)
+        cache = torch.randn(4200, 64, generator=rng).half()
+
+        def identity(x):
+            return x
+
+        for w in range(2, 9):
+            graph = WindowInputs(2, 4200, "cpu", w)
+            draft = WindowInputs(2, 4200, "cpu", w, draft=True)
+            keys = torch.zeros(3, 1050, 128, dtype=torch.half)
+            draft_keys = keys.clone()
+            raw = torch.zeros(4, 4200, 128, dtype=torch.half)
+            tail = torch.randn(4, 3, 128, generator=rng).half()
+            rollback = torch.zeros(4, 3 + w, 128, dtype=torch.half)
+            saved = rollback.clone()
+            ref_tail = tail.clone()
+            prior = None
+            past = [3799, 2050]
+            for slot, p in enumerate(past):
+                raw[slot, p - p % 4 : p] = tail[slot, : p % 4]
+            for keep in [w, 1, w // 2, w]:
+                rows = tuple(
+                    Row(
+                        i * w,
+                        i * w + w,
+                        p,
+                        slot,
+                        slot + 3,
+                        drafts=w - 1,
+                        previous_start=prior and prior[slot],
+                        history_offset=keep - 1,
+                    )
+                    for i, (slot, p) in enumerate(reversed(list(enumerate(past))))
+                )
+                step = Step(rows, None, None, None)
+                graph.stage(step, 2 * w, 10)
+                draft.stage(step, 2 * w)
+                qk = torch.randn(2 * w, 640, generator=rng).half()
+                ids = window_index(qk, graph, keys, tail, cache, identity, identity, rollback=rollback)
+                draft_ids = window_index(qk, draft, draft_keys, tail, cache, identity, identity, raw=raw)
+                self.assertTrue(torch.equal(ids, draft_ids))
+                self.assertTrue(torch.equal(keys[:2], draft_keys[:2]))
+                for i, r in enumerate(rows):
+                    k = qk[r.start : r.end, 512:]
+                    stage_quartet(r, k, ref_tail[r.slot], saved[r.slot])
+                    pooled = compress(r, k, ref_tail[r.slot])
+                    start = r.past // 4
+                    if pooled is not None:
+                        expected = rotate(pooled[:, None], cache[4 * start : 4 * (start + len(pooled)) : 4])
+                        self.assertTrue(torch.equal(keys[r.slot, start : start + len(pooled)], expected[:, 0]))
+                    self.assertEqual(graph.history[9 * i].item(), r.ple_slot * (8 + w) + keep - 1)
+                    for j in range(w):
+                        length = r.past + j + 1
+                        self.assertEqual(
+                            graph.layout[r.start + j].tolist(), [length, r.start + j if length >= 2052 else -1]
+                        )
+                        self.assertEqual(graph.windows[10 * (r.start + j)].item(), i * (9 + w) + j)
+                prior, past = past, [p + keep for p in past]
+            graph.stage(Step.profile(w * 2, 0), w * 2, 10)
+            self.assertEqual(graph.ple_slots.tolist(), [10, 11])
+            self.assertTrue((graph.key_ids >= 2100).all())
+            self.assertEqual(graph.key_ids.unique().numel(), len(graph.key_ids))
+
     def test_every_accepted_quartet(self):
         for k in range(1, 8):
             for start in (2049, 2050, 2051, 2052, 3799, 3800):

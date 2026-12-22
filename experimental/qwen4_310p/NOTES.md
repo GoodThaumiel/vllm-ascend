@@ -158,3 +158,12 @@ Ascend310P3，CANN 9.2.1，torch 2.10.0+cpu，torch_npu 2.10.0.post7，vLLM / vl
 
 - K=5 时 640 页来自 GDN 的空余为 (655360 − 589824) × 10 = 655360 字节，PLE 加 QSA 需要 229376 + 40960 × 11 = 679936 字节。TP2 MTP 自动页长取至少 768，K=7 时仍有 (786432 − 606208) × 10 = 1802240 字节，覆盖 262144 + 49152 × 11 = 802816 字节。1600 相同开头在第 1537 枚也相同时可复用 1536。上述属于布局估算，未测真实并发。
 - 未测完整权重、TP2 通信、HTTP、长输出质量、抢占恢复、极限上下文、C64 持续补入和吞吐。代理的缓存自洽检查没有证明与真实 AR 数值等价。组合不支持 ACLGraph、异步调度、外部 KV、DFlash 或 DFlash2。
+
+## Qwen4 MTP FULL_DECODE_ONLY 增量（起点 53dca6efa）
+
+Ascend310P3 单卡 TP1，CANN 9.2.1、torch 2.10.0、torch_npu 2.10.0.post7、vLLM/Ascend 0.30 MRv1。neusemi ModelSlim 结构随机张量，4 层目标、1 层原生 MTP、16 experts，GDN 每卡 8/16 heads，FP16 checkpoint，独立 32 ring，PC align 640，最大 4200，C4 上限、实际 C1/2、MNBT 1024。1600 warm、3600 换序、3198+40 跨页控制接受。统计 replay 在已捕获的 wrapper 返回后进行，状态计数按层，flush 是各层标志求和。图外检查 status 会同步，不能作为性能数据。
+
+- 初次 MTP 草稿 Dynamo 不支持 qwen4_310p.square 的 fake tensor。沿用目标侧 skip_compiled 和原生 ACLGraph。参考 [TorchAir 模型捕获约束](https://gitcode.com/Ascend/torchair/blob/master/docs/zh/npugraph_ex/quick_start.md)，未启用 npugraph_ex。
+- K3 只开 target 图时回放 125 次。双图捕获 B1/2/4 后一次运行报 207001，运行时加载参数失败，未确诊根因。改 B1/2 双图通过，target/draft 各 125 次，verify 399 层次，混批 24 层次，flush 21，最大宽度 4，受控偏移以 1/5/6 开始。
+- CPU Qwen4 30 项和 ReplaySSM 16 项通过，含 K1–7 接受后回滚与 2052、3799 边界。scratch 内容无契约，仅比较 live keys。未测 40 层 TP2、真实权重质量、吞吐、C64 显存和连续抢占。图外仍有 PLE 初始 lookup 和接受索引同步。
+- K7 B1/2 双图通过，target/draft 各 118 次，verify 378 层次，混批 24 层次，最大宽度 8，受控偏移 1/9/10。原探针原始 flush 标志合计 390，包含批内多行及可能的缓冲尾部，不能解释为实际 flush 轮数。

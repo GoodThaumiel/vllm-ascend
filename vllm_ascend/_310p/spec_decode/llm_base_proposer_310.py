@@ -43,11 +43,15 @@ class AscendSpecDecodeBaseProposer310(AscendSpecDecodeBaseProposer):
         sampling_metadata: SamplingMetadata | None = None,
     ) -> torch.Tensor:
         step = getattr(self.runner, "_q4_draft_step", None)
-        if step is not None:
+        if getattr(self.runner, "_q4_slots", None) is not None:
             from vllm.forward_context import get_forward_context
 
             ctx = get_forward_context()
+            ctx.skip_compiled = True
             ctx.qwen4_draft_step = step
+            if self.runner._q4_uniform_dummy and self.use_cuda_graph:
+                ctx.qwen4_draft_graphs = iter(self.runner._q4_windows)
+                ctx.qwen4_draft_rows = num_input_tokens // (self.num_speculative_tokens + 1)
             ctx.qwen4_first_pass = True
             self.runner._q4_draft_step = None
         AscendRotaryEmbedding310.set_rope_position_flag_310p(True)
@@ -117,6 +121,26 @@ class AscendSpecDecodeBaseProposer310(AscendSpecDecodeBaseProposer):
                     for i, token in lookahead:
                         next_token_ids[i] = token
             self.input_ids[token_indices_to_sample] = next_token_ids
+            if step is not None and self.use_cuda_graph and self.runner._q4_decode_active:
+                from dataclasses import replace
+
+                from vllm_ascend._310p.ops.qwen4_state import Row
+
+                # This synchronization stays outside capture. Later substeps
+                # restart after the accepted prefix, not after all K proposals.
+                windows = self.runner._q4_windows
+                windows[0].stage(step, num_tokens)
+                if len(windows) > 1:
+                    indices = token_indices_to_sample.cpu().tolist()
+                    for j, window in enumerate(windows[1:], 1):
+                        rows = []
+                        for i, (row, index) in enumerate(zip(step.rows, indices, strict=True)):
+                            if not row.start <= index < row.end:
+                                raise ValueError("Qwen4 MTP sampling index outside target row")
+                            pos = row.past + index - row.start + j
+                            rows.append(Row(i, i + 1, pos if pos < window.limit else 0, row.slot))
+                        window.stage(replace(step, rows=tuple(rows)), len(rows))
+                self.runner._q4_draft_step = None
 
             assert self.runner is not None
 
