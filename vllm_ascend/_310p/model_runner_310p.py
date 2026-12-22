@@ -280,7 +280,7 @@ class NPUModelRunner310(NPUModelRunner):
         if self.model_config.architecture in QWEN4_ARCHITECTURES:
             from vllm_ascend._310p.ops.qwen4_state import RequestSlots
 
-            if self.speculative_config is not None:
+            if self.speculative_config is not None and self.speculative_config.method == "mtp":
                 # 0.30 allocates a single H vector except for DeepSeek V4.
                 # Qwen4 feeds the four uncollapsed HC streams to every MTP step.
                 text = self.model_config.hf_text_config
@@ -1582,7 +1582,8 @@ class NPUModelRunner310(NPUModelRunner):
                         for i, row in enumerate(step.rows)
                     ),
                 )
-                self._q4_draft_step = step
+                if self.speculative_config.method == "mtp":
+                    self._q4_draft_step = step
                 self._q4_decode_active = forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
                 if self._q4_decode_active:
                     logger.info_once("310P Qwen4 target FULL decode tokens=%d", num_tokens_padded, scope="local")
@@ -1681,7 +1682,7 @@ class NPUModelRunner310(NPUModelRunner):
 
         if self._q4_prefix is not None and not self._q4_dummy:
             # MTP publishes after the draft has updated its own index.
-            if self.speculative_config is None:
+            if self.speculative_config is None or self.speculative_config.method != "mtp":
                 self._q4_prefix.publish(forward_context.qwen4_step)
             if self._q4_prefix.hits:
                 logger.info_once("310P Qwen4 prefix restored PLE and QSA pages", scope="process")
@@ -1933,7 +1934,7 @@ class NPUModelRunner310(NPUModelRunner):
             if any(group.kv_cache_spec.block_size != size for group in groups):
                 raise RuntimeError("Qwen4 prefix caching needs aligned GDN and attention pages")
             layers = list(self.get_model().language_model.model.layers)
-            if self.speculative_config is not None:
+            if self.speculative_config is not None and self.speculative_config.method == "mtp":
                 layers.extend(self.drafter.model.model.layers)
             self._q4_prefix = PrefixPages(
                 layers,

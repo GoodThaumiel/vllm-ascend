@@ -241,3 +241,37 @@ def test_310p_dflash_worker_advertises_the_correct_number_of_blocks(monkeypatch,
     # The upstream planner always divides by the largest logical group.
     planner_bytes = worker_310p.NPUWorker310._scale_kv_cache_memory_for_multi_group(worker, 30720, mode=mode)
     assert planner_bytes == expected_blocks * 3072
+
+
+def test_qwen4_dflash2_separate_ple_and_shared_nz_slots():
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=7),
+        use_v2_model_runner=False,
+        parallel_config=SimpleNamespace(tensor_parallel_size=2, pipeline_parallel_size=1),
+        model_config=SimpleNamespace(architecture="Qwen4MoeForConditionalGeneration", original_max_model_len=4200),
+        cache_config=SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align", block_size=768),
+        kv_transfer_config=None,
+    )
+    target = FullAttentionSpec(block_size=768, num_kv_heads=1, head_size=256, dtype=torch.float16)
+    draft = SlidingWindowSpec(block_size=768, num_kv_heads=1, head_size=256, dtype=torch.float16, sliding_window=2048)
+    state = MambaSpec(
+        block_size=768,
+        shapes=((10, 4096), (16, 128, 128)),
+        dtypes=(torch.float16,) * 2,
+        mamba_cache_mode="align",
+        page_size_padded=target.page_size_bytes,
+    )
+    ple = replace(state, shapes=((16, 8192),), dtypes=(torch.float16,))
+    groups = [
+        KVCacheGroupSpec([f"full.{i}" for i in range(10)], target),
+        KVCacheGroupSpec([f"draft.{i}" for i in range(5)], draft),
+        *[KVCacheGroupSpec([f"gdn.{j}.{i}" for i in range(10)], state) for j in range(3)],
+        KVCacheGroupSpec(["target.ple"], ple),
+    ]
+    layout = dflash_shared_kv_layout(config, groups)
+    assert layout.attention_slots["draft.4"] == layout.attention_slots["full.4"]
+    assert layout.state_slots["gdn.0.9"] == layout.state_slots["gdn.2.9"]
+    assert "target.ple" not in layout.state_slots
+    assert layout.bytes_per_pool_block == 20 * target.page_size_bytes
+    groups[1] = KVCacheGroupSpec(["draft.0"], replace(draft, block_size=384))
+    assert dflash_shared_kv_layout(config, groups) is None

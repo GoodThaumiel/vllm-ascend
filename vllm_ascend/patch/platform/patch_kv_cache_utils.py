@@ -658,8 +658,6 @@ def _ascend_get_kv_cache_groups(
 ) -> list[KVCacheGroupSpec]:
     if any(is_glm5_next_cache_spec(spec) for spec in kv_cache_spec.values()):
         return get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
-    if dflash_groups := _get_dflash_bucket_kv_cache_groups(vllm_config, kv_cache_spec):
-        return dflash_groups
     # Keep the singleton short-conv bank out of the group-size calculation.
     # Otherwise one PLE layer forces all GDN and attention groups to size one.
     ple = {k: v for k, v in kv_cache_spec.items() if k.endswith(".ple") and isinstance(v, MambaSpec)}
@@ -668,8 +666,32 @@ def _ascend_get_kv_cache_groups(
         from vllm_ascend.device.device_config import is_310p
 
         if is_310p() and vllm_config.model_config.architecture in QWEN4_ARCHITECTURES:
-            groups = _orig_get_kv_cache_groups(vllm_config, {k: v for k, v in kv_cache_spec.items() if k not in ple})
+            from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+            # Qwen4 target and RedHatAI draft have identical page geometry.
+            # Keep the SWA and PLE banks separate from the GDN grouping heuristic.
+            sliding = {k: v for k, v in kv_cache_spec.items() if isinstance(v, SlidingWindowSpec)}
+            groups = _orig_get_kv_cache_groups(
+                vllm_config, {k: v for k, v in kv_cache_spec.items() if k not in ple and k not in sliding}
+            )
+            if sliding:
+                if len(set(sliding.values())) != 1:
+                    raise ValueError("Expected one homogeneous Qwen4 draft group")
+                draft = next(iter(sliding.values()))
+                full = next(g.kv_cache_spec for g in groups if isinstance(g.kv_cache_spec, AttentionSpec))
+                draft = replace(draft, block_size=full.block_size, page_size_padded=full.page_size_bytes)
+                if draft.real_page_size_bytes != full.real_page_size_bytes:
+                    raise ValueError("Qwen4 and DFlash2 must have equal KV bytes per token")
+                groups.append(
+                    KVCacheGroupSpec(
+                        layer_names=list(sliding),
+                        kv_cache_spec=draft,
+                        is_eagle_group=vllm_config.speculative_config.use_eagle_block_drop(),
+                    )
+                )
             return groups + [KVCacheGroupSpec(layer_names=[k], kv_cache_spec=v) for k, v in ple.items()]
+    if dflash_groups := _get_dflash_bucket_kv_cache_groups(vllm_config, kv_cache_spec):
+        return dflash_groups
     return _orig_get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 

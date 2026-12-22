@@ -167,3 +167,26 @@ Ascend310P3 单卡 TP1，CANN 9.2.1、torch 2.10.0、torch_npu 2.10.0.post7、vL
 - K3 只开 target 图时回放 125 次。双图捕获 B1/2/4 后一次运行报 207001，运行时加载参数失败，未确诊根因。改 B1/2 双图通过，target/draft 各 125 次，verify 399 层次，混批 24 层次，flush 21，最大宽度 4，受控偏移以 1/5/6 开始。
 - CPU Qwen4 30 项和 ReplaySSM 16 项通过，含 K1–7 接受后回滚与 2052、3799 边界。scratch 内容无契约，仅比较 live keys。未测 40 层 TP2、真实权重质量、吞吐、C64 显存和连续抢占。图外仍有 PLE 初始 lookup 和接受索引同步。
 - K7 B1/2 双图通过，target/draft 各 118 次，verify 378 层次，混批 24 层次，最大宽度 8，受控偏移 1/9/10。原探针原始 flush 标志合计 390，包含批内多行及可能的缓冲尾部，不能解释为实际 flush 轮数。
+
+## Qwen4 + RedHatAI DFlash2 + PC + FULL_DECODE_ONLY（基于 fbad69f29）
+
+适配 [RedHatAI 发布配置与权重头](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-speculator.dflash2/tree/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a)。真实目标取 0、3、28、35、39 层 PLE 之后、attention 之前的 hc_mix，每层 2048，按顺序拼成 10240 并投影至 2048。草稿 5 层，16 Q 头、2 KV 头、head_dim 256、FFN 6144、全层非因果滑窗 2048、selector rank 256 / top 16。这里的草稿数 K 与逻辑 KV 页长独立。用 greedy 和位置 1..K，保留原生 MTP 入口作为另一组。
+
+**环境与口径**　Ascend310P3 单卡 TP1，CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、vLLM / Ascend 0.30.0、同步 MRv1 LLM。四层 neusemi ModelSlim W8A8 随机目标，16 experts，GDN 缩至每卡 8/16 头；草稿用 81 个权重名和形状生成 BF16 随机张量，运行 FP16，保留 5 层与真实头数，词表缩到 4096，mask 4000，aux 改 0–3，fc 输入 8192。主机 PLE 同步缩小。目标 seed 42，草稿 seed 215。C4 上限，实际 C1/C2，MNBT 1024，最大长度 4200，128 个模拟块，历史 16、独立 ring 32。每组一个进程，验证时同步读回状态，未计时。
+
+| 实验 | K | align 页长 | 唯一 capture 批量 | 逻辑/物理宽度 | verify/compact variant | target/draft 回放 | flush 标志和 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| mgdf6 | 7 | 640 | 1 | 8/8 | 2/2 | 82/82 | 348 |
+| mgdf8 | 5 | 640 | 1 | 6/6 | 2/4 | 82/82 | 60 |
+| mgdf9 | 7 | 768 | 2 | 8/8 | 2/2 | 20/20 | 348 |
+| mgdf10 | 1 | 768 | 1 | 2/4 | 2/2 | 82/82 | 6 |
+| mgdf11 | 7 | 768 | 1 | 8/8 | 2/2 | 82/82 | 348 |
+
+- mgdf9 与 mgdf11 逐请求核对，切换 B1/B2 单档捕获后 14 条输出共 144 个 token 全部一致。mgdf10 与 mgdf11 跨 K 比较时 13/14 条相同，3070+40 的第 7 个输出发生首分叉，1631 和 166 交换前两名，logprob 间距分别为 0.00293 和 0.00122。保留记录，不据此判断真实模型精度。
+- CPU 对 256 维 NeoX RoPE 的 TP2 非连续 Q/K 输入逐元素对照，B1/2/4、K1–7，预先填表和动态位置两条路径均与分半公式一致。
+
+- 各组 verify tile64、compact tile32、7 核。统计已捕获 wrapper 的实际调用，selector 由 draft 图内执行。每组 330 层次状态检查，含 24 混批层次。flush 按行按层求和，mgdf6 未截断 buffer 尾部，不作为实际提交次数。每轮有 1600 warm、3600 两种同前缀后缀换序、冷启动与缓存重置、跨页 40 token 生成。640 页命中 1280/3200，768 页命中 1536/3072。上述各组前 8 token 的换序与冷热对比一致，混批切分变化均未发现首分叉。
+- 原 0.30 Qwen4 校验仅允许内置提案，单独放行指定 DFlash2。CANN 310P 原生 ApplyRotaryPosEmb 不接受 256，改为 NeoX 半宽配对。SWA 与 PLE 混入目标分组时显存预算不成立，改按目标先分组再追加 SWA 及独立 PLE。目标单独建组期间可能打印未找到 draft 的提示，最终核对日志中的 draft KV groups 和真实回放。
+- mgdf5/7 分别在 K7/K5 同时捕获 B2、B1 时遇到 207001。第二档加载运行时参数失败，K5 显示 H2DMemCopy 找不到 DMA 信息，设备仍有空余。单独捕获成功，尚未定位多档资源限制的根因。服务默认只捕获 B1。
+- meta4 用原始两份配置构造 TP2 EngineArgs 和模拟 LBNHC specs，通过 K1–7。每档分组 10/10/10/10/5/1，768 页预算上界 15728640 B/块/卡，含回收前的 GDN padding。分组单测验证不同页长回退和 PLE 隔离。不是实际 HBM 测量。CPU Qwen4 30 项、ReplaySSM 16 项、DFlash 25 项通过。启动参数拦截检查两条路径 K1–7 × eager/graph 共 28 组，已修正旧版 Bash 下空数组展开。
+- 未验收真实 40 层权重、TP2 通信、完整词表候选质量、概率采样、抢占、持续补入及吞吐。不能用随机张量的缓存自洽性推断真实接受率或与 AR 的数值等价性。

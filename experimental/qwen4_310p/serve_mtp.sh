@@ -22,7 +22,7 @@ fi
 
 C=${C:-4}
 MNBT=${MNBT:-1024}
-graph=(--enforce-eager)
+runtime=(--enforce-eager)
 if [[ ${EAGER:-0} == 0 ]]; then
     config=$(python3 - "$K" "$C" "$MNBT" "${CAPTURE_BATCHES:-1,2,4,8,16,32,48,64}" <<'PYGRAPH'
 import json,sys
@@ -33,7 +33,23 @@ if not sizes:
 print(json.dumps({"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":sizes}))
 PYGRAPH
 )
-    graph=(--compilation-config "$config")
+    runtime=(--compilation-config "$config")
+fi
+
+spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$K}"
+if [[ -n ${DFLASH2_MODEL:-} ]]; then
+    if [[ ! -f vllm_ascend/_310p/_operator_libs/libdflash_310p_torch.so &&
+          ! -f experimental/dflash_310p_ascendc/build/libdflash_310p_torch.so ]]; then
+        echo "Missing DFlash library. See experimental/qwen4_310p/DFLASH2.md" >&2
+        exit 1
+    fi
+    spec=$(python3 - "$DFLASH2_MODEL" "$K" <<'PYSPEC'
+import json,sys
+print(json.dumps(dict(method="dflash", model=sys.argv[1], num_speculative_tokens=int(sys.argv[2]),
+                      draft_tensor_parallel_size=2, draft_sample_method="greedy")))
+PYSPEC
+)
+    runtime+=(--hf-overrides '{"aux_hidden_state":"hc_mix"}')
 fi
 
 exec vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
@@ -41,9 +57,9 @@ exec vllm serve "$MODEL" --tokenizer "$TOKENIZER" \
     --tensor-parallel-size 2 --quantization ascend --dtype float16 \
     --language-model-only --mamba-cache-dtype float16 --mamba-ssm-cache-dtype float16 \
     --enable-prefix-caching --mamba-cache-mode align --block-size 768 \
-    "${graph[@]}" --no-async-scheduling \
+    "${runtime[@]}" --no-async-scheduling \
     --max-model-len 4200 --max-num-batched-tokens "$MNBT" --max-num-seqs "$C" \
     --gpu-memory-utilization "${UTIL:-0.90}" \
-    --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" \
+    --speculative-config "$spec" \
     --replayssm-buffer-len 16 \
     --additional-config '{"replayssm_sd":true,"prefill_gdn_flat_cat":true,"prefill_gdn_index_ops":true,"prefill_qkvz_pad_row":true,"prefill_attn_q_norm":true,"prefill_moe_route_metadata":true}'

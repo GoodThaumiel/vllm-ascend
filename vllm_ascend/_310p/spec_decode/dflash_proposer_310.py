@@ -77,8 +77,10 @@ class DFlashRotary310(nn.Module):
 
     def __init__(self, rope) -> None:
         super().__init__()
-        if rope.head_size != 128 or rope.rotary_dim != rope.head_size:
-            raise ValueError("310P DFlash currently requires full 128-wide RoPE")
+        if rope.head_size not in (128, 256) or rope.rotary_dim != rope.head_size:
+            raise ValueError("310P DFlash currently requires full 128/256-wide RoPE")
+        if rope.head_size == 256 and not rope.is_neox_style:
+            raise ValueError("310P width-256 draft RoPE requires NeoX layout")
         self.rope = rope
         self.query_tables = None
 
@@ -88,13 +90,22 @@ class DFlashRotary310(nn.Module):
             cos, sin = [torch.cat((part, part), dim=-1) for part in (cos, sin)]
         else:
             cos, sin = [part.repeat_interleave(2, dim=-1) for part in (cos, sin)]
-        return tuple(part.contiguous().view(1, positions.numel(), 1, 128) for part in (cos, sin))
+        return tuple(part.contiguous().view(1, positions.numel(), 1, self.rope.head_size) for part in (cos, sin))
 
     def forward(self, positions, query, key):
         cos, sin = self.query_tables if self.query_tables is not None else self.tables(positions, query.dtype)
+        if self.rope.head_size == 256:
+            # CANN 9.2.1 ApplyRotaryPosEmb on M200 rejects width 256.
+            # NeoX pairs channels i and i+128 across the two halves.
+            def rotate(x):
+                heads = x.view(1, positions.numel(), -1, 256)
+                left, right = heads.chunk(2, -1)
+                return (heads * cos + torch.cat((-right, left), dim=-1) * sin).view_as(x)
+
+            return rotate(query), rotate(key)
         query_rot, key_rot = torch_npu.npu_apply_rotary_pos_emb(
-            query.contiguous().view(1, positions.numel(), -1, 128),
-            key.contiguous().view(1, positions.numel(), -1, 128),
+            query.contiguous().view(1, positions.numel(), -1, self.rope.head_size),
+            key.contiguous().view(1, positions.numel(), -1, self.rope.head_size),
             cos,
             sin,
             rotary_mode="half" if self.rope.is_neox_style else "interleave",
@@ -111,6 +122,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
         parallel = vllm_config.parallel_config
         cache = vllm_config.cache_config
         mode = vllm_config.compilation_config.cudagraph_mode
+        from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+
+        qwen4 = vllm_config.model_config.architecture in QWEN4_ARCHITECTURES
         self.store_context_on_skip = dflash_prefix_align_enabled(spec, cache)
         if cache.enable_prefix_caching and not self.store_context_on_skip:
             raise ValueError("310P DFlash prefix caching requires --mamba-cache-mode align")
@@ -125,8 +139,8 @@ class AscendDFlashProposer310(AscendDflashProposer):
             not 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS
             or spec.draft_sample_method != "greedy"
             or spec.disable_padded_drafter_batch
-            or spec.draft_tensor_parallel_size != 2
-            or parallel.tensor_parallel_size != 2
+            or spec.draft_tensor_parallel_size != parallel.tensor_parallel_size
+            or (parallel.tensor_parallel_size != 2 and not qwen4)
             or parallel.pipeline_parallel_size != 1
             or parallel.data_parallel_size != 1
             or parallel.enable_expert_parallel
@@ -270,10 +284,17 @@ class AscendDFlashProposer310(AscendDflashProposer):
             )
             if library is None:
                 raise FileNotFoundError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
-        if self.device_handoff_enabled and self.use_cuda_graph and not operators_registered("dflash_310p", "mask_copy_"):
+        if (
+            self.device_handoff_enabled
+            and self.use_cuda_graph
+            and not operators_registered("dflash_310p", "mask_copy_")
+        ):
             raise RuntimeError("Rebuild the 310P DFlash operator bundle with the graph mask writer")
-        if self.fuse_sampled_prepare and self.use_cuda_graph and self.device_handoff_enabled and not operators_registered(
-            "dflash_310p", "prepare_sampled_"
+        if (
+            self.fuse_sampled_prepare
+            and self.use_cuda_graph
+            and self.device_handoff_enabled
+            and not operators_registered("dflash_310p", "prepare_sampled_")
         ):
             raise RuntimeError("Rebuild the 310P DFlash operator bundle with prepare_sampled_")
         if self.prepare_target_inputs and not operators_registered("dflash_310p", "prepare_target_"):
@@ -316,7 +337,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
                 for name, index in zip(self.model.get_draft_kv_cache_layer_names(), self._layer_group_indices)
             }
             rope_tables = tuple(
-                torch.empty((1, rows * self.query_width, 1, 128), dtype=self.dtype, device=self.device)
+                torch.empty(
+                    (1, rows * self.query_width, 1, self._rope.rope.head_size), dtype=self.dtype, device=self.device
+                )
                 for _ in range(2)
             )
             self._batch_buffers[rows] = caches, metadata_by_layer, rope_tables
@@ -754,7 +777,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
             tables = []
             for index, group in enumerate(self._groups):
                 first_pages = torch.arange(group.null_pages, group.null_pages + rows, dtype=torch.int32)
-                if group.page_count < group.null_pages + rows or group.page_size < self.query_width + int(self.device_handoff_enabled):
+                if group.page_count < group.null_pages + rows or group.page_size < self.query_width + int(
+                    self.device_handoff_enabled
+                ):
                     raise ValueError("310P DFlash graph dummy rows do not fit in allocated draft cache")
                 table = torch.zeros((rows, group.table_width), dtype=torch.int32)
                 table[:, 0] = first_pages

@@ -89,7 +89,19 @@ def write_shards(root, tensors):
     (root / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
 
 
-def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False, mnbt=1024, mtp=0):
+def run(
+    root,
+    config,
+    manifest,
+    w8a8,
+    graph=False,
+    modelslim=None,
+    prefix=False,
+    mnbt=1024,
+    mtp=0,
+    dflash2=None,
+    capture_batches=None,
+):
     text = config["text_config"]
     text.update(
         num_hidden_layers=4,
@@ -117,7 +129,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
     def tensors(model):
         generator = torch.Generator(device="cpu").manual_seed(42)
         for key, (dtype, shape) in sorted(manifest.items()):
-            if key.startswith("model.visual.") or (not mtp and key.startswith("mtp.")):
+            if key.startswith("model.visual.") or ((not mtp or dflash2) and key.startswith("mtp.")):
                 # One sentinel per ignored key tests language-only filtering.
                 if modelslim:
                     yield key, torch.zeros(1, device="cpu", dtype=torch.bfloat16)
@@ -162,6 +174,10 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
 
     def load(loader, model, model_config):
         if modelslim:
+            if dflash2 and hasattr(model, "model") and hasattr(model.model, "candidate_selector"):
+                original(loader, model, model_config)
+                print("DFlash2 weights loaded", flush=True)
+                return
             if mtp and hasattr(model, "model") and hasattr(model.model, "mtp_start_layer_idx"):
                 original(loader, model, model_config)
                 print("MTP weights loaded", flush=True)
@@ -230,7 +246,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
                 assert not status.cpu().any(), status
             checks["verify"] += 1
             checks["mixed"] += int(metadata.num_prefills > 0)
-            checks["flush"] += int(metadata.replayssm_sd_flush.cpu().sum())
+            checks["flush"] += int(metadata.replayssm_sd_flush[:rows].cpu().sum())
             checks["max_width"] = max(checks["max_width"], int(metadata.replayssm_sd_lengths.cpu().max()))
 
         def check_draft(layer, *args, **kwargs):
@@ -240,6 +256,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
         gdn_310.replayssm_sd_310p_decode = check_verify
         DraftQSA310.forward = check_draft
 
+    page_size = 768 if dflash2 else 640
     with patch.object(DefaultModelLoader, "load_weights", load):
         model = LLM(
             model=str(root),
@@ -249,7 +266,7 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             enforce_eager=not graph,
             compilation_config={
                 "cudagraph_mode": "FULL_DECODE_ONLY",
-                "cudagraph_capture_sizes": [i * (mtp + 1) for i in (1, 2)],
+                "cudagraph_capture_sizes": [i * (mtp + 1) for i in (capture_batches or ((1,) if dflash2 else (1, 2)))],
             }
             if graph
             else {},
@@ -257,9 +274,20 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
             enable_prefix_caching=prefix,
             mamba_cache_mode="align" if prefix else "none",
             async_scheduling=False,
-            speculative_config={"method": "mtp", "num_speculative_tokens": mtp} if mtp else None,
+            hf_overrides={"aux_hidden_state": "hc_mix"} if dflash2 else {},
+            speculative_config={
+                "method": "dflash",
+                "model": str(dflash2.resolve()),
+                "num_speculative_tokens": mtp,
+                "draft_tensor_parallel_size": 1,
+                "draft_sample_method": "greedy",
+            }
+            if dflash2
+            else {"method": "mtp", "num_speculative_tokens": mtp}
+            if mtp
+            else None,
             max_model_len=4200,
-            block_size=640 if mtp else None,
+            block_size=page_size if mtp else None,
             max_num_seqs=4,
             max_num_batched_tokens=mnbt,
             mamba_cache_dtype="float16",
@@ -311,14 +339,16 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
 
         ids = list(range(10, 3610))
         warm = ids[:1600]
+        shared = len(warm) // page_size * page_size
+        repeated = len(ids) // page_size * page_size
         other = ids[:1600] + list(reversed(ids[1600:]))
         assert generate([warm])[0].num_cached_tokens == 0
         hot = generate([ids, other])
-        assert all(req.num_cached_tokens == 1280 for req in hot)
+        assert all(req.num_cached_tokens == shared for req in hot)
         repeat = generate([other, ids])
         same = generate([ids, other])
         for req, ref in zip(same, reversed(repeat), strict=True):
-            assert req.num_cached_tokens == ref.num_cached_tokens == 3200
+            assert req.num_cached_tokens == ref.num_cached_tokens == repeated
             match(req, ref, "reordered cache hits")
 
         # Changing the prefill split also changes whether early decode steps
@@ -348,9 +378,19 @@ def run(root, config, manifest, w8a8, graph=False, modelslim=None, prefix=False,
         assert generate([warm])[0].num_cached_tokens == 0
         single_hit = generate([ids])[0]
         single_repeat = generate([ids])[0]
-        assert (single_hit.num_cached_tokens, single_repeat.num_cached_tokens) == (1280, 3200)
-        match(single_cold, single_hit, "single request, 0 vs 1280")
-        match(single_cold, single_repeat, "single request, 0 vs 3200")
+        assert (single_hit.num_cached_tokens, single_repeat.num_cached_tokens) == (shared, repeated)
+        match(single_cold, single_hit, f"single request, 0 vs {shared}")
+        match(single_cold, single_repeat, f"single request, 0 vs {repeated}")
+        if dflash2:
+            params.max_tokens = 40
+            result = generate([ids[: repeated - 2]])[0]
+            assert len(result.outputs[0].token_ids) == 40
+            assert checks["verify"] and checks["flush"] and checks["max_width"] == mtp + 1, checks
+            if graph:
+                assert checks["target_replays"] and checks["draft_replays"], checks
+            checks.pop("draft")  # The MTP-only DraftQSA hook is not used by DFlash2.
+            print(json.dumps({"dflash2": mtp, "status": "PASSED", **checks}), flush=True)
+            return
         if mtp:
             # Cross a page and at least two ring windows. Subsequent queries
             # must not reuse the generated suffix as part of a prompt hit.
@@ -445,10 +485,14 @@ if __name__ == "__main__":
         help="Simulate offline INT8 shards using the config directory's quant_model_description.json",
     )
     parser.add_argument("--mnbt", type=int, default=1024)
+    parser.add_argument("--dflash2", type=Path)
+    parser.add_argument("--capture-batches", type=int, nargs="+", choices=(1, 2, 4))
     parser.add_argument("--mtp", type=int, choices=range(1, 8), default=0)
     parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
+    if args.dflash2 and not args.mtp:
+        parser.error("--dflash2 also requires the speculative width via --mtp")
     if args.mtp and (not args.modelslim or not args.prefix):
         parser.error("--mtp requires --modelslim --prefix")
     with tempfile.TemporaryDirectory() as directory:
@@ -462,4 +506,6 @@ if __name__ == "__main__":
             args.prefix,
             args.mnbt,
             args.mtp,
+            args.dflash2,
+            args.capture_batches,
         )

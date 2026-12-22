@@ -118,14 +118,18 @@ class GatedResidual310(GatedResidual):
                 mixed = torch.ops.qwen4_310p.project_gate(*args, True)
             else:
                 mixed = torch.ops.qwen4_310p.project_gate(*args)
-            return x, mixed, injection[:n] if injection is not None else None
-        up = self.input_mix_weight_up(activated)
-        if normalized.size(0) != n:
-            normalized, up = normalized[:n], up[:n]
             if injection is not None:
                 injection = injection[:n]
-        width = 256 if x.size(0) == 1 else 512 if x.size(0) < 4 else 2048
-        mixed = torch.ops.qwen4_310p.gate_mix(normalized, up.contiguous(), width)
+        else:
+            up = self.input_mix_weight_up(activated)
+            if normalized.size(0) != n:
+                normalized, up = normalized[:n], up[:n]
+                if injection is not None:
+                    injection = injection[:n]
+            width = 256 if x.size(0) == 1 else 512 if x.size(0) < 4 else 2048
+            mixed = torch.ops.qwen4_310p.gate_mix(normalized, up.contiguous(), width)
+        if getattr(self, "capture_aux", False):
+            self.aux_hidden = mixed
         return x, mixed, injection
 
     def mix(self, hidden_states):

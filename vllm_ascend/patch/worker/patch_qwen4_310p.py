@@ -11,6 +11,35 @@ from vllm_ascend._310p.ops.qwen4_qsa import QSA310, DraftQSA310
 
 
 class Qwen4ExpForConditionalGeneration(model.Qwen4ExpForConditionalGeneration):
+    supports_eagle3 = True
+    has_own_lm_head = False
+    has_own_embed_tokens = False
+    _aux_layers = ()
+
+    def get_eagle3_default_aux_hidden_state_layers(self):
+        return (0, 3, 28, 35, 39)
+
+    def set_aux_hidden_state_layers(self, layers):
+        # 0.30 predates Qwen4 hc_mix. Expose this layer's post-HC,
+        # pre-attention input (including PLE), not the four residual streams.
+        blocks = self.language_model.model.layers
+        if not layers or list(layers) != sorted(set(layers)) or min(layers) < 0 or max(layers) >= len(blocks):
+            raise ValueError(f"Invalid Qwen4 hc_mix layer IDs: {layers}")
+        self._aux_layers = tuple(layers)
+        for i in layers:
+            blocks[i].attn_hyper_connection.capture_aux = True
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+        if not self._aux_layers:
+            return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+        mixers = [self.language_model.model.layers[i].attn_hyper_connection for i in self._aux_layers]
+        try:
+            hidden = super().forward(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+            return hidden, [m.aux_hidden for m in mixers]
+        finally:
+            for m in mixers:
+                m.aux_hidden = None
+
     def __init__(self, *, vllm_config, prefix="model"):
         # Do not change Qwen4Exp construction outside this release adapter.
         with (

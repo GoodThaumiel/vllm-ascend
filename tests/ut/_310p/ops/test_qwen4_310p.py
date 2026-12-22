@@ -140,6 +140,7 @@ class TestProjection(unittest.TestCase):
             use_combine=True,
             input_mix_weight_down_block_inject=lambda h: projection,
             input_mix_weight_up=up,
+            capture_aux=True,
         )
 
         def fused(h, low, w):
@@ -155,6 +156,7 @@ class TestProjection(unittest.TestCase):
             patch.dict(GatedResidual310._mix.__globals__, _can_fuse_up=lambda n, layer: True),
         ):
             result, mixed, injection = GatedResidual310._mix(hc, x, normalized)
+        self.assertIs(hc.aux_hidden, mixed)
         self.assertIs(result, x)
         self.assertEqual(mixed.shape, (3, 2048))
         self.assertEqual(injection.shape, (3, 4))
@@ -210,10 +212,13 @@ class TestProjection(unittest.TestCase):
             self.assertEqual(g.shape, h.shape)
             return h[:, :2048]
 
-        hc = SimpleNamespace(use_combine=True, input_mix_weight_down_block_inject=down, input_mix_weight_up=up)
+        hc = SimpleNamespace(
+            use_combine=True, input_mix_weight_down_block_inject=down, input_mix_weight_up=up, capture_aux=True
+        )
         ops = SimpleNamespace(hc_silu=lambda t: t[:, :256], gate_mix=gate)
         with patch.object(torch.ops, "qwen4_310p", ops):
             result, mixed, injection = GatedResidual310._mix(hc, x, norm)
+        self.assertIs(hc.aux_hidden, mixed)
         self.assertIs(result, x)
         self.assertEqual(mixed.shape, (3, 2048))
         self.assertEqual(injection.stride(), (272, 1))

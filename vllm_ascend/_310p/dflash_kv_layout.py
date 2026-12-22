@@ -11,6 +11,7 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
 from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
+from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
 
 
 def dflash_shared_kv_enabled(config) -> bool:
@@ -20,7 +21,13 @@ def dflash_shared_kv_enabled(config) -> bool:
         and spec.method == "dflash"
         and 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS
         and not config.use_v2_model_runner
-        and config.parallel_config.tensor_parallel_size == 2
+        and (
+            config.parallel_config.tensor_parallel_size == 2
+            or (
+                config.parallel_config.tensor_parallel_size == 1
+                and getattr(config.model_config, "architecture", None) in QWEN4_ARCHITECTURES
+            )
+        )
         and config.parallel_config.pipeline_parallel_size == 1
         and config.model_config.original_max_model_len != -1
         and (not config.cache_config.enable_prefix_caching or dflash_prefix_align_enabled(spec, config.cache_config))
@@ -50,6 +57,17 @@ class DFlashSharedKV:
 def dflash_shared_kv_layout(config, groups) -> DFlashSharedKV | None:
     if not dflash_shared_kv_enabled(config):
         return None
+    q4 = getattr(config.model_config, "architecture", None) in QWEN4_ARCHITECTURES
+    if q4:
+        groups = [
+            g
+            for g in groups
+            if not (
+                isinstance(g.kv_cache_spec, MambaSpec)
+                and g.layer_names
+                and all(n.endswith(".ple") for n in g.layer_names)
+            )
+        ]
     state_groups = [group for group in groups if isinstance(group.kv_cache_spec, MambaSpec)]
     attention_groups = [group for group in groups if _is_dense_attention(group.kv_cache_spec)]
     state_specs = {group.kv_cache_spec for group in state_groups}
@@ -73,9 +91,11 @@ def dflash_shared_kv_layout(config, groups) -> DFlashSharedKV | None:
         return None
     state_slots = {name: slot for group in state_groups for slot, name in enumerate(group.layer_names)}
     attention_slots = {name: slot for group in attention_groups for slot, name in enumerate(group.layer_names)}
-    physical_bytes = (max(state_slots.values()) + 1) * state_spec.real_page_size_bytes + (
-        max(attention_slots.values()) + 1
-    ) * next(iter(attention_pages))
+    # Qwen4 stores PLE and QSA banks in the reclaimed GDN padding.
+    state_bytes = state_spec.page_size_bytes if q4 else state_spec.real_page_size_bytes
+    physical_bytes = (max(state_slots.values()) + 1) * state_bytes + (max(attention_slots.values()) + 1) * next(
+        iter(attention_pages)
+    )
     return DFlashSharedKV(state_slots, attention_slots, physical_bytes)
 
 
