@@ -1903,7 +1903,10 @@ class NPUModelRunner310(NPUModelRunner):
                     k_shape = kv_cache_shape[1:]
                     v_shape = k_shape
                     dtype = kv_cache_spec.dtype
-                    for layer_name_inner in shared_names:
+                    # Packed descriptors may include both target and draft. Use
+                    # each layer's own head width when allocating shared NZ slots.
+                    names_to_allocate = (layer_name,) if shared is not None else shared_names
+                    for layer_name_inner in names_to_allocate:
                         if "attn" in layer_name_inner and "linear_attn" not in layer_name_inner:
                             slot = shared.attention_slots[layer_name_inner] if shared is not None else None
                             if slot is not None and slot in attention_slot_caches:

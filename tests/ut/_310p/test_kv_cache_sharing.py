@@ -241,6 +241,10 @@ def test_310p_dflash_worker_advertises_the_correct_number_of_blocks(monkeypatch,
     # The upstream planner always divides by the largest logical group.
     planner_bytes = worker_310p.NPUWorker310._scale_kv_cache_memory_for_multi_group(worker, 30720, mode=mode)
     assert planner_bytes == expected_blocks * 3072
+    # A narrow draft gets its own NZ bank. Auto only receives half the physical budget.
+    monkeypatch.setattr(worker_310p, "dflash_shared_kv_layout", lambda *_: SimpleNamespace(bytes_per_pool_block=7680))
+    limited = worker_310p.NPUWorker310._scale_kv_cache_memory_for_multi_group(worker, 30720, mode=mode)
+    assert limited == (8 if mode == "auto" else 4) * 3072
 
 
 def test_qwen4_dflash2_separate_ple_and_shared_nz_slots():
@@ -273,5 +277,11 @@ def test_qwen4_dflash2_separate_ple_and_shared_nz_slots():
     assert layout.state_slots["gdn.0.9"] == layout.state_slots["gdn.2.9"]
     assert "target.ple" not in layout.state_slots
     assert layout.bytes_per_pool_block == 20 * target.page_size_bytes
+    narrow = replace(draft, head_size=128, head_size_v=128, page_size_padded=target.page_size_bytes)
+    groups[1] = KVCacheGroupSpec(groups[1].layer_names, narrow)
+    layout = dflash_shared_kv_layout(config, groups)
+    assert len(set(layout.attention_slots.values())) == 15
+    assert layout.bytes_per_pool_block == 20 * target.page_size_bytes + 5 * narrow.real_page_size_bytes
+    assert layout.bytes_per_pool_block == 17694720
     groups[1] = KVCacheGroupSpec(["draft.0"], replace(draft, block_size=384))
     assert dflash_shared_kv_layout(config, groups) is None

@@ -668,7 +668,7 @@ def _ascend_get_kv_cache_groups(
         if is_310p() and vllm_config.model_config.architecture in QWEN4_ARCHITECTURES:
             from vllm.v1.kv_cache_interface import SlidingWindowSpec
 
-            # Qwen4 target and RedHatAI draft have identical page geometry.
+            # Keep the same logical token boundaries even for the narrower RadixArk/Inco KV.
             # Keep the SWA and PLE banks separate from the GDN grouping heuristic.
             sliding = {k: v for k, v in kv_cache_spec.items() if isinstance(v, SlidingWindowSpec)}
             groups = _orig_get_kv_cache_groups(
@@ -680,8 +680,8 @@ def _ascend_get_kv_cache_groups(
                 draft = next(iter(sliding.values()))
                 full = next(g.kv_cache_spec for g in groups if isinstance(g.kv_cache_spec, AttentionSpec))
                 draft = replace(draft, block_size=full.block_size, page_size_padded=full.page_size_bytes)
-                if draft.real_page_size_bytes != full.real_page_size_bytes:
-                    raise ValueError("Qwen4 and DFlash2 must have equal KV bytes per token")
+                if full.real_page_size_bytes not in (draft.real_page_size_bytes, 2 * draft.real_page_size_bytes):
+                    raise ValueError("Unsupported Qwen4 DFlash2 KV page geometry")
                 groups.append(
                     KVCacheGroupSpec(
                         layer_names=list(sliding),

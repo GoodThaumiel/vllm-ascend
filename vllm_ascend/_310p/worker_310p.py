@@ -61,6 +61,10 @@ class NPUWorker310(NPUWorker):
                     mode = "v24"
                 divisor = planner_bytes if mode == "v24" else layout.bytes_per_pool_block
                 num_blocks = available_memory // divisor
+                if mode == "v24":
+                    # Auto passes half the remaining budget. Separate narrow
+                    # draft banks can take the total above two planner pages.
+                    num_blocks = min(num_blocks, 2 * available_memory // layout.bytes_per_pool_block)
                 backing_bytes = num_blocks * layout.bytes_per_pool_block
                 logger.info(
                     "310P DFlash shared KV budget: physical_budget_bytes=%d physical_bytes_per_pool_block=%d "

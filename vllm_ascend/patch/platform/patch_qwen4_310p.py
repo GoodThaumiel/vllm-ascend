@@ -12,7 +12,7 @@ from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.engine.core import EngineCore
 
-from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES
+from vllm_ascend._310p.qwen4_config import QWEN4_ARCHITECTURES, qwen4_dflash2_taps
 
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
@@ -59,26 +59,9 @@ class Qwen4Moe310Config(Qwen4ExpForConditionalGenerationConfig):
                 raise ValueError("Qwen4 310P requires MTP or DFlash2 with 1–7 draft tokens")
             if spec.method == "dflash":
                 draft = spec.draft_model_config.hf_config
-                opts = getattr(draft, "dflash_config", {}) or {}
-                if (
-                    "DFlash2DraftModel" not in draft.architectures
-                    or draft.head_dim != 256
-                    or draft.hidden_size != 2048
-                    or draft.sliding_window != 2048
-                    or draft.num_hidden_layers != 5
-                    or draft.num_key_value_heads != 2
-                    or draft.num_attention_heads != 16
-                    or draft.vocab_size != model.hf_text_config.vocab_size
-                    or list(draft.layer_types) != ["sliding_attention"] * 5
-                    or (
-                        model.hf_text_config.num_hidden_layers == 40
-                        and tuple(draft.eagle_aux_hidden_state_layer_ids) != (0, 3, 28, 35, 39)
-                    )
-                    or opts.get("sample_from_anchor", False)
-                    or opts.get("causal", True)
-                    or spec.draft_sample_method != "greedy"
-                ):
-                    raise ValueError("Qwen4 310P requires the RedHatAI DFlash2 sliding drafter and greedy sampling")
+                if spec.draft_sample_method != "greedy":
+                    raise ValueError("Qwen4 310P requires greedy DFlash2 sampling")
+                draft.eagle_aux_hidden_state_layer_ids = list(qwen4_dflash2_taps(draft, model.hf_text_config))
                 # Text positions coincide across all rotary axes. Keep the full
                 # frequency table and use the existing packed 1-D query path.
                 params = dict(draft.rope_parameters)

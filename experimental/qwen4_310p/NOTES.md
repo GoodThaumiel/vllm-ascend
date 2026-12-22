@@ -215,3 +215,11 @@ ma06 起仅给本次临时容器设 memory 1800 MiB、memory-swap 4 GiB（含内
 ma04/06/07/08 用相同输入。原 14 条 warm、共享前缀、换序、重置、跨页用例外，增加 7 条 64 token 短输入，按 B4、B2、B1 触发实际回放。每轮共 21 条、200 个输出 token，verify 393 层次（含混批 24），K7/K5 flush 标志按层按行累计 474/81。三档 target 与 draft 各 89、27、7 次，共各 123 次。ma07/08 分档采样的主机可用内存分别为 596/581/566 MiB、601/592/573 MiB（按 B4→B2→B1），不代表通用阈值。
 
 K7 ma04/06/08 三组输出 ID 和缓存命中数一致，原 14 条的 144 个输出也与 ma01 相同，logprobs 未逐位一致。不同 K 的 ma07 与 ma06 有 20/21 条输出相同，3070+40 在索引 6 首分叉，1631 和 166 互换，前两名 logprob 差约 0.00293/0.00122。不据此断定数值等价。CPU 30+16+25 项通过，启动参数构造 K1–7 × 4 种档位 × eager/graph 通过。真实 40 层 TP2 的主机内存余量、双 rank 回放、完整词表和吞吐仍未验证。
+
+## Qwen4 DFlash2 · RadixArk / Inco 与 Red Hat
+
+基于 3e5f2fca6 的本次 Python 改动。核对 [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8)、[incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/tree/c5a9152602aa9af9165e518f1df3aa09688217fe)、[RedHatAI](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-speculator.dflash2/tree/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a) 的配置和 safetensors 文件头。前两份配置逐字节相同，81 个 BF16 张量的名称与形状一致，发布文件摘要不同。与 Red Hat 同名的 81 个张量中，每层 Q/K/V/O 投影与 Q/K norm 共 30 个形状不同。详见 [DFlash2 服务说明](DFLASH2.md)。
+
+- 原始目标和草稿配置，仅 TP2 元数据。RadixArk/Inco 用 C64、MNBT 8192、13 档，Red Hat 用 C4、MNBT 1024、三档。K1–7 都得到 768 token 逻辑页、分组 10/10/10/10/5/1。128 维分配独立 NZ 槽后每卡每池块 17694720 字节，256 维共享为 15728640 字节。自动预算限制实际物理字节数。第一次测试用未定容的 MambaSpec.block_size=-1 校验逻辑页，导致 layout 为空。改为比较 attention 组的逻辑页，align 模式保留原有 GDN 约束。CPU 31+16+25 项通过，含取层冲突、错误 mask、错一层与因果方向拒绝。容器 KV 单测 14 项通过。
+- 实机为单卡 310P3、CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、vLLM/Ascend 0.30.0。smoke_engine.py，TP1、neusemi 风格四层随机 ModelSlim 目标、CPU PLE、五层 BF16 随机草稿转 FP16、词表 4096、FC 输入 8192、K7 greedy、ReplaySSM SD、PC align、C4、MNBT 1024、FULL_DECODE_ONLY。早期 inco01 试用了包含最终混合输出的四层取法，不对应发布配置，舍弃。正式代理统一取输入 0/1/2/3，平铺配置用输出 -1/0/1/2 转换。真实 40 层取 20/24/28/32/36 的检查只在配置层完成。
+- radix02 和 redhat03 两组均通过。草稿 kernel 页分别为 128、64 token，2048 滑窗 causal 分别为 true、false。每组 21 请求共 200 输出 token，覆盖 1600 预热、3600 前缀命中与重置、请求换序和 3070+40 跨页。每组 verify 按层计 393 次，含混批 24 次，flush 按行按层累计 474 个标志。target 和 draft 分别回放 123 次，B1/2/4 各 89/27/7 次。两组内前缀切分对照均无首分叉。此为隔离小内存容器上的功能测试。未验证真实 35B TP2、C64 全档捕获、接受率、容量或吞吐。

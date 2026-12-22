@@ -36,6 +36,51 @@ def batch(ids, tokens, past):
     )
 
 
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[4] / "vllm_ascend/_310p"), *sys.path]):
+    from qwen4_config import qwen4_dflash2_taps
+
+
+class TestDFlash2(unittest.TestCase):
+    def test_qwen4_release_taps(self):
+        target = SimpleNamespace(num_hidden_layers=40, vocab_size=248320)
+        draft = SimpleNamespace(
+            architectures=["DFlash2DraftModel"],
+            hidden_size=2048,
+            intermediate_size=6144,
+            sliding_window=2048,
+            num_hidden_layers=5,
+            num_key_value_heads=2,
+            num_attention_heads=16,
+            layer_types=["sliding_attention"] * 5,
+            head_dim=128,
+            is_causal=True,
+            vocab_size=target.vocab_size,
+            dflash_config=dict(
+                selector_top_k=16,
+                selector_rank=256,
+                conv_kernel_size=2,
+                conv_group_size=16,
+                target_layer_ids=[19, 23, 27, 31, 35],
+                mask_token_id=248077,
+            ),
+        )
+        self.assertEqual(qwen4_dflash2_taps(draft, target), (20, 24, 28, 32, 36))
+        for override in ({"mask_token_id": 248044}, {"target_layer_ids": [19, 23, 27, 31, 39]}):
+            invalid = SimpleNamespace(**{**vars(draft), "dflash_config": dict(draft.dflash_config, **override)})
+            with self.assertRaises(ValueError):
+                qwen4_dflash2_taps(invalid, target)
+        draft.is_causal = False
+        with self.assertRaises(ValueError):
+            qwen4_dflash2_taps(draft, target)
+        draft.is_causal = None
+        draft.head_dim = 256
+        draft.eagle_aux_hidden_state_layer_ids = [0, 3, 28, 35, 39]
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            qwen4_dflash2_taps(draft, target)
+        draft.dflash_config.update(causal=False, mask_token_id=248044, target_layer_ids=[-1, 2, 27, 34, 38])
+        self.assertEqual(qwen4_dflash2_taps(draft, target), (0, 3, 28, 35, 39))
+
+
 class TestGraph(unittest.TestCase):
     def test_sparse_layout(self):
         rows = [Row(0, 1, 2050, 3), Row(1, 2, 3799, 2), Row(2, 5, 0, 1), Row(5, 9, 2050, 0)]

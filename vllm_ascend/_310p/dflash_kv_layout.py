@@ -76,7 +76,8 @@ def dflash_shared_kv_layout(config, groups) -> DFlashSharedKV | None:
         not all(group.layer_names and not group.host_resident for group in groups)
         or len(state_groups) + len(attention_groups) != len(groups)
         or len(state_specs) != 1
-        or len(attention_pages) != 1
+        or not attention_pages
+        or (len(attention_pages) != 1 and not q4)
         or any(group.kv_cache_spec.block_size % 128 for group in attention_groups)
     ):
         return None
@@ -90,12 +91,21 @@ def dflash_shared_kv_layout(config, groups) -> DFlashSharedKV | None:
     ):
         return None
     state_slots = {name: slot for group in state_groups for slot, name in enumerate(group.layer_names)}
-    attention_slots = {name: slot for group in attention_groups for slot, name in enumerate(group.layer_names)}
+    # Equal logical PC pages can have unequal physical NZ strides. A
+    # RadixArk/Inco page is half a target page. Aliasing it by block ID would
+    # overwrite another request. Share only across identical byte spans.
+    if q4 and len({g.kv_cache_spec.block_size for g in attention_groups}) != 1:
+        return None
+    attention_slots = {}
+    slot_bytes = {}
+    for group in attention_groups:
+        size = group.kv_cache_spec.real_page_size_bytes
+        for index, name in enumerate(group.layer_names):
+            key = (size, index)
+            attention_slots[name] = slot_bytes.setdefault(key, len(slot_bytes))
     # Qwen4 stores PLE and QSA banks in the reclaimed GDN padding.
     state_bytes = state_spec.page_size_bytes if q4 else state_spec.real_page_size_bytes
-    physical_bytes = (max(state_slots.values()) + 1) * state_bytes + (max(attention_slots.values()) + 1) * next(
-        iter(attention_pages)
-    )
+    physical_bytes = (max(state_slots.values()) + 1) * state_bytes + sum(size for size, _ in slot_bytes)
     return DFlashSharedKV(state_slots, attention_slots, physical_bytes)
 
 

@@ -1,6 +1,19 @@
 # Qwen4 310P3 · DFlash2 双图服务
 
-目标为 neusemi/Qwen4-35B-A3B-w8a8，草稿为 [RedHatAI/Qwen4-35B-A3B-speculator.dflash2](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-speculator.dflash2/tree/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a)。`method=dflash` 根据草稿配置加载 DFlash2，代替原生 MTP。目标仍使用 CPU PLE、ReplaySSM SD 和整页前缀缓存。只支持纯文本、同步 MRv1 和 greedy 草稿，首测请求用 temperature 0。未验证模型卡中的概率采样。
+目标为 neusemi/Qwen4-35B-A3B-w8a8，草稿可选下表中的任一原始目录。`method=dflash` 根据草稿配置加载 DFlash2，代替原生 MTP。目标仍使用 CPU PLE、ReplaySSM SD 和整页前缀缓存。只支持纯文本、同步 MRv1 和 greedy 草稿，首测请求用 temperature 0。未验证模型卡中的概率采样。
+
+## 选择草稿
+
+[RadixArk 配置](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/config.json)与 [Inco 配置](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/blob/c5a9152602aa9af9165e518f1df3aa09688217fe/config.json)相同。Inco 在 RadixArk 上追加了长上下文微调。[Red Hat](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-speculator.dflash2/tree/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a) 使用 Speculators 单独训练。三者都声明 DFlash2DraftModel，均有 5 层、16 个 Q 头、2 个 KV 头、2048 滑窗和 8 个位置。只替换 DRAFT 目录，不要在不同仓库之间拷贝配置文件。
+
+| 草稿 | head_dim | causal | mask token | MRv1 hc_mix 输入层 | TP2 每卡草稿 KV 字节/token，5 层 |
+|---|---:|---|---:|---|---:|
+| RadixArk / incoai | 128 | true | 248077 | 20,24,28,32,36 | 2560 |
+| RedHatAI | 256 | false | 248044 | 0,3,28,35,39 | 5120 |
+
+RadixArk 和 Inco 配置中的 target_layer_ids 是输出层 19,23,27,31,35。框架换算为下一层的输入，保留目标的 hc_mix 路径。Red Hat 的 aux_hidden_state_layer_ids 已用输入编号。逻辑页均为 768 token。128 维草稿与目标的物理页步长不同，分开分配 NZ 缓存，避免不同请求互相覆盖。当前 TP2 布局下，按物理预算计算，每卡每池块为 16.875 MiB，Red Hat 等宽共享为 15 MiB。不能根据单 token KV 大小推断并发。
+
+要区分 RadixArk 和 Inco，可执行 `sha256sum "$DRAFT/model.safetensors"`。上述版本发布的单文件 SHA-256 前 16 位分别为 `50dd263ecee4e8e8` 和 `9b707b7f542bedc1`，Red Hat 为 `e7859f22930c500b`。重新分片或另存会改变文件摘要，服务不会根据摘要选择路径。
 
 ## 服务准备
 
@@ -29,7 +42,7 @@ K=7 C=4 MNBT=1024 CAPTURE_BATCHES=1,2,4 bash experimental/qwen4_310p/serve_dflas
   2>&1 | tee /tmp/q4-dflash2-k7.log
 ```
 
-在第二个终端发一条请求。先确认两张卡都完成了三档捕获，再检查 target、draft 和 selector 首次回放日志。单请求只能验证 B1 回放。K7、B1 对应 8 个位置，selector 取 7 行，每行 16 候选。KV 组应为 2048 滑窗、causal=False。检查 `310P Qwen4 prefix group`、`310P ReplaySSM SD dispatch`、候选接受长度和 HBM，确认每个 rank 均有草稿。
+在第二个终端发一条请求。先确认两张卡都完成了三档捕获，再检查 target、draft 和 selector 首次回放日志。单请求只能验证 B1 回放。K7、B1 对应 8 个位置，selector 取 7 行，每行 16 候选。KV 组应为 2048 滑窗，按上表核对 causal。检查 `310P Qwen4 prefix group`、`310P ReplaySSM SD dispatch`、候选接受长度和 HBM，确认每个 rank 均有草稿。
 
 ```bash
 curl -fsS http://127.0.0.1:18083/health
@@ -45,6 +58,16 @@ grep -E 'Qwen4 capture rank=|graph ready component=|graph replay component=|draf
 - 重启后单发共用的 1600 个 token 并等它结束，再送入两条约 3600 输入、400 输出的请求。共享开头必须为相同的 token ID，768 页预计复用 1536 个。交换后缀和请求顺序，核查一次冷启动与命中后的输出、命中量和首分叉 logprobs。检查跨 2052 稀疏边界、3072/3840 页界和反复补入。
 - 通过后再试 K=5 与 K=7。按实际常驻并发选捕获档位，例如 C=64 MNBT=8192 CAPTURE_BATCHES=64。192 请求吞吐比较需固定输入、KV 预算、预热和采样，记录实际回放批量、峰值 running/waiting、抢占、TTFT、TPOT、接受长度与总秒数。未命中档位的结果不能算入纯图吞吐。
 - 不设置额外的 dflash_target_handoff 或旧插件。DFlash2 已启用其草稿侧设备准备，CPU PLE 查表、目标侧调度及拒绝采样仍有图外工作。真实 35B TP2 的显存、正确性和性能留待服务验证。
+
+### RadixArk 或 Inco，TP2、K7、C64、MNBT 8192
+
+沿用上面的 MODEL、TOKENIZER 和设备设置。若使用 Inco，改成它的本地目录即可。沿用默认同步调度，13 档仅对完整 decode 生效，捕获的 token 数为批量乘 8。
+
+```bash
+export DRAFT=/data/models/Qwen4-35B-A3B-Dflash2
+K=7 C=64 MNBT=8192 CAPTURE_BATCHES=1,2,4,8,16,24,32,40,48,52,56,60,64 \
+  bash experimental/qwen4_310p/serve_dflash2.sh 2>&1 | tee /tmp/q4-radix-k7-c64.log
+```
 
 ## 多档启动遇到 207001
 
