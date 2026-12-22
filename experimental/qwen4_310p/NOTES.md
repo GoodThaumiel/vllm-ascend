@@ -190,3 +190,28 @@ Ascend310P3 单卡 TP1，CANN 9.2.1、torch 2.10.0、torch_npu 2.10.0.post7、vL
 - mgdf5/7 分别在 K7/K5 同时捕获 B2、B1 时遇到 207001。第二档加载运行时参数失败，K5 显示 H2DMemCopy 找不到 DMA 信息，设备仍有空余。单独捕获成功，尚未定位多档资源限制的根因。服务默认只捕获 B1。
 - meta4 用原始两份配置构造 TP2 EngineArgs 和模拟 LBNHC specs，通过 K1–7。每档分组 10/10/10/10/5/1，768 页预算上界 15728640 B/块/卡，含回收前的 GDN padding。分组单测验证不同页长回退和 PLE 隔离。不是实际 HBM 测量。CPU Qwen4 30 项、ReplaySSM 16 项、DFlash 25 项通过。启动参数拦截检查两条路径 K1–7 × eager/graph 共 28 组，已修正旧版 Bash 下空数组展开。
 - 未验收真实 40 层权重、TP2 通信、完整词表候选质量、概率采样、抢占、持续补入及吞吐。不能用随机张量的缓存自洽性推断真实接受率或与 AR 的数值等价性。
+
+## Qwen4 DFlash2 多档捕获
+
+基于 f71568829。沿用上一节的 Ascend310P3、CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、vLLM / Ascend 0.30.0。TP1 四层 W8A8 随机目标、五层 FP16 DFlash2、CPU PLE 缩表，非 MTP。PC align 768、MNBT 1024、C4、最大长度 4200、128 块、同步 MRv1 FULL_DECODE_ONLY。ReplaySSM history 16 / ring 32，verify v2 tile64，compact K7 v2 / K5 v4 tile32，7 核。K7、K5 宽度分别为 8、6。每组独立进程，串行。每个批量对应一张 target 图和一张 draft 图。
+
+| 组 | K | B | 变量 | 结果 |
+|---|---:|---|---|---|
+| ma01 | 7 | 1/2 | 基线，Runtime INFO | 两侧各 102 次，verify 330 层次，混批 24，flush 标志和 348 |
+| ma02 | 7 | 1/2/4 | 基线，后续均 Runtime WARNING | B4 完成，B2 捕获报 207001，外层显示 Mul |
+| ma03 | 7 | 1/2/4 | 每档前同步、清空未用 host cache、GC、malloc_trim | B1 失败，外层显示 MatmulWeightNz |
+| ma04 | 7 | 1/2/4 | 全程 TASK_QUEUE_ENABLE=0，采集内存映射 | 通过，不能单凭一次成功归因于队列 |
+| ma05 | 7 | 1/2/4 | 仅捕获期切换队列 1→0，结束恢复 | B1 失败，不采用 |
+| ma06 | 7 | 1/2/4 | 默认队列，隔离测试容器内存 | 通过 |
+| ma07 | 5 | 1/2/4 | 同 ma06，增加捕获前分档日志 | 通过 |
+| ma08 | 7 | 1/2/4 | 同 ma07，重启独立进程复测 K7 | 通过 |
+
+ma02/03/05 首个 Runtime 错误均为主机 HostMemAlloc 6356992 字节失败，drvRetCode=6，随后 H2DMemCopy 查不到 DMA 信息、加载参数失败。以 ma02 为例，两个错误相隔 30 µs。根据 [CANN 9.2.1 驱动错误码](https://gitcode.com/cann/runtime/blob/v9.2.1/pkg_inc/driver/ascend_hal_error.h#L40) 和 [H2DCopyMgr](https://gitcode.com/cann/runtime/blob/v9.2.1/src/runtime/core/src/pool/h2d_copy_mgr.cc#L339)，HBM 申请成功但主机申请失败时可以返回设备指针而不注册 DMA 映射，后续第 242 行返回分配错误。207001 本身不唯一指向主机。之前 mgdf5/7 缺首条分配日志，无法逐次确认。
+
+Qwen3.6 与 Qwen4 共用精确 descriptor、ACLGraphWrapper 和 DFlash 草稿捕获入口。Qwen4 多出 HC、PLE、QSA 和 256 维 RoPE 等差异计算，双图任务量与主机驻留集合不相同。未做同机等规模 Qwen3.6 资源对照，无法把主机内存差额归给其中某个模块。
+
+ma06 起仅给本次临时容器设 memory 1800 MiB、memory-swap 4 GiB（含内存），利用已存在的交换空间让测试进程更早回收页面，给驱动留物理内存。主机总 RAM 约 3.3 GiB。ma02 错误当秒 MemFree 约 69–82 MiB，ma06 捕获期间样本约 308–334 MiB。无全局调参，没有关闭异步任务队列或重试失败的图。低内存隔离仅用于功能复验，不适用于真实权重的 CPU PLE，不评估性能。
+
+ma04/06/07/08 用相同输入。原 14 条 warm、共享前缀、换序、重置、跨页用例外，增加 7 条 64 token 短输入，按 B4、B2、B1 触发实际回放。每轮共 21 条、200 个输出 token，verify 393 层次（含混批 24），K7/K5 flush 标志按层按行累计 474/81。三档 target 与 draft 各 89、27、7 次，共各 123 次。ma07/08 分档采样的主机可用内存分别为 596/581/566 MiB、601/592/573 MiB（按 B4→B2→B1），不代表通用阈值。
+
+K7 ma04/06/08 三组输出 ID 和缓存命中数一致，原 14 条的 144 个输出也与 ma01 相同，logprobs 未逐位一致。不同 K 的 ma07 与 ma06 有 20/21 条输出相同，3070+40 在索引 6 首分叉，1631 和 166 互换，前两名 logprob 差约 0.00293/0.00122。不据此断定数值等价。CPU 30+16+25 项通过，启动参数构造 K1–7 × 4 种档位 × eager/graph 通过。真实 40 层 TP2 的主机内存余量、双 rank 回放、完整词表和吞吐仍未验证。

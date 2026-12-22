@@ -1475,6 +1475,21 @@ class NPUModelRunner310(NPUModelRunner):
             and self.speculative_config is not None
             and not self.vllm_config.model_config.use_mla
         )
+        q4_capture = is_graph_capturing and is_spec_graph_capture and self._q4_slots is not None
+        if q4_capture:
+            import psutil
+
+            # Sample before entering either graph. Querying the device after
+            # an aborted capture can mask the original error with EE1016.
+            host = psutil.virtual_memory()
+            logger.info(
+                "310P Qwen4 capture rank=%d method=%s tokens=%d host_free_mib=%d host_available_mib=%d",
+                get_tensor_model_parallel_rank(),
+                self.speculative_config.method,
+                num_tokens,
+                host.free >> 20,
+                host.available >> 20,
+            )
         with temporary_context:
             self._q4_dummy = True
             self._q4_uniform_dummy = uniform_decode and not is_profile and not self.model_config.enforce_eager
@@ -1496,6 +1511,16 @@ class NPUModelRunner310(NPUModelRunner):
                     profile_seq_lens=profile_seq_lens,
                     skip_gdn_state_update=skip_gdn_state_update,
                 )
+            except RuntimeError as exc:
+                if q4_capture and "207001" in str(exc):
+                    logger.error(
+                        "310P Qwen4 capture failed (207001) at tokens=%d. Check the first Runtime plog error. "
+                        "HostMemAlloc drvRetCode=6 followed by H2DMemCopy DMA lookup failure indicates "
+                        "host allocation pressure, even with free HBM. Reserve host RAM for driver buffers "
+                        "and restart the worker. For DevMemAlloc failures check the HBM budget instead.",
+                        num_tokens,
+                    )
+                raise
             finally:
                 self._spec_dummy_capture = False
                 self._q4_dummy = False

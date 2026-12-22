@@ -25,23 +25,38 @@ export TOKENIZER=/data/models/Qwen4-35B-A3B-tokenizer/tokenizer-compat
 export DRAFT=/data/models/Qwen4-35B-A3B-speculator.dflash2
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 set -o pipefail
-K=7 C=4 MNBT=1024 CAPTURE_BATCHES=1 bash experimental/qwen4_310p/serve_dflash2.sh \
+K=7 C=4 MNBT=1024 CAPTURE_BATCHES=1,2,4 bash experimental/qwen4_310p/serve_dflash2.sh \
   2>&1 | tee /tmp/q4-dflash2-k7.log
 ```
 
-在第二个终端发一条请求。检查两张卡上的 target、draft 和 selector 首次回放日志。K7、B1 对应 8 个位置，selector 取 7 行，每行 16 候选。KV 组应为 2048 滑窗、causal=False。检查 `310P Qwen4 prefix group`、`310P ReplaySSM SD dispatch`、候选接受长度和 HBM，确认每个 rank 均有草稿。
+在第二个终端发一条请求。先确认两张卡都完成了三档捕获，再检查 target、draft 和 selector 首次回放日志。单请求只能验证 B1 回放。K7、B1 对应 8 个位置，selector 取 7 行，每行 16 候选。KV 组应为 2048 滑窗、causal=False。检查 `310P Qwen4 prefix group`、`310P ReplaySSM SD dispatch`、候选接受长度和 HBM，确认每个 rank 均有草稿。
 
 ```bash
 curl -fsS http://127.0.0.1:18083/health
 curl -fsS http://127.0.0.1:18083/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"q4","prompt":"请解释什么是前缀缓存。","temperature":0,"max_tokens":128}'
-grep -E 'graph replay component=|draft KV groups|Qwen4 prefix group|ReplaySSM SD dispatch|acceptance' /tmp/q4-dflash2-k7.log
+grep -E 'Qwen4 capture rank=|graph ready component=|graph replay component=|draft KV groups|Qwen4 prefix group|ReplaySSM SD dispatch|acceptance' /tmp/q4-dflash2-k7.log
 ```
 
 ## 如何放量
 
-- CAPTURE_BATCHES 是请求数。首轮只捕获 B1，C4 是调度上限。只对命中档位且每行完整 K+1 的纯 decode 回放，混批和 prefill 仍走 eager。C4 稳态单独用 CAPTURE_BATCHES=4，允许多档时用 1,2,4。单卡缩小模型曾在第二档 capture 报 207001，尚未验证多档驻留。若复现，记录首个 Runtime 错误和 capture 档位，退回单档。EAGER=1 可作无图对照。
+- CAPTURE_BATCHES 是请求数。默认捕获 B1、B2、B4，C4 是调度上限。K7 对应 8、16、32 个位置，K5 对应 6、12、24 个位置。只对命中档位且每行完整 K+1 的纯 decode 回放，B3、混批和 prefill 仍走 eager。按 1、2、4、1 并发各发一组足够长的请求，按实际调度批量核对双 rank 的回放。CAPTURE_BATCHES=1 可回到旧默认，EAGER=1 可作无图对照。
 - 重启后单发共用的 1600 个 token 并等它结束，再送入两条约 3600 输入、400 输出的请求。共享开头必须为相同的 token ID，768 页预计复用 1536 个。交换后缀和请求顺序，核查一次冷启动与命中后的输出、命中量和首分叉 logprobs。检查跨 2052 稀疏边界、3072/3840 页界和反复补入。
 - 通过后再试 K=5 与 K=7。按实际常驻并发选捕获档位，例如 C=64 MNBT=8192 CAPTURE_BATCHES=64。192 请求吞吐比较需固定输入、KV 预算、预热和采样，记录实际回放批量、峰值 running/waiting、抢占、TTFT、TPOT、接受长度与总秒数。未命中档位的结果不能算入纯图吞吐。
 - 不设置额外的 dflash_target_handoff 或旧插件。DFlash2 已启用其草稿侧设备准备，CPU PLE 查表、目标侧调度及拒绝采样仍有图外工作。真实 35B TP2 的显存、正确性和性能留待服务验证。
+
+## 多档启动遇到 207001
+
+先看对应 rank 的第一条 Runtime plog。启动日志中的 `host_free_mib` 和 `host_available_mib` 是该档捕获前的主机快照，容器限额需另外检查。正常回放不采样。可在服务所在容器里查：
+
+```bash
+grep -E 'Qwen4 capture rank=|graph ready component=|207001' /tmp/q4-dflash2-k7.log
+grep -E 'MemFree|MemAvailable|SwapFree' /proc/meminfo
+grep -rhE 'HostMemAlloc|DevMemAlloc|Failed to find DMA info|[Ll]oad args' \
+    "${ASCEND_PROCESS_LOG_PATH:-$HOME/ascend/log}/debug/plog" | tail -30
+```
+
+- 若先出现 `HostMemAlloc ... drvRetCode=6`，随后出现 `H2DMemCopy ... Failed to find DMA info`，优先给 CPU PLE、两个 worker 和驱动留出物理内存。检查宿主机其他占用及容器内存上限，释放本任务无用的主机占用后重启服务。只减少 KV 显存预算无法保证释放主机内存。不要在失败的捕获上下文中继续执行。
+- 若先报 `DevMemAlloc`，需要检查卡上 HBM、KV 预算和图池。仅凭 207001 或最后报错的算子名无法区分两种情况。
+- 四层代理在小内存机器上通过隔离容器驻留内存并利用已有 swap 复现了三档回放，详见[实验记录](NOTES.md#qwen4-dflash2-多档捕获)。真实 TP2 服务应配足物理内存，不能沿用代理的限额或依赖换页维持性能。

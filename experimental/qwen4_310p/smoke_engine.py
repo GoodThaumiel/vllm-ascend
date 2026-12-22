@@ -209,7 +209,7 @@ def run(
 
         replay = ACLGraphWrapper.__call__
         captured = {}
-        checks.update(target_replays=0, draft_replays=0)
+        checks.update(target_replays=0, draft_replays=0, target_by_tokens={}, draft_by_tokens={})
 
         def count_replay(wrapper, *args, **kwargs):
             ctx = get_forward_context()
@@ -220,10 +220,14 @@ def run(
             if ready:
                 if getattr(ctx, "qwen4_decode", None) is not None and not ctx.qwen4_step.dummy:
                     checks["target_replays"] += 1
+                    counts = checks["target_by_tokens"]
+                    counts[desc.num_tokens] = counts.get(desc.num_tokens, 0) + 1
                     for layer, meta in captured[desc]:
                         check_status(layer, meta)
                 elif getattr(wrapper.runnable, "__name__", None) == "_run_merged_draft":
                     checks["draft_replays"] += 1
+                    counts = checks["draft_by_tokens"]
+                    counts[desc.num_tokens] = counts.get(desc.num_tokens, 0) + 1
             return result
 
         ACLGraphWrapper.__call__ = count_replay
@@ -382,6 +386,18 @@ def run(
         match(single_cold, single_hit, f"single request, 0 vs {shared}")
         match(single_cold, single_repeat, f"single request, 0 vs {repeated}")
         if dflash2:
+            if graph and capture_batches:
+                # A successful capture alone does not demonstrate replay at B4.
+                # Use different prompts that fit in one prefill batch, then
+                # revisit B1 to check that the smaller graph still works.
+                for batch in sorted(set(capture_batches), reverse=True):
+                    slots = batch * (mtp + 1)
+                    prompts = [list(range(10 + i, 74 + i)) for i in range(batch)]
+                    counts = [checks["target_by_tokens"], checks["draft_by_tokens"]]
+                    before = [c.get(slots, 0) for c in counts]
+                    requests = generate(prompts)
+                    assert all(len(req.outputs[0].token_ids) == 8 for req in requests)
+                    assert all(c.get(slots, 0) > n for c, n in zip(counts, before, strict=True)), checks
             params.max_tokens = 40
             result = generate([ids[: repeated - 2]])[0]
             assert len(result.outputs[0].token_ids) == 40
