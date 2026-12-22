@@ -17,7 +17,9 @@ RadixArk 和 Inco 配置中的 target_layer_ids 是输出层 19,23,27,31,35。�
 
 ## 服务准备
 
-沿用[原生 MTP 的容器更新和 ReplaySSM 构建](MTP.md#在已经跑通-ar-的容器里)及[neusemi 分词器](MODELSLIM.md)。本轮没有改 C++ ABI。如已装好 310P DFlash 算子包，跳过下方构建。缺库时在仓库根目录执行。
+沿用[原生 MTP 的容器更新和 ReplaySSM 构建](MTP.md#在已经跑通-ar-的容器里)及[neusemi 分词器](MODELSLIM.md)。已有的 DFlash 库包含 `mask_copy_` 和 `prepare_sampled_` 时可复用。缺库或启动报缺少注册项时，在仓库根目录执行下方构建。
+
+服务按每个绑定库分别查找，依次使用 `experimental/<算子工程>/build/`、`experimental/<算子工程>/build-c921/` 和 `vllm_ascend/_310p/_operator_libs/`，不比较时间戳，不搜索备份目录。重新编译 DFlash 后重启服务，无需移动镜像里的旧库。启动日志中查找 `310P operator library loaded` 可确认每个绑定的路径。若本地文件损坏、缺依赖或缺注册项，直接报错。希望回退到镜像时，将对应本地构建目录移出上述查找范围并重启。保留随绑定构建的同目录或相邻 `lib/` 下的 kernel，避免在 `LD_LIBRARY_PATH` 中手工指定旧版算子目录。
 
 ```bash
 op_dir=experimental/dflash_310p_ascendc

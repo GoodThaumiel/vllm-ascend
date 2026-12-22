@@ -223,3 +223,9 @@ K7 ma04/06/08 三组输出 ID 和缓存命中数一致，原 14 条的 144 个�
 - 原始目标和草稿配置，仅 TP2 元数据。RadixArk/Inco 用 C64、MNBT 8192、13 档，Red Hat 用 C4、MNBT 1024、三档。K1–7 都得到 768 token 逻辑页、分组 10/10/10/10/5/1。128 维分配独立 NZ 槽后每卡每池块 17694720 字节，256 维共享为 15728640 字节。自动预算限制实际物理字节数。第一次测试用未定容的 MambaSpec.block_size=-1 校验逻辑页，导致 layout 为空。改为比较 attention 组的逻辑页，align 模式保留原有 GDN 约束。CPU 31+16+25 项通过，含取层冲突、错误 mask、错一层与因果方向拒绝。容器 KV 单测 14 项通过。
 - 实机为单卡 310P3、CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7、vLLM/Ascend 0.30.0。smoke_engine.py，TP1、neusemi 风格四层随机 ModelSlim 目标、CPU PLE、五层 BF16 随机草稿转 FP16、词表 4096、FC 输入 8192、K7 greedy、ReplaySSM SD、PC align、C4、MNBT 1024、FULL_DECODE_ONLY。早期 inco01 试用了包含最终混合输出的四层取法，不对应发布配置，舍弃。正式代理统一取输入 0/1/2/3，平铺配置用输出 -1/0/1/2 转换。真实 40 层取 20/24/28/32/36 的检查只在配置层完成。
 - radix02 和 redhat03 两组均通过。草稿 kernel 页分别为 128、64 token，2048 滑窗 causal 分别为 true、false。每组 21 请求共 200 输出 token，覆盖 1600 预热、3600 前缀命中与重置、请求换序和 3070+40 跨页。每组 verify 按层计 393 次，含混批 24 次，flush 按行按层累计 474 个标志。target 和 draft 分别回放 123 次，B1/2/4 各 89/27/7 次。两组内前缀切分对照均无首分叉。此为隔离小内存容器上的功能测试。未验证真实 35B TP2、C64 全档捕获、接受率、容量或吞吐。
+
+## 310P 算子加载顺序回归
+
+基于 d94ad2487。原路径优先加载镜像里的 DFlash，新编译的绑定即使有 mask_copy_ 也可能被旧绑定遮住。现按单库依次检查 build、build-c921、镜像，覆盖 12 种绑定。损坏或缺注册的本地库不重试另一个版本，避免进程中的部分注册冲突。
+
+本地 macOS arm64、Python 3.12、PyTorch 2.14.1。用两份同名 C++ Torch 注册库独立起进程，新版和旧版并存时 mask_copy_ 存在，移开本地绑定后命中仅有 prepare_ 的镜像替身。启动脚本使用模拟 vllm 命令，TP2、K7、C64、MNBT 8192，三种目录、混用、缺 DFlash、缺 ReplaySSM 共六种结果符合预期。首次 CPU 回归中九项旧 WY 测试桩缺 compute_raw_wy_for_prefill，补齐后 310P 相关 80 项及 Qwen4 31 项通过。ReplaySSM 全集因本机未装 vLLM 和原生扩展有四项跳过。只验证加载和启动参数，未执行 NPU、真实模型或服务性能测试，无实际请求及 flush 数据。

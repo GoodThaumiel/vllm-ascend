@@ -45,7 +45,9 @@ class Prefill310DispatchTest(unittest.TestCase):
                 "vllm_ascend.ops.fused_moe.router.grouped_topk_router": SimpleNamespace(
                     AscendGroupedTopKRouter=RouterBase
                 ),
-                "vllm_ascend._310p.ops.compute_wy": SimpleNamespace(compute_wy_for_prefill=Mock()),
+                "vllm_ascend._310p.ops.compute_wy": SimpleNamespace(
+                    compute_raw_wy_for_prefill=None, compute_wy_for_prefill=Mock()
+                ),
                 "vllm_ascend._310p.ops.prefill_gmm": SimpleNamespace(
                     supports_device=lambda device: True, target_full_decode_b64=self.decode_dispatch
                 ),

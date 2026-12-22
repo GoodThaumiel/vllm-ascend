@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serve adapter for the 310P ReplaySSM kernels."""
 
-from pathlib import Path
-
 import torch
 
 from vllm_ascend._310p.ops.replayssm_sd_trace import active_trace
@@ -17,11 +15,13 @@ METADATA_ALIGNMENT_BYTES = 32
 
 
 def load_replayssm_sd_310p_ops() -> None:
-    root = Path(__file__).resolve().parents[3]
-    library = root / "experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so"
-    if not library.is_file():
-        raise RuntimeError(f"Build the 310P ReplaySSM extension at {library} before starting the serve pilot")
-    torch.ops.load_library(str(library))
+    from vllm_ascend._310p.operator_libraries import load_operator_library
+
+    if (
+        load_operator_library("libreplayssm_sd_310p_torch.so", "replayssm_sd_310p", "verify_", "compact_", "cursor_")
+        is None
+    ):
+        raise RuntimeError("Build experimental/replayssm_sd_310p_ascendc before starting the serve pilot")
 
 
 def aligned_metadata_size(size: int, element_size: int) -> int:

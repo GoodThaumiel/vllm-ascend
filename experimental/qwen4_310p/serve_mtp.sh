@@ -15,7 +15,14 @@ if [[ ! "$K" =~ ^[1-7]$ ]]; then
     echo "K must be a draft count from 1 to 7" >&2
     exit 2
 fi
-if [[ ! -f experimental/replayssm_sd_310p_ascendc/build/libreplayssm_sd_310p_torch.so ]]; then
+has_operator() {
+    local project=$1 name=$2
+    [[ -f "experimental/$project/build/$name" ||
+       -f "experimental/$project/build-c921/$name" ||
+       -f "vllm_ascend/_310p/_operator_libs/$name" ]]
+}
+
+if ! has_operator replayssm_sd_310p_ascendc libreplayssm_sd_310p_torch.so; then
     echo "Missing ReplaySSM SD library. See experimental/qwen4_310p/MTP.md" >&2
     exit 1
 fi
@@ -38,8 +45,7 @@ fi
 
 spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$K}"
 if [[ -n ${DFLASH2_MODEL:-} ]]; then
-    if [[ ! -f vllm_ascend/_310p/_operator_libs/libdflash_310p_torch.so &&
-          ! -f experimental/dflash_310p_ascendc/build/libdflash_310p_torch.so ]]; then
+    if ! has_operator dflash_310p_ascendc libdflash_310p_torch.so; then
         echo "Missing DFlash library. See experimental/qwen4_310p/DFLASH2.md" >&2
         exit 1
     fi

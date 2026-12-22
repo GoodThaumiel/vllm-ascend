@@ -113,7 +113,9 @@ class Prefill310ChunkPaddingTest(unittest.TestCase):
         with patch.dict(
             "sys.modules",
             {
-                "vllm_ascend._310p.ops.compute_wy": SimpleNamespace(compute_wy_for_prefill=None),
+                "vllm_ascend._310p.ops.compute_wy": SimpleNamespace(
+                    compute_raw_wy_for_prefill=None, compute_wy_for_prefill=None
+                ),
                 "vllm_ascend._310p.ops.fla.l2norm": SimpleNamespace(l2norm_310p=None),
             },
         ):

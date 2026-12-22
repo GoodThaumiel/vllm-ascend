@@ -26,7 +26,9 @@ class ComputeWy310DispatchTest(unittest.TestCase):
 
     def test_library_is_discovered_and_checked_without_environment_variables(self):
         load = self.api["load_compute_wy_library"]
-        with TemporaryDirectory() as directory, patch.dict(self.bundle, BUNDLE=Path(directory)):
+        with TemporaryDirectory() as directory, patch.dict(
+            self.bundle, BUNDLE=Path(directory), EXPERIMENTAL=Path(directory) / "experimental"
+        ):
             self.assertIsNone(load())
             library = Path(directory) / "libreplayssm_310p_compute_wy.so"
             library.touch()

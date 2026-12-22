@@ -3,7 +3,6 @@
 
 from dataclasses import replace
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -11,11 +10,10 @@ from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 @lru_cache(maxsize=1)
 def load_hc():
-    root = Path(__file__).resolve().parents[3]
-    binding = root / "experimental/qwen4_310p/build/libqwen4_310p_torch.so"
-    if not binding.is_file():
-        raise FileNotFoundError(f"Build experimental/qwen4_310p first, missing {binding}")
-    torch.ops.load_library(str(binding))
+    from vllm_ascend._310p.operator_libraries import load_operator_library
+
+    if load_operator_library("libqwen4_310p_torch.so", "qwen4_310p", "hc_silu", "gate_mix") is None:
+        raise FileNotFoundError("Build experimental/qwen4_310p before starting the service")
 
 
 def projection_rows(n):

@@ -25,15 +25,18 @@ def digest_files(*paths):
     return hashlib.sha256(("\n".join(hashes) + "\n").encode()).hexdigest()
 
 
-def bundle_digest(loaded, directory, binding, kernel, mapped):
-    expected = directory / binding
-    if loaded is None or loaded.resolve() != expected:
+def bundle_digest(loaded, expected, kernel, mapped):
+    if expected is None or loaded is None or loaded.resolve() != expected.resolve():
         raise RuntimeError(f"Expected the binding at {expected}, resolved {loaded}")
-    files = (expected, directory / "lib" / kernel)
-    for path in files:
-        if path.resolve() not in mapped:
-            raise RuntimeError(f"The process did not map {path}")
-    return digest_files(*files)
+    if loaded.resolve() not in mapped:
+        raise RuntimeError(f"The process did not map {loaded}")
+    # AscendC emits the kernel either next to its binding or under lib/.
+    # Reject a stale same-name kernel from LD_LIBRARY_PATH or another build.
+    candidates = {path.resolve() for path in (loaded.parent / "lib" / kernel, loaded.parent / kernel)}
+    matches = candidates & mapped
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected exactly one mapped {kernel} next to {loaded} or in its lib/ directory")
+    return digest_files(loaded, matches.pop())
 
 
 def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill=False):
@@ -41,6 +44,7 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
     import torch_npu
 
     import vllm_ascend
+    from vllm_ascend._310p.operator_libraries import resolve_operator_library
     from vllm_ascend._310p.ops.compute_wy import load_compute_wy_library
     from vllm_ascend._310p.ops.prefill_gmm import load_prefill_gmm_library
     from vllm_ascend.utils import enable_custom_op
@@ -67,7 +71,6 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
             if not hasattr(api, symbol):
                 raise RuntimeError(f"{symbol} is missing from {opapi}")
 
-    bundle = package / "_310p/_operator_libs"
     gmm_binding = load_prefill_gmm_library()
     wy_binding = load_compute_wy_library()
     conv_binding = None
@@ -119,20 +122,19 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
     native_bundle = digest_files(native_bindings[0], opapi)
     gmm = bundle_digest(
         gmm_binding,
-        bundle,
-        "libreplayssm_310p_prefill_gmm_torch.so",
+        resolve_operator_library("libreplayssm_310p_prefill_gmm_torch.so"),
         "libreplayssm_310p_prefill_gmm_kernel.so",
         mapped,
     )
     wy = bundle_digest(
         wy_binding,
-        bundle,
-        "libreplayssm_310p_compute_wy.so",
+        resolve_operator_library("libreplayssm_310p_compute_wy.so"),
         "libreplayssm_310p_compute_wy_kernel.so",
         mapped,
     )
     report = {
         "package": str(package),
+        "operator_bindings": [str(p) for p in (gmm_binding, wy_binding, conv_binding, *(o[1] for o in optional)) if p],
         "device": device_name,
         "torch": torch.__version__,
         "torch_npu": torch_npu.__version__,
@@ -145,13 +147,15 @@ def inspect_runtime(package, device, *, check_conv=False, check_optional_prefill
     }
     if check_conv:
         report["conv_bundle_sha256"] = bundle_digest(
-            conv_binding, bundle, "libprefill_310p_conv.so", "libprefill_310p_conv_kernel.so", mapped
+            conv_binding, resolve_operator_library("libprefill_310p_conv.so"), "libprefill_310p_conv_kernel.so", mapped
         )
         report["conv_strided"] = hasattr(torch.ops.prefill_310p_conv, "conv_strided")
         report["conv_indexed"] = hasattr(torch.ops.prefill_310p_conv, "conv_indexed")
         report["conv_split_qkv"] = hasattr(torch.ops.prefill_310p_conv, "conv_split_qkv")
     for name, loaded, binding, kernel in optional:
-        report[name] = bundle_digest(loaded, bundle, binding, kernel, mapped) if loaded is not None else "absent"
+        report[name] = (
+            bundle_digest(loaded, resolve_operator_library(binding), kernel, mapped) if loaded is not None else "absent"
+        )
     if check_optional_prefill:
         report["gated_norm_folded"] = hasattr(torch.ops.prefill_310p_gated_norm, "forward_folded")
     return report

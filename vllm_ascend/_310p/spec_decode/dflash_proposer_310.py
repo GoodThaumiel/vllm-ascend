@@ -2,7 +2,6 @@
 """Fixed-K MRv1 DFlash and DFlash2 for 310P."""
 
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -274,31 +273,25 @@ class AscendDFlashProposer310(AscendDflashProposer):
             if self.device_handoff_enabled:
                 hidden_size = core.fc.input_size if core.use_aux_hidden_state else self.hidden_size
                 self._full_draft_hidden = torch.zeros((max(sizes), hidden_size), dtype=self.dtype, device=self.device)
+        library = None
         if not operators_registered("dflash_310p", "prepare_"):
-            root = Path(__file__).resolve().parents[3]
-            library = load_operator_library(
-                "libdflash_310p_torch.so",
-                "dflash_310p",
-                "prepare_",
-                fallback=root / "experimental/dflash_310p_ascendc/build/libdflash_310p_torch.so",
-            )
+            library = load_operator_library("libdflash_310p_torch.so", "dflash_310p", "prepare_")
             if library is None:
-                raise FileNotFoundError("Install the 310P3 operator bundle with scripts/build_310p_dflash_ops.sh")
-        if (
-            self.device_handoff_enabled
-            and self.use_cuda_graph
-            and not operators_registered("dflash_310p", "mask_copy_")
-        ):
-            raise RuntimeError("Rebuild the 310P DFlash operator bundle with the graph mask writer")
-        if (
-            self.fuse_sampled_prepare
-            and self.use_cuda_graph
-            and self.device_handoff_enabled
-            and not operators_registered("dflash_310p", "prepare_sampled_")
-        ):
-            raise RuntimeError("Rebuild the 310P DFlash operator bundle with prepare_sampled_")
-        if self.prepare_target_inputs and not operators_registered("dflash_310p", "prepare_target_"):
-            raise RuntimeError("Rebuild the 310P DFlash operator bundle with prepare_target_")
+                raise FileNotFoundError("Build experimental/dflash_310p_ascendc or install the 310P3 operator bundle")
+        required = []
+        if self.device_handoff_enabled and self.use_cuda_graph:
+            required.append("mask_copy_")
+            if self.fuse_sampled_prepare:
+                required.append("prepare_sampled_")
+        if self.prepare_target_inputs:
+            required.append("prepare_target_")
+        missing = [op for op in required if not operators_registered("dflash_310p", op)]
+        if missing:
+            source = library or "previously registered dflash_310p operators"
+            raise RuntimeError(
+                f"310P DFlash missing {', '.join(missing)} from {source}. "
+                "Rebuild experimental/dflash_310p_ascendc and restart the workers."
+            )
         self._context_capacity = (self.max_num_tokens + 7) // 8 * 8
         self._positions_in = torch.empty(self._context_capacity, dtype=torch.int32, device=self.device)
         self._context_out = torch.empty(
