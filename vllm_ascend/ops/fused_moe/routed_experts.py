@@ -27,7 +27,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, tp_kernel_enabled
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
@@ -152,6 +152,8 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         else:
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+            if tp_kernel_enabled("gmm_nz"):
+                _pack_gate_up_tp4(layer)
 
     def apply(
         self,
@@ -673,3 +675,23 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         # The vLLM FusedMoE forward_impl does not return events.
         return routed_out
+
+
+def _pack_gate_up_tp4(layer) -> None:
+    """Pack only the BF16 35B TP4 local expert shard, once at model load."""
+    weight = layer.w13_weight
+    if (
+        weight.dtype != torch.bfloat16
+        or tuple(weight.shape) != (256, 2048, 256)
+        or tuple(layer.w2_weight.shape) != (256, 128, 2048)
+        or not weight.is_contiguous()
+        or int(torch_npu.get_npu_format(weight)) != 2
+    ):
+        logger.warning_once("TP4 GMM keeps native layout: W13=%s W2=%s", weight.shape, layer.w2_weight.shape)
+        return
+    packed = torch_npu.npu_format_cast(weight.data.transpose(1, 2).contiguous(), ACL_FORMAT_FRACTAL_NZ)
+    restored = torch_npu.npu_format_cast(packed, 2).transpose(1, 2)
+    if int(torch_npu.get_npu_format(packed)) != ACL_FORMAT_FRACTAL_NZ or not torch.equal(restored, weight.data):
+        raise RuntimeError("TP4 expert gate/up NZ round-trip failed")
+    weight.data = packed.transpose(1, 2)
+    logger.info_once("GMM_PACK_OK TP4 W13=%s stride=%s", weight.shape, weight.stride())

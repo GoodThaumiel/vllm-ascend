@@ -15,6 +15,7 @@ from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.ascend_config import tp_kernel_enabled
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
@@ -100,6 +101,7 @@ class AscendTextGatedResidual(GatedResidual):
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
         self._textgr_gamma = None
+        self._trial_cores = 0
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
         if self._textgr_enabled:
@@ -128,6 +130,8 @@ class AscendTextGatedResidual(GatedResidual):
             registered_op = torch.ops.cann_ops_transformer.text_gated_residual
             del registered_op
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+            if tp_kernel_enabled("textgr"):
+                raise RuntimeError("TextGR trial requires the CANN reference implementation") from exc
             self._textgr_enabled = False
             logger.warning_once(
                 "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
@@ -135,6 +139,11 @@ class AscendTextGatedResidual(GatedResidual):
             )
             return
 
+        if tp_kernel_enabled("textgr"):
+            # Import only in a configured NPU worker, before graph capture.
+            from .textgr_trial import load_textgr
+
+            self._trial_cores = load_textgr(self.hc_norm.weight.device.index)
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
         if self.use_combine:
@@ -258,6 +267,24 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
+        if (
+            self._trial_cores
+            and self.use_combine
+            and self.hc_count == 4
+            and self.config.hc_lowrank == 256
+            and self.hyper_hidden_size == 8192
+            and self.config.rms_norm_eps == 1e-6
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            mixed, injection = torch.ops.q4_loop.mix(
+                hidden_states,
+                w_down,
+                self.input_mix_weight_up.weight.detach(),
+                w_gate,
+                self._textgr_gamma,
+                self._trial_cores,
+            )
+            return hidden_states, mixed, injection
         outputs = torch.ops.cann_ops_transformer.text_gated_residual(
             hidden_states.unsqueeze(0),
             w_down,

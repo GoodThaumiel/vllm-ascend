@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local-only TP4 experiment. Use a fresh container exposing four assigned devices."""
+
+import argparse
+import json
+import os
+import tempfile
+from pathlib import Path
+
+KERNELS = ("hc_vector", "gmm_nz", "textgr", "qsa")
+SCHEDULER = "vllm_ascend.models.qwen4_exp.rewrite_scheduler.RewriteScheduler"
+
+
+def command(args):
+    kernels = KERNELS if args.mode == "full" else tuple(args.kernel)
+    if args.kernel and args.mode != "scheduled":
+        raise ValueError("--kernel is only for scheduled mode")
+    cmd = [
+        "vllm",
+        "serve",
+        str(args.model),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(args.port),
+        "--served-model-name",
+        "perf35",
+        "--tensor-parallel-size",
+        "4",
+        "--dtype",
+        "bfloat16",
+        "--trust-remote-code",
+        "--mamba-cache-dtype",
+        "bfloat16",
+        "--mamba-ssm-cache-dtype",
+        "bfloat16",
+        "--max-model-len",
+        "9216",
+        "--max-num-batched-tokens",
+        "16384",
+        "--max-num-seqs",
+        "32",
+        "--gpu-memory-utilization",
+        "0.90",
+        "--enable-prefix-caching",
+        "--no-async-scheduling",
+        "--enable-prompt-tokens-details",
+        "--no-enable-log-requests",
+        "--generation-config",
+        "vllm",
+        "--speculative-config",
+        json.dumps({"method": "mtp", "num_speculative_tokens": 3}),
+    ]
+    if args.mode != "native":
+        cmd.extend(["--block-size", "896"])
+    if args.mode in ("scheduled", "full"):
+        cmd.extend(["--scheduler-cls", SCHEDULER])
+    if kernels:
+        cmd.extend(["--additional-config", json.dumps({"tp_kernel_overrides": kernels})])
+    return cmd
+
+
+def check_install():
+    import torch
+    import torch_npu
+    import vllm
+
+    from vllm_ascend import _build_info
+    from vllm_ascend.device.device_config import check_ascend_device_type
+
+    site = (Path(__file__).resolve().parents[2] / "build/q4a2/site").resolve()
+    if not Path(_build_info.__file__).resolve().is_relative_to(site) or _build_info.__device_type__ != "A2":
+        raise RuntimeError(f"Wrong A2 installation: {_build_info.__file__}")
+    if torch.npu.device_count() != 4:
+        raise RuntimeError("Expose exactly four dedicated NPUs to this test container")
+    for index in range(4):
+        name = torch.npu.get_device_name(index)
+        if not name.lower().startswith("ascend910b4"):
+            raise RuntimeError(f"Expected 910B4, got {name}")
+        print(index, name, flush=True)
+    check_ascend_device_type()
+    print("vLLM", vllm.__version__, "torch_npu", torch_npu.__version__, _build_info.__file__, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["check", "native", "pc", "scheduled", "full"])
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--port", type=int, default=18791)
+    parser.add_argument("--kernel", choices=KERNELS, action="append", default=[])
+    parser.add_argument("--benchmark", action="store_true", help="Enable cache reset only for the isolated test server")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if args.mode == "check":
+        check_install()
+        from probe import check
+
+        check(args.kernel)
+        return
+    if args.model is None:
+        parser.error("--model is required")
+    cmd = command(args)
+    print(json.dumps(cmd), flush=True)
+    if args.dry_run:
+        return
+    if not args.model.is_absolute() or not (args.model / "config.json").is_file():
+        parser.error("Provide an absolute local model path with config.json")
+    check_install()
+    if args.benchmark:
+        os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+    else:
+        os.environ.pop("VLLM_SERVER_DEV_MODE", None)
+    os.environ["VLLM_CACHE_ROOT"] = tempfile.mkdtemp(prefix=f"q4-{args.mode}-")
+    print("Cache directory", os.environ["VLLM_CACHE_ROOT"], flush=True)
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    main()

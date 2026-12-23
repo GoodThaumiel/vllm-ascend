@@ -14,9 +14,13 @@ import torch.nn.functional as F
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import tp_kernel_enabled
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+_HC_VECTOR_CHANNELS = 4
+_HC_VECTOR_WIDTH = 2048
+_HC_VECTOR_MAX_ROWS = 8192
 
 
 @triton.jit
@@ -535,6 +539,27 @@ def _hc_combine_final_kernel(
 
 
 @triton.jit
+def _hc_combine_final_vector_kernel(
+    residual_ptr,
+    block_ptr,
+    injection_ptr,
+    output_ptr,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+) -> None:
+    # One program owns the entire row. Read all final weights in one vector
+    # load and reuse the block across channels without scalar GM accesses.
+    row = tl.program_id(0)
+    channels = tl.arange(0, CHANNELS)
+    columns = tl.arange(0, WIDTH)
+    weights = tl.load(injection_ptr + row * CHANNELS + channels).to(tl.float32)
+    block = tl.load(block_ptr + row * WIDTH + columns).to(tl.float32)
+    offsets = (row * CHANNELS + channels[:, None]) * WIDTH + columns[None, :]
+    residual = tl.load(residual_ptr + offsets).to(tl.float32)
+    tl.store(output_ptr + offsets, residual + weights[:, None] * block[None, :])
+
+
+@triton.jit
 def _hc_combine_final_row_segment(
     residual_ptr,
     block_output_ptr,
@@ -651,8 +676,26 @@ def _hc_combine_final(
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    profile = get_current_hardware_profile()
     if (
-        get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ)
+        tp_kernel_enabled("hc_vector")
+        and group_dim == _HC_VECTOR_WIDTH
+        and hc_count == _HC_VECTOR_CHANNELS
+        and 0 < rows <= _HC_VECTOR_MAX_ROWS
+        and rows == block_rows
+        and injection is not None
+        and residual.dtype == block_output.dtype == injection.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection.is_contiguous()
+    ):
+        output = residual.new_empty(residual.shape)
+        _hc_combine_final_vector_kernel[(rows,)](
+            residual, block_output, injection, output, _HC_VECTOR_CHANNELS, _HC_VECTOR_WIDTH, enable_fp_fusion=False
+        )
+        return output
+    if (
+        profile.supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ)
         and rows >= 16
         and rows % 2 == 0
         and block_rows == rows

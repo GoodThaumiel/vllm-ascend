@@ -710,6 +710,8 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Individually selectable A2 trial kernels. Empty retains the platform defaults.
+    tp_kernel_overrides: tuple[Literal["gmm_nz", "hc_vector", "textgr", "qsa"], ...] = ()
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -803,10 +805,29 @@ class AscendConfig:
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a
     # pydantic after-validator). Preserves the original __init__ ordering —
+    def _validate_tp_kernels(self, vc: VllmConfig) -> None:
+        pc = vc.parallel_config
+        model = vc.model_config
+        architectures = getattr(model.hf_config, "architectures", None) or ()
+        if not (
+            get_current_hardware_profile().supports(HardwareCapability.TP_KERNEL_TRIAL)
+            and pc.tensor_parallel_size == 4
+            and pc.pipeline_parallel_size == 1
+            and not pc.enable_expert_parallel
+            and not self.enable_fused_mc2
+            and model.quantization is None
+            and str(model.dtype) in ("torch.bfloat16", "bfloat16")
+            and any(name.startswith("Qwen4") for name in architectures)
+        ):
+            raise ValueError("tp_kernel_overrides requires A2 Qwen4 BF16 TP4, PP1, no EP/quantization/fused MC2")
+        logger.info("A2 TP4 kernel trials requested: %s", self.tp_kernel_overrides)
+
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.tp_kernel_overrides:
+            self._validate_tp_kernels(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
@@ -1958,6 +1979,13 @@ class SparseKVOffloadConfig:
 
 
 _ASCEND_CONFIG: AscendConfig | None = None
+
+
+def tp_kernel_enabled(name: str) -> bool:
+    """Keep model discovery and standalone operator calls on the native path."""
+    return _ASCEND_CONFIG is not None and name in _ASCEND_CONFIG.tp_kernel_overrides
+
+
 # Identity key for the singleton cache: the vllm_config that initialized it.
 # Private module state (not a field on AscendConfig) — replaces the former
 # ``getattr(_ASCEND_CONFIG, "vllm_config", None) is vllm_config`` check, now

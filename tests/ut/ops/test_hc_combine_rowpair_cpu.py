@@ -304,6 +304,7 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
 
     scope = {
         "torch": torch,
+        "tp_kernel_enabled": lambda name: False,
         "HardwareCapability": SimpleNamespace(QWEN4EXP_TEXTGR_DECOMPOSED_NZ="nz"),
         "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda cap: enabled),
         "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
@@ -323,3 +324,24 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
     else:
         assert isinstance(result, torch.Tensor)
         assert len(kernel_calls) == 1
+
+
+@pytest.mark.parametrize("rows", [1, 3, 32])
+def test_vector_combine_addressing(rows):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
+    name = "_hc_combine_final_vector_kernel"
+    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == name)
+    node.decorator_list.clear()
+    tile = CpuTile()
+    scope = {"tl": tile}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    rng = torch.Generator().manual_seed(1221)
+    residual = torch.randn((rows, 8192), generator=rng, dtype=torch.bfloat16)
+    block = torch.randn((rows, 2048), generator=rng, dtype=torch.bfloat16)
+    injection = torch.randn((rows, 4), generator=rng, dtype=torch.bfloat16)
+    output = torch.full_like(residual, float("nan"))
+    for row in range(rows):
+        tile.program = row
+        scope[name](Pointer(residual), Pointer(block), Pointer(injection), Pointer(output), 4, 2048)
+    expected = residual.float().view(rows, 4, 2048) + block.float()[:, None] * injection.float()[:, :, None]
+    torch.testing.assert_close(output, expected.flatten(1).to(residual.dtype), atol=0, rtol=0)

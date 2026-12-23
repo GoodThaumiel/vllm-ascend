@@ -13,6 +13,9 @@
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
 - **Supported modes**: Atlas A3 and A5 are validated by operator tests and integrated Qwen4Exp runs. Atlas A2 and 950PR/950DT have not been independently validated for this path.
 
+### Optional vector path on A2
+
+The `hc_vector` TP4 trial launches one program per token, loading the four injection weights together and reusing the 2048-element block across channels. It accepts contiguous BF16 inputs with equal row counts from 1 through 8192 and a non-null injection. Arithmetic uses FP32 without FMA contraction. Other cases keep the existing dispatch. The existing custom op handles eager and capture warmup. Run `bash tools/qwen4_a2/run.sh check --kernel hc_vector` on an isolated test node for a numerical check. Hardware parity and performance on A2 remain unverified.
 
 ### Row-pair and fused-norm variants
 
