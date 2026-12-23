@@ -86,6 +86,12 @@ grep -rhE 'HostMemAlloc|DevMemAlloc|Failed to find DMA info|[Ll]oad args' \
 - 若先报 `DevMemAlloc`，需要检查卡上 HBM、KV 预算和图池。仅凭 207001 或最后报错的算子名无法区分两种情况。
 - 四层代理在小内存机器上通过隔离容器驻留内存并利用已有 swap 复现了三档回放，详见[实验记录](NOTES.md#qwen4-dflash2-多档捕获)。真实 TP2 服务应配足物理内存，不能沿用代理的限额或依赖换页维持性能。
 
+## Qwen4 草稿的 FP16 溢出保护
+
+310P Qwen4 DFlash2 默认开启 `qwen4_dflash2_fp32_residual`，无需重新编译。两个 rank 应各打印一次 `310P Qwen4 DFlash2 FP32 residual and output conv active`。保留 FP16 线性层和 KV，MLP 的 up 分支在 SwiGLU 前除以 64，down 投影和 TP 求和后用 FP32 恢复。两个输出卷积、残差和归一化累加用 FP32，归一化结果回到 FP16。只对该目标与草稿组合生效。若需对照原路径，在原有 `--additional-config` 中加 `"qwen4_dflash2_fp32_residual":false` 再重启。
+
+先复用下面的单请求命令。检查前 32 轮 `nonfinite` 是否均为空，首轮与第二轮的 `stage_rel_l2` 是否仍在 `2.mlp` 到 `3.conv` 间突增，再比较 `first_top1 / first_selected` 和整次请求的 accepted/drafted。即使不再溢出，若固定 hidden 的 `head_topk_overlap` 仍低，也需要继续核对 LM head 和 TP 词表映射。不要将诊断模式的延迟用作性能结果。
+
 ## K7 greedy 接收率接近零时的单请求诊断
 
 沿用 `MODEL`、`TOKENIZER` 和 `DRAFT` 本地目录。诊断只改 Python，无需重编译算子。先启动独立服务，第一条发短请求，期间不要并发压测或先做长 prompt 预热。保留 ReplaySSM、PC align 和 FULL_DECODE_ONLY。C4 是调度上限，实际只发 B1。用手写命令时向原有 additional config 加入 `"dflash_precision_audit":true` 即可，需包含 8 token 图档。
@@ -110,7 +116,8 @@ grep -E 'Q4_DFLASH_AUDIT|draft KV groups|SpecDecoding metrics' /tmp/q4-audit.log
 |---|---|
 | `mask_ok / positions_ok / bonus_ok / position_after_commit_ok` | 核对实际 mask、连续位置、上轮最后一个输出及提交后的起点 |
 | `kv_table_ok / kv_len_ok / query_slots_ok / context_slots_ok / context_positions_ok / rejected_masked` | 用调度器原始页表复算滑窗压缩、槽和拒绝尾部。仅验证地址，不证明 KV 内容 |
-| `nonfinite / tap_rms / stage_rel_l2` | 比较 embedding、首个新增上下文行的投影与归一化、各层 attention 前卷积、attention 输出、MLP 输出及最终 hidden。null 表示数值非有限。观察第一处突增以及 NONE 与 FULL 是否不同 |
+| `nonfinite / tap_rms / stage_rel_l2` | 比较 embedding、实际送给 FC 的 HC 行、投影与归一化、各层 attention 和 MLP 输出、最终 hidden。null 表示数值非有限。观察第一处突增以及 NONE 与 FULL 是否不同 |
+| `peak_device_cpu` | 只报绝对值峰值达到 32000 或非有限的阶段，数组为 [设备, CPU]。`_out` 表示输出卷积，`_sum` 表示残差相加，`_norm` 表示进入该分支的归一化输出。FP32 残差可正常超过 65504 |
 | `head_topk_overlap / head_rel_l2 / dense_topk_overlap` | 固定设备 hidden 在 CPU 用原始完整 LM head 重算首位置 Top16，再换成独立 CPU 草稿 hidden。前者低优先查 TP 词表投影与 ID 合并，只有后者低则往前排查草稿层。并列 logit 允许换序 |
 | `edge_rel_l2 / selector_ok` | 固定设备候选与 hidden 重算首位置边分数，检查首条选边与设备分数是否一致 |
 | `anchor_ok / input_ok / draft_ok / sampler_ok` | 核对下一轮真实 target 输入、拒绝采样收到的草稿以及原始 greedy 前缀与纠正 token。不要附加惩罚、结构化约束或其他 logits 处理器 |

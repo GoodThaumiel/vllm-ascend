@@ -434,6 +434,7 @@ class AscendConfig:
             "dflash_probe_screened_topk": false,
             "dflash_timing_trace": false,
             "dflash_precision_audit": false,
+            "qwen4_dflash2_fp32_residual": true,
             "decode_probe_gmm1": false,
             "decode_probe_gmm2": false,
             "decode_probe_moe_router": false,
@@ -607,6 +608,7 @@ class AscendConfig:
     dflash_probe_screened_topk: StrictBool = False
     dflash_timing_trace: StrictBool = False
     dflash_precision_audit: StrictBool = False
+    qwen4_dflash2_fp32_residual: StrictBool = True
     decode_probe_gmm1: StrictBool = False
     decode_probe_gmm2: StrictBool = False
     decode_probe_moe_router: StrictBool = False

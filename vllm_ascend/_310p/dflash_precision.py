@@ -3,6 +3,7 @@
 
 import json
 import logging
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -61,6 +62,7 @@ def dense_draft(weight, context, embeds, *, depth, head_dim, causal):
 
         for side in ("attention", "mlp"):
             z = _norm(x, w("input_layernorm" if side == "attention" else "post_attention_layernorm"))
+            stages[f"{i}.{side}_norm"] = z
             delta = F.linear(z, w(side + "_conv.kernel_projection")).view(len(z), 2, 2, -1)
             kernel = weight(prefix + side + "_conv.base_kernel")
             z = _conv(z, delta[:, 0], kernel[0])
@@ -82,7 +84,10 @@ def dense_draft(weight, context, embeds, *, depth, head_dim, causal):
                 act = F.silu(F.linear(z, w("mlp.gate_proj"))) * F.linear(z, w("mlp.up_proj"))
                 z = F.linear(act, w("mlp.down_proj"))
             stages[f"{i}.{side}"] = z
-            x = x + _conv(z, delta[:, 1], kernel[1])
+            update = _conv(z, delta[:, 1], kernel[1])
+            stages[f"{i}.{side}_out"] = update
+            x = x + update
+            stages[f"{i}.{side}_sum"] = x
     stages["hidden"] = _norm(x, weight("norm.weight"))
     return stages
 
@@ -132,7 +137,16 @@ def _check_reference(target_dir, draft_dir, context, query, snapshots, start=0):
     with safe_open(str(target_dir / index["lm_head.weight"]), framework="pt", device="cpu") as file:
         logits = _project_first(file.get_tensor("lm_head.weight"), vectors)
     tops = logits.topk(len(ids), dim=-1).indices
+    # Only report the range near the FP16 boundary. Include the CPU peak
+    # even if the device has already saturated or returned NaN.
+    peaks = {}
+    for key, ref in stages.items():
+        observed = snapshots[key].float().abs().max().item()
+        expected = ref.abs().max().item()
+        if not (observed < 32000 and expected < 32000):
+            peaks[key] = [round(v, 3) if math.isfinite(v) else None for v in (observed, expected)]
     return {
+        "peak_device_cpu": peaks,
         "stage_rel_l2": {name: _error(snapshots[name], value) for name, value in stages.items()},
         "head_rel_l2": _error(snapshots["unary"][0], logits[0, ids]),
         "edge_rel_l2": _error(snapshots["edge"], edge),
@@ -207,6 +221,7 @@ class DraftPrecisionAudit:
         self.context = None
         self.turn = 0
         self.last_emitted = None
+        self.last_verified = False
         self.history_req = None
         self.remaining = 32
         self.totals = Counter()
@@ -216,8 +231,27 @@ class DraftPrecisionAudit:
             # Capture only the draft's own modules, never the shared embedding/head.
             layer.self_attn.register_forward_hook(self._hook(i, "attention"), with_kwargs=True)
             layer.mlp.register_forward_hook(self._hook(i, "mlp"), with_kwargs=True)
+            layer.input_layernorm.register_forward_hook(
+                self._norm_hook(f"{i}.attention_norm", f"{i - 1}.mlp" if i else None)
+            )
+            layer.post_attention_layernorm.register_forward_hook(self._norm_hook(f"{i}.mlp_norm", f"{i}.attention"))
             if i == 0:
                 layer.register_forward_pre_hook(self._embedding, with_kwargs=True)
+
+        proposer.model.model.norm.register_forward_hook(
+            self._norm_hook(None, f"{len(proposer.model.model.layers) - 1}.mlp")
+        )
+
+    def _norm_hook(self, norm, previous):
+        def capture(module, args, output):
+            if previous:
+                # Snapshot the output conv and its residual addition separately.
+                self.save(previous + "_out", args[0])
+                self.save(previous + "_sum", output[1])
+            if norm:
+                self.save(norm, output[0] if previous else output)
+
+        return capture
 
     def _context(self, name):
         def capture(module, args, output):
@@ -282,7 +316,9 @@ class DraftPrecisionAudit:
         if pos[-1] < proposer.max_model_len - 1:
             fields.update(check_pages(proposer, pos, positions, device_prepare))
         if self.last_emitted is not None and req == self.history_req:
-            fields["position_after_commit_ok"] = int(pos[0]) == int(positions[0]) + self.last_count
+            # Prefill emits one bonus after the entire prompt, not after one context row.
+            if self.last_verified:
+                fields["position_after_commit_ok"] = int(pos[0]) == int(positions[0]) + self.last_count
             fields["bonus_ok"] = bool(query[0] == self.last_emitted)
         if self.turn <= 2:
             start, end = int(positions[0]), int(pos[0])
@@ -321,10 +357,12 @@ class DraftPrecisionAudit:
             self.last_emitted = valid[-1].clone()
             self.last_count = len(valid)
             self.history_req = runner.input_batch.req_ids[0]
+        self.last_verified = False
         if previous is None or metadata is None or previous["req"] != runner.input_batch.req_ids[0]:
             return
         if list(metadata.num_draft_tokens) != [self.width - 1]:
             return
+        self.last_verified = True
         result = check_verify(
             previous,
             runner.input_ids.gpu[: self.width].cpu(),

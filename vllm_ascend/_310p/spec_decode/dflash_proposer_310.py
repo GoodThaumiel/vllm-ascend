@@ -173,6 +173,9 @@ class AscendDFlashProposer310(AscendDflashProposer):
         self._rope = None
         self._draft_route_logged = set()
         self._selector_route_logged = set()
+        self._wide_residual = qwen4 and self.use_dflash2_selector and additional_config.get(
+            "qwen4_dflash2_fp32_residual", True
+        )
         self.precision_audit = None
         self._audit_requested = bool(additional_config.get("dflash_precision_audit", False))
         if self._audit_requested and not (qwen4 and self.use_dflash2_selector):
@@ -229,6 +232,12 @@ class AscendDFlashProposer310(AscendDflashProposer):
             if layer.self_attn.rotary_emb is not self._rope.rope:
                 raise ValueError("310P DFlash requires one RoPE configuration across draft layers")
             layer.self_attn.rotary_emb = self._rope
+
+        if self._wide_residual:
+            from vllm_ascend._310p.dflash_residual import enable_fp32_residual
+
+            enable_fp32_residual(core)
+            logger.info("310P Qwen4 DFlash2 FP32 residual and output conv active, MLP up scale=1/64")
 
         if self._audit_requested and get_tensor_model_parallel_rank() == 0:
             from vllm_ascend._310p.dflash_precision import DraftPrecisionAudit
@@ -740,8 +749,11 @@ class AscendDFlashProposer310(AscendDflashProposer):
         hidden = self._forward(rows, mode, descriptor, device_prepare=sampled_gpu is not None)
         self.runner._trace_dflash("draft_forward_enqueued")
         if self.precision_audit is not None:
+            # The target and draft graphs can reuse graph-pool storage. Audit
+            # the staged features consumed by the FC, not the old target views.
+            audit_hidden = inputs.hidden if sampled_gpu is not None else target_hidden_states
             self.precision_audit.proposal(
-                self, mode.name, target_hidden_states, target_positions, hidden, sampled_gpu is not None
+                self, mode.name, audit_hidden, target_positions, hidden, sampled_gpu is not None
             )
         if mode == CUDAGraphMode.FULL and rows not in self._draft_route_logged:
             self._draft_route_logged.add(rows)

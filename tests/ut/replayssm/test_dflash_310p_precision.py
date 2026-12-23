@@ -12,9 +12,69 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 audit = run_path(str(ROOT / "vllm_ascend/_310p/dflash_precision.py"))
 handoff = run_path(str(ROOT / "vllm_ascend/_310p/dflash_handoff.py"))
+wide = run_path(str(ROOT / "vllm_ascend/_310p/dflash_residual.py"))
 
 
 class PrecisionTest(unittest.TestCase):
+    def test_wide_residual(self):
+        # An output tap can overflow although each input fits in FP16.
+        x = torch.full((8, 16), 32768.0, dtype=torch.float16)
+        kernel = torch.full((2, 16), 2.0, dtype=x.dtype)
+        delta = torch.zeros(8, 2, 1, dtype=x.dtype)
+        conv = handoff["grouped_draft_conv"]
+        self.assertFalse(torch.isfinite(conv(x, delta, kernel, 4)).all())
+        update = conv(x.float(), delta.float(), kernel.float(), 4)
+        self.assertEqual(update[:, 0].tolist(), [65536, 131072, 131072, 131072] * 2)
+        weight = torch.linspace(0.5, 1.5, 16).half()
+        norm = wide["DraftResidualNorm"](NS(weight=weight, variance_epsilon=1e-6))
+        normalized, total = norm(update, x)
+        self.assertEqual(total.dtype, torch.float32)
+        torch.testing.assert_close(total, update + x.float())
+        torch.testing.assert_close(normalized, audit["_norm"](total, weight.float()).half())
+
+    def test_scaled_swiglu_preserves_gate_and_restores_tp_sum(self):
+        def act(pair):
+            gate, up = pair.chunk(2, -1)
+            return torch.nn.functional.silu(gate) * up
+
+        def down(x):
+            return x * 4, None
+
+        pair = torch.tensor([[512, 1, -1, 0, 256, 8, 16, -3]], dtype=torch.float16)
+        self.assertFalse(torch.isfinite(act(pair)).all())
+        model = wide["DraftMLP"](NS(gate_up_proj=lambda x: (x, None), act_fn=act, down_proj=down))
+        out = model(pair)
+        self.assertTrue(torch.isfinite(out).all())
+        torch.testing.assert_close(out, act(pair.float()) * 4, rtol=1e-3, atol=1e-5)
+
+    def test_install_and_audit(self):
+        def norm():
+            return NS(weight=torch.ones(16, dtype=torch.float16), variance_epsilon=1e-6)
+
+        def layer():
+            return NS(
+                attention_conv=NS(),
+                mlp_conv=NS(),
+                input_layernorm=norm(),
+                post_attention_layernorm=norm(),
+                mlp=NS(gate_up_proj=None, act_fn=None, down_proj=None),
+            )
+
+        core = NS(layers=[layer() for _ in range(5)], norm=norm())
+        first_norm = core.layers[0].input_layernorm
+        wide["enable_fp32_residual"](core)
+        self.assertIs(first_norm, core.layers[0].input_layernorm)
+        self.assertTrue(all(item.attention_conv.fp32_output and item.mlp_conv.fp32_output for item in core.layers))
+        self.assertTrue(all(isinstance(item.input_layernorm, wide["DraftResidualNorm"]) for item in core.layers[1:]))
+        tracer = audit["DraftPrecisionAudit"].__new__(audit["DraftPrecisionAudit"])
+        tracer.width, tracer.buffers = 8, {}
+        core.norm.register_forward_hook(tracer._norm_hook(None, "4.mlp"))
+        x = torch.full((8, 16), 110000.0)
+        core.norm(x, x)
+        x.zero_()
+        self.assertTrue((tracer.buffers["4.mlp_out"] == 110000).all())
+        self.assertTrue((tracer.buffers["4.mlp_sum"] == 220000).all())
+
     def test_handoff(self):
         ids = torch.arange(112).reshape(7, 16) + 124160
         chosen = ids[:, 1]
@@ -60,7 +120,15 @@ class PrecisionTest(unittest.TestCase):
         layer = Layer()
         layer.self_attn = Layer()
         layer.mlp = torch.nn.Identity()
-        core = NS(mask_token_id=248077, fc=torch.nn.Identity(), hidden_norm=torch.nn.Identity(), layers=[layer])
+        layer.input_layernorm = torch.nn.Identity()
+        layer.post_attention_layernorm = torch.nn.Identity()
+        core = NS(
+            mask_token_id=248077,
+            fc=torch.nn.Identity(),
+            hidden_norm=torch.nn.Identity(),
+            norm=torch.nn.Identity(),
+            layers=[layer],
+        )
         runner = NS(input_batch=NS(req_ids=["fake"]), input_ids=NS(gpu=torch.arange(8)))
         proposer = NS(
             _groups=[group],
@@ -182,7 +250,12 @@ class PrecisionTest(unittest.TestCase):
                 )
                 stages.update(unary=unary, ids=ids, edge=scores[0, 0, 0])
                 stages["2.attention"] = torch.zeros_like(embed)
+                stages["2.mlp_out"] = torch.full_like(embed, torch.inf)
+                stages["2.mlp_sum"] = torch.full_like(embed, 65504)
                 result = audit["_check_reference"](root, root, context, q, stages)
+                json.dumps(result, allow_nan=False)
+                self.assertIsNone(result["peak_device_cpu"]["2.mlp_out"][0])
+                self.assertEqual(result["peak_device_cpu"]["2.mlp_sum"][0], 65504)
                 self.assertEqual(result["head_topk_overlap"], 16)
                 self.assertLess(result["edge_rel_l2"], 1e-5)
                 self.assertLess(result["head_rel_l2"], 1e-5)

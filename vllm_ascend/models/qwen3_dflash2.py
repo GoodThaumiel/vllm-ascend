@@ -64,6 +64,7 @@ class DFlashGroupedConv(nn.Module):
             raise ValueError(f"conv_group_size={group_size} must divide hidden_size={hidden_size}.")
         self.block_size = block_size
         self.fixed_310p = DFLASH_MRV1_LOADING.get()
+        self.fp32_output = False
         self.taps = taps
         self.group_size = group_size
         self.num_groups = hidden_size // group_size
@@ -101,6 +102,11 @@ class DFlashGroupedConv(nn.Module):
         return self._convolve(hidden_states, coefficients[:, 0], 0), coefficients[:, 1]
 
     def finish(self, hidden_states: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
+        if self.fp32_output:
+            # Widen before multiplying the two taps. A cast after finish is too late.
+            return grouped_draft_conv(
+                hidden_states.float(), coefficients.float(), self.base_kernel[1].float(), self.block_size
+            )
         return self._convolve(hidden_states, coefficients, 1)
 
 
