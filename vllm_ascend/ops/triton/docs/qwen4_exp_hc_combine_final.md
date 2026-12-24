@@ -15,7 +15,7 @@
 
 ### Optional vector path on A2
 
-The `hc_vector` TP4 trial launches one program per token, loading the four injection weights together and reusing the 2048-element block across channels. It accepts contiguous BF16 inputs with equal row counts from 1 through 8192 and a non-null injection. Arithmetic uses FP32 without FMA contraction. Other cases keep the existing dispatch. The existing custom op handles eager and capture warmup. Run `bash tools/qwen4_a2/run.sh check --kernel hc_vector` on an isolated test node for a numerical check. Hardware parity and performance on A2 remain unverified.
+The `hc_vector` TP4/TP8 trial launches one program per token, loading the four injection weights together and reusing the 2048-element block across channels. It accepts contiguous BF16 inputs with equal row counts from 1 through 8192 and a non-null injection. Arithmetic uses FP32 without FMA contraction. Other cases keep the existing dispatch. The existing custom op handles eager and capture warmup. Run `bash tools/qwen4_a2/run.sh check --kernel hc_vector` on an isolated test node for a numerical check. Hardware parity and performance on A2 remain unverified.
 
 ### Row-pair and fused-norm variants
 

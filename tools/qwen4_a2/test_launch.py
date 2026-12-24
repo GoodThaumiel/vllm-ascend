@@ -3,9 +3,11 @@
 
 import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import launch
 
@@ -15,9 +17,9 @@ tile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tile)
 
 
-class TestTP4(unittest.TestCase):
-    def cmd(self, mode, *kernel):
-        return launch.command(SimpleNamespace(mode=mode, model="/model", port=18791, kernel=kernel))
+class TestLaunch(unittest.TestCase):
+    def cmd(self, mode, *kernel, tp=4):
+        return launch.command(SimpleNamespace(tp=tp, mode=mode, model="/model", port=18791, kernel=kernel))
 
     def test_launch(self):
         for mode in ("native", "pc", "scheduled", "full"):
@@ -35,6 +37,26 @@ class TestTP4(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--block-size") + 1], "896")
             self.assertEqual("--scheduler-cls" in cmd, mode in ("scheduled", "full"))
             self.assertEqual("--additional-config" in cmd, mode == "full")
+
+    def test_tp8(self):
+        for mode in ("native", "pc", "scheduled", "full"):
+            cmd = self.cmd(mode, tp=8)
+            self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "8")
+            cmd[cmd.index("--tensor-parallel-size") + 1] = "4"
+            self.assertEqual(cmd, self.cmd(mode))
+
+    def test_check_propagates_tp(self):
+        for flags, tp in [([], 4), (["--tp", "4"], 4), (["--tp", "8"], 8)]:
+            args = ["launch.py", "check", *flags, "--kernel", "gmm_nz"]
+            probe = Mock()
+            with (
+                patch.object(sys, "argv", args),
+                patch.dict(sys.modules, {"probe": probe}),
+                patch.object(launch, "check_install") as check_install,
+            ):
+                launch.main()
+            check_install.assert_called_once_with(tp)
+            probe.check.assert_called_once_with(["gmm_nz"], tp)
 
     def test_kernel_selection(self):
         self.assertEqual(json.loads(self.cmd("full")[-1])["tp_kernel_overrides"], list(launch.KERNELS))

@@ -1,6 +1,22 @@
-# Qwen4-35B-A3B 在 910B4 上的 TP4 验证
+# Qwen4-35B-A3B 在 910B4 上的 TP4 与 TP8 验证
 
-此分支用于独立 A2 实验。先运行 `native`、`pc`、`scheduled`，验证原生推理与整块缓存，最后启用算子。四组均使用 TP4 BF16、同步调度、MTP3、MNBT 16384、最大长度 9216、最多 32 个序列。没有 910B4 板端成绩。
+此分支用于独立 A2 实验。先运行 `native`、`pc`、`scheduled`，验证原生推理与整块缓存，最后启用算子。四组默认使用 TP4，可用 `--tp 8` 切换到 TP8。均使用 BF16、同步调度、MTP3、MNBT 16384、最大长度 9216、最多 32 个序列。TP8 尚待 910B4 板端验证。
+
+## 从已跑通 full 的 TP4 环境升级
+
+在原工作目录和相同 A2 镜像中操作，先退出旧测试服务。保留已编译插件、配套核心与 TextGR 三个动态库。无需重新执行 `build.sh`。首次启动仍可能编译 Triton 内核并捕获新图。
+
+```bash
+git pull --ff-only
+bash tools/qwen4_a2/run.sh refresh
+model=/home/Qwen4-35B-A3B
+bash tools/qwen4_a2/run.sh check --tp 8 --kernel hc_vector --kernel gmm_nz --kernel textgr
+bash tools/qwen4_a2/run.sh full --tp 8 --model "$model" --benchmark
+```
+
+`refresh` 识别 56070bf 和 ec4d8d0 的插件，在 `build/q4a2` 创建私有副本，只替换 `ascend_config.py` 和 `ops/fused_moe/routed_experts.py`，验证后切换 `site` 软链接。若两个文件有额外定制，保留原目录并报错。重复执行不会重复复制相同版本。需要撤销更新时，停止服务，将 `build/q4a2/site` 指回命令打印的 `Previous site` 路径，再使用原版 TP4 命令。正常切回 TP4 只需改用 `--tp 4`。
+
+`check`、`native`、`pc`、`scheduled` 和 `full` 都接受 `--tp 4` 或 `--tp 8`。只让所选的独占设备对进程可见。在八卡容器测试 TP4 可先指定四张已分配设备的 `ASCEND_RT_VISIBLE_DEVICES`，切回 TP8 时恢复八卡可见。HCCL 的 BF16 求和值应为 TP4 的 10 或 TP8 的 36。单算子检查在设备 0 执行，QSA 仍需整网验证。TP8 首次验证请检查八个 rank、`PC geometry verified`、`GMM_PACK_OK TP8` 和 `TextGR ready`。若整网失败，按下文分组复测并在每条命令中保留 `--tp 8`。每组回放指定不同的输出目录。
 
 ## 已编译插件但 check 在 mrope_vit_setup 处失败
 
@@ -26,7 +42,7 @@ bash tools/qwen4_a2/run.sh check --kernel hc_vector --kernel gmm_nz --kernel tex
 
 ## 1. 准备和构建
 
-使用有四张独占 910B4 的 A2 开发容器，启动前确认容器内仅这四张卡可见。保留原 Qwen4 专用镜像对应的 vLLM `65ada0c40`、Transformers 5.19.0、torch 2.10.0、torch_npu 2.10.0.post7、Triton 3.6.0 和配套的 cann_ops_transformer。加载对应 A2 的 CANN 9.3.0.P253 开发环境，检查 `ASCEND_HOME_PATH`、`bisheng`、CMake、g++、Python 开发头以及驱动。调度器依赖该版 vLLM 的私有接口。
+使用独占 910B4 的 A2 开发容器，运行时可见卡数与并行度一致。保留原 Qwen4 专用镜像对应的 vLLM `65ada0c40`、Transformers 5.19.0、torch 2.10.0、torch_npu 2.10.0.post7、Triton 3.6.0 和配套的 cann_ops_transformer。加载对应 A2 的 CANN 9.3.0.P253 开发环境，检查 `ASCEND_HOME_PATH`、`bisheng`、CMake、g++、Python 开发头以及驱动。调度器依赖该版 vLLM 的私有接口。
 
 在全新检出目录执行，使用绝对路径指定可信模型目录。内网需提前同步 Catlass 子模块 `41bf90da655bba3c66d0acd7e00abe33960ecfd6` 至 `csrc/third_party/catlass`，并准备仓库 CMake 依赖缓存。脚本在缺少子模块时会尝试通过 Git 拉取。
 
@@ -38,11 +54,11 @@ bash tools/qwen4_a2/build.sh plugin
 bash tools/qwen4_a2/run.sh check
 ```
 
-`plugin` 以 `SOC_VERSION=ascend910b4` 编译 vLLM Ascend 和 ACLNN。wheel 解包到 `build/q4a2/site`，启动脚本将其置于 Python 搜索路径首位，不覆盖原镜像的 Python 包。构建和运行保持在同一检出目录，勿复用 A3 生成的 CMake 目录、算子目录或编译缓存。检查输出中的插件路径、设备编号和四个 `HCCL rank ... BF16 OK`。服务使用本机环回地址，HCCL 沿用容器网络配置。
+`plugin` 以 `SOC_VERSION=ascend910b4` 编译 vLLM Ascend 和 ACLNN。wheel 解包到 `build/q4a2/site`，启动脚本将其置于 Python 搜索路径首位，不覆盖原镜像的 Python 包。构建和运行保持在同一检出目录，勿复用 A3 生成的 CMake 目录、算子目录或编译缓存。检查输出中的插件路径、设备编号和每个 rank 的 `HCCL rank ... BF16 OK`。服务使用本机环回地址，HCCL 沿用容器网络配置。
 
 ## 2. 分组验证
 
-每次只运行一条启动命令，在第二个终端做回放。停止当前测试服务并确认四卡进程退出，再启动下一组。每次使用独立编译缓存。基线保留 A2 原生特性与默认块大小，请从日志记录实际值。TP4 下默认值可能与 TP2 不同。
+每次只运行一条启动命令，在第二个终端做回放。停止当前测试服务并确认各 rank 退出，再启动下一组。每次使用独立编译缓存。基线保留 A2 原生特性与默认块大小，请从日志记录实际值。不同 TP 档位的默认值可能不同。
 
 ```bash
 bash tools/qwen4_a2/run.sh native    --model "$model" --benchmark
@@ -52,12 +68,12 @@ bash tools/qwen4_a2/run.sh scheduled --model "$model" --benchmark
 
 | 模式 | 比较目的 | 观察点 |
 | --- | --- | --- |
-| native | A2 TP4 原生 | 模型加载、KV 容量、MTP3 和正常结束 |
+| native | A2 原生 | 模型加载、KV 容量、MTP3 和正常结束 |
 | pc | 单独指定 896 完整块 | 公共前缀典型命中 1792，记录实际命中分布 |
 | scheduled | 896 加 14/6 调度及私有检查点省略 | 首次调度出现 `PC geometry verified`，三个块尺寸均为 896、四组递归状态 |
 | full | scheduled 加四个试验开关 | 逐一定位算子收益，检查输出与回退日志 |
 
-当 TP4 的块尺寸、状态组数或整页分配不满足条件时，调度器会拒绝运行。不要删除保护断言。可先回到 `pc`，若 896 本身不适配则回到 `native`。Mamba 页填充会影响 KV 容量，检查抢占和并发上限。更改 MNBT、精度或 MTP 档位需要重新验证调度器。
+当所选并行度的块尺寸、状态组数或整页分配不满足条件时，调度器会拒绝运行。不要删除保护断言。可先回到 `pc`，若 896 本身不适配则回到 `native`。Mamba 页填充会影响 KV 容量，检查抢占和并发上限。更改 MNBT、精度或 MTP 档位需要重新验证调度器。
 
 ## 3. 可选算子
 
@@ -71,7 +87,7 @@ bash tools/qwen4_a2/run.sh full --model "$model" --benchmark
 
 使用 `scheduled --kernel gmm_nz` 可单独打开一个优化，可以重复传入不同的 `--kernel`。四个选项默认关闭。
 
-- `gmm_nz` 仅在 TP4 的 W13 和 W2 分片分别为 [256, 2048, 256]、[256, 128, 2048] 且 W13 为连续 BF16 ND 时转置预打包。完整回读相等才替换。检查 `GMM_PACK_OK`，形状或格式不匹配时打印 `TP4 GMM keeps native layout`。
+- `gmm_nz` 仅转置预打包连续 BF16 ND 的 W13。TP4 的 W13 和 W2 分片分别为 `[256,2048,256]` 和 `[256,128,2048]`，TP8 分别为 `[256,2048,128]` 和 `[256,64,2048]`。完整回读相等才替换。检查 `GMM_PACK_OK`，形状或格式不匹配时打印 `GMM keeps native layout`。
 - `hc_vector` 适用于 1 至 8192 行的连续 BF16 四通道最终合并。探针与 FP32 参考计算转 BF16 后对比。
 - `textgr` 记录 `TextGR ready` 和实际分核。1 至 128 行走 Dnkv，1024 至 16384 行走 Pgv，保留原有小图 NZ 路径。其他形状和不匹配的存储格式可走 CANN。探针对混合输出与注入权重进行逐位检查，覆盖跨界及尾块。
 - `qsa` 仅通过整网验证。此选项试启用原 A3/A5 的共享投影、紧凑索引和缓存写入。若出错或质量波动，先用 `scheduled --kernel hc_vector --kernel gmm_nz --kernel textgr` 隔离。
@@ -88,7 +104,7 @@ python3 tools/qwen4_a2/replay.py /data/flat.json /tmp/qr-native
 
 排除 C32 热机后，按 1、4、8、16、32 及反序回放，每档 10 倍并发条，共 1220 条。每组保留 `summary.csv` 与脱敏 `measurements.jsonl`。前缀命中率与 MTP 接受率均按 token 汇总。E2E 按请求汇总，包含不合格与触顶输出。比较同一份输入、同档配置的完整结果，复启重复测试。检查各档输出长度、自然停止且字段合格的比例、空输出、截断、抢占，并对不一致摘要做内网语义复核。排队、prefill 和 decode 是请求生命周期统计，包含 mix 的影响。
 
-910C TP2 参考结果为 PC 60.34% → 81.54%，平均 E2E 1832.33 → 1221.63 ms，格式合格且自停 96.72% → 95.41%。该组数字仅用于对照，不能当作 A2 TP4 的验收数据。
+910C TP2 参考结果为 PC 60.34% → 81.54%，平均 E2E 1832.33 → 1221.63 ms，格式合格且自停 96.72% → 95.41%。该组数字仅用于对照，不能当作 A2 的验收数据。
 
 ## 5. 回退和本地测试
 

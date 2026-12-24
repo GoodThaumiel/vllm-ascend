@@ -191,7 +191,7 @@ class HardwareCapability(Enum):
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
-    # Eligible for opt-in TP4 trial dispatch. Does not enable any kernel by default.
+    # Eligible for opt-in TP4/TP8 trial dispatch. Does not enable any kernel by default.
     TP_KERNEL_TRIAL = auto()
     # Run the decomposed TextGR projections with prepacked BF16 NZ weights.
     QWEN4EXP_TEXTGR_DECOMPOSED_NZ = auto()

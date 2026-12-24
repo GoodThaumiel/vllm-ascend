@@ -9,7 +9,7 @@ from vllm_ascend.device.hardware_profile import (
 
 
 def use_qsa_hotpath() -> bool:
-    """Use the platform default or the explicitly requested TP4 trial."""
+    """Use the platform default or the explicitly requested TP4/TP8 trial."""
     if tp_kernel_enabled("qsa"):
         return True
     return get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_QSA_HOTPATH)

@@ -43,7 +43,8 @@ def test_platform_and_sharding(monkeypatch):
         ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2)
     )
     trial._validate_tp_kernels(engine())
-    for vc in [engine(tp=2), engine(ep=True), engine(dtype="float16")]:
+    trial._validate_tp_kernels(engine(tp=8))
+    for vc in [engine(tp=2), engine(tp=16), engine(ep=True), engine(tp=8, ep=True), engine(dtype="float16")]:
         with pytest.raises(ValueError, match="TP4"):
             trial._validate_tp_kernels(vc)
     monkeypatch.setattr(

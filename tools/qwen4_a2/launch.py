@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local-only TP4 experiment. Use a fresh container exposing four assigned devices."""
+"""Local-only TP4 or TP8 experiment on dedicated 910B4 devices."""
 
 import argparse
 import json
@@ -26,7 +26,7 @@ def command(args):
         "--served-model-name",
         "perf35",
         "--tensor-parallel-size",
-        "4",
+        str(args.tp),
         "--dtype",
         "bfloat16",
         "--trust-remote-code",
@@ -60,7 +60,7 @@ def command(args):
     return cmd
 
 
-def check_install():
+def check_install(tp):
     import torch
     import torch_npu
     import vllm
@@ -71,9 +71,16 @@ def check_install():
     site = (Path(__file__).resolve().parents[2] / "build/q4a2/site").resolve()
     if not Path(_build_info.__file__).resolve().is_relative_to(site) or _build_info.__device_type__ != "A2":
         raise RuntimeError(f"Wrong A2 installation: {_build_info.__file__}")
-    if torch.npu.device_count() != 4:
-        raise RuntimeError("Expose exactly four dedicated NPUs to this test container")
-    for index in range(4):
+    if tp == 8:
+        from refresh import verify
+
+        verify(site)
+    visible = torch.npu.device_count()
+    if visible != tp:
+        raise RuntimeError(
+            f"TP{tp} needs {tp} dedicated visible NPUs, found {visible}. Check ASCEND_RT_VISIBLE_DEVICES."
+        )
+    for index in range(tp):
         name = torch.npu.get_device_name(index)
         if not name.lower().startswith("ascend910b4"):
             raise RuntimeError(f"Expected 910B4, got {name}")
@@ -85,6 +92,7 @@ def check_install():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["check", "native", "pc", "scheduled", "full"])
+    parser.add_argument("--tp", type=int, choices=(4, 8), default=4)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--port", type=int, default=18791)
     parser.add_argument("--kernel", choices=KERNELS, action="append", default=[])
@@ -92,10 +100,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.mode == "check":
-        check_install()
+        check_install(args.tp)
         from probe import check
 
-        check(args.kernel)
+        check(args.kernel, args.tp)
         return
     if args.model is None:
         parser.error("--model is required")
@@ -105,12 +113,12 @@ def main():
         return
     if not args.model.is_absolute() or not (args.model / "config.json").is_file():
         parser.error("Provide an absolute local model path with config.json")
-    check_install()
+    check_install(args.tp)
     if args.benchmark:
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
     else:
         os.environ.pop("VLLM_SERVER_DEV_MODE", None)
-    os.environ["VLLM_CACHE_ROOT"] = tempfile.mkdtemp(prefix=f"q4-{args.mode}-")
+    os.environ["VLLM_CACHE_ROOT"] = tempfile.mkdtemp(prefix=f"q4-tp{args.tp}-{args.mode}-")
     print("Cache directory", os.environ["VLLM_CACHE_ROOT"], flush=True)
     os.execvp(cmd[0], cmd)
 

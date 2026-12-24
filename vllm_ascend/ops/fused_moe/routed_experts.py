@@ -153,7 +153,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             if tp_kernel_enabled("gmm_nz"):
-                _pack_gate_up_tp4(layer)
+                _pack_gate_up_nz(layer)
 
     def apply(
         self,
@@ -677,21 +677,27 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         return routed_out
 
 
-def _pack_gate_up_tp4(layer) -> None:
-    """Pack only the BF16 35B TP4 local expert shard, once at model load."""
+def _pack_gate_up_nz(layer) -> bool:
+    """Pack only the BF16 35B local expert shard, once at model load."""
+    tp = layer.moe_config.tp_size
+    if tp not in (4, 8):
+        logger.warning_once("TP%d GMM keeps native layout: unsupported expert partition", tp)
+        return False
+    width = 512 // tp
     weight = layer.w13_weight
     if (
         weight.dtype != torch.bfloat16
-        or tuple(weight.shape) != (256, 2048, 256)
-        or tuple(layer.w2_weight.shape) != (256, 128, 2048)
+        or tuple(weight.shape) != (256, 2048, 2 * width)
+        or tuple(layer.w2_weight.shape) != (256, width, 2048)
         or not weight.is_contiguous()
         or int(torch_npu.get_npu_format(weight)) != 2
     ):
-        logger.warning_once("TP4 GMM keeps native layout: W13=%s W2=%s", weight.shape, layer.w2_weight.shape)
-        return
+        logger.warning_once("TP%d GMM keeps native layout: W13=%s W2=%s", tp, weight.shape, layer.w2_weight.shape)
+        return False
     packed = torch_npu.npu_format_cast(weight.data.transpose(1, 2).contiguous(), ACL_FORMAT_FRACTAL_NZ)
     restored = torch_npu.npu_format_cast(packed, 2).transpose(1, 2)
     if int(torch_npu.get_npu_format(packed)) != ACL_FORMAT_FRACTAL_NZ or not torch.equal(restored, weight.data):
-        raise RuntimeError("TP4 expert gate/up NZ round-trip failed")
+        raise RuntimeError(f"TP{tp} expert gate/up NZ round-trip failed")
     weight.data = packed.transpose(1, 2)
-    logger.info_once("GMM_PACK_OK TP4 W13=%s stride=%s", weight.shape, weight.stride())
+    logger.info_once("GMM_PACK_OK TP%d W13=%s stride=%s", tp, weight.shape, weight.stride())
+    return True

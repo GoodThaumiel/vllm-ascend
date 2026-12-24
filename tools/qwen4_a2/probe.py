@@ -1,23 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Four-rank HCCL smoke test, followed by optional isolated operator checks on rank 0."""
+"""TP4/TP8 HCCL smoke test, followed by optional isolated operator checks on rank 0."""
 
 import tempfile
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 import torch_npu
 
 
-def _rank(rank, init_method):
+def _rank(rank, init_method, tp):
     torch.npu.set_device(rank)
-    dist.init_process_group("hccl", init_method=init_method, rank=rank, world_size=4, timeout=timedelta(seconds=120))
+    dist.init_process_group("hccl", init_method=init_method, rank=rank, world_size=tp, timeout=timedelta(seconds=120))
     try:
         x = torch.full((4096,), rank + 1, device=f"npu:{rank}", dtype=torch.bfloat16)
         dist.all_reduce(x)
         torch.npu.synchronize()
-        torch.testing.assert_close(x.cpu(), torch.full_like(x.cpu(), 10), rtol=0, atol=0)
+        torch.testing.assert_close(x.cpu(), torch.full_like(x.cpu(), tp * (tp + 1) // 2), rtol=0, atol=0)
         print(f"HCCL rank {rank} BF16 OK", flush=True)
     finally:
         dist.destroy_process_group()
@@ -76,32 +77,38 @@ def _hc():
         print("HC vector OK", rows, flush=True)
 
 
-def _gmm():
-    weight = _rand(256, 2048, 256)
-    packed = torch_npu.npu_format_cast(weight.transpose(1, 2).contiguous(), 29)
-    if torch_npu.get_npu_format(packed) != 29:
-        raise RuntimeError("NZ storage unavailable")
-    _equal(weight, torch_npu.npu_format_cast(packed, 2).transpose(1, 2).contiguous())
-    for rows in (32, 256, 1024):
+def _gmm(tp):
+    from vllm_ascend.ops.fused_moe.routed_experts import _pack_gate_up_nz
+
+    width = 512 // tp
+    weight = _rand(256, 2048, 2 * width)
+    layer = SimpleNamespace(
+        moe_config=SimpleNamespace(tp_size=tp),
+        w13_weight=torch.nn.Parameter(weight, requires_grad=False),
+        w2_weight=torch.empty(256, width, 2048, dtype=torch.bfloat16, device="meta"),
+    )
+    if not _pack_gate_up_nz(layer):
+        raise RuntimeError(f"TP{tp} GMM probe did not pack W13")
+    for rows in (32, 128, 256, 1024):
         x = _rand(rows, 2048)
         counts = torch.bincount(torch.randint(0, 256, (rows,)), minlength=256).to("npu")
         results = [
             torch_npu.npu_grouped_matmul(
                 x=[x], weight=[w], bias=None, split_item=2, group_list_type=1, group_type=0, group_list=counts
             )[0]
-            for w in (weight, packed.transpose(1, 2))
+            for w in (weight, layer.w13_weight.data)
         ]
         _equal(*results)
         print("GMM NZ OK", rows, flush=True)
 
 
-def check(kernels):
+def check(kernels, tp):
     with tempfile.TemporaryDirectory() as folder:
-        torch.multiprocessing.spawn(_rank, args=((Path(folder) / "store").as_uri(),), nprocs=4)
+        torch.multiprocessing.spawn(_rank, args=((Path(folder) / "store").as_uri(), tp), nprocs=tp)
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = True
     torch.manual_seed(1223)
     for name in kernels:
         if name == "qsa":
             raise ValueError("QSA needs full-model replay; no isolated probe")
-        {"hc_vector": _hc, "gmm_nz": _gmm, "textgr": _textgr}[name]()
+        {"hc_vector": _hc, "gmm_nz": lambda: _gmm(tp), "textgr": _textgr}[name]()
