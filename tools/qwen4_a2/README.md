@@ -2,6 +2,28 @@
 
 此分支用于独立 A2 实验。先运行 `native`、`pc`、`scheduled`，验证原生推理与整块缓存，最后启用算子。四组均使用 TP4 BF16、同步调度、MTP3、MNBT 16384、最大长度 9216、最多 32 个序列。没有 910B4 板端成绩。
 
+## 已编译插件但 check 在 mrope_vit_setup 处失败
+
+从 56070bf 升级时，仓库源码和已解包的插件目录是两个副本。停止当前测试服务，在仓库根目录执行下面的命令，保留已编译的 A2 二进制。更新前应确认本地没有对目标文件做过其他定制。
+
+```bash
+git pull --ff-only
+install -m 644 vllm_ascend/ops/__init__.py build/q4a2/site/vllm_ascend/ops/__init__.py
+bash tools/qwen4_a2/run.sh doctor
+```
+
+仅缺 ViT 模块时跳过该可选注册，其他 Triton 路径仍可导入。原版 vLLM 0.30.0 还缺少插件使用的 KV 规划、PLE 和调度器接口。`doctor` 不初始化 NPU，会列出关键接口和已安装依赖，无法替代实际模型加载。优先使用按仓库 Dockerfile 构建的配套 A2 Qwen4 环境。
+
+若仅 vLLM 核心不匹配，可在现有试验容器中隔离安装。离线包是上游 vllm-project/vllm 提交 `65ada0c40e18d1100deee9c3deb351326a309e82` 的 git archive，脚本校验所附归档的 SHA-256。仅使用已安装依赖和构建工具，包括 setuptools、setuptools-scm、setuptools-rust、wheel、torch 与 packaging。保留 A2 版 torch_npu 和 CANN。普通 GitHub 下载包的压缩格式与此归档不同。
+
+```bash
+bash tools/qwen4_a2/pair_core.sh /tmp/vllm-65ada0c40.tar.gz
+bash tools/qwen4_a2/run.sh doctor
+bash tools/qwen4_a2/run.sh check --kernel hc_vector --kernel gmm_nz --kernel textgr
+```
+
+脚本通过 `VLLM_TARGET_DEVICE=empty` 安装 vLLM 核心到独立目录，不重编 vllm-ascend。它不会自动升级依赖。检查 `Loaded vLLM path` 是否位于 `build/q4a2/engine.*/site`，核对 `Review dependency`，有差异时优先换配套镜像。只有本目录的 run.sh 选择私有核心。回退可在停止本轮服务后用 `unlink build/q4a2/core` 移除该软链接。单独更新核心的 Linux 构建及四卡推理尚待板端验证。
+
 ## 1. 准备和构建
 
 使用有四张独占 910B4 的 A2 开发容器，启动前确认容器内仅这四张卡可见。保留原 Qwen4 专用镜像对应的 vLLM `65ada0c40`、Transformers 5.19.0、torch 2.10.0、torch_npu 2.10.0.post7、Triton 3.6.0 和配套的 cann_ops_transformer。加载对应 A2 的 CANN 9.3.0.P253 开发环境，检查 `ASCEND_HOME_PATH`、`bisheng`、CMake、g++、Python 开发头以及驱动。调度器依赖该版 vLLM 的私有接口。

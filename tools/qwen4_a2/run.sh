@@ -4,7 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 site=$(realpath ../../build/q4a2/site)
 test -f "$site/vllm_ascend/_build_info.py" || { echo 'Build the A2 plugin first' >&2; exit 1; }
+if [[ -d ../../build/q4a2/core/vllm ]]; then
+    core=$(realpath ../../build/q4a2/core)
+    export PYTHONPATH="$core${PYTHONPATH:+:$PYTHONPATH}"
+    export PATH="$core/bin:$PATH"
+fi
 export PYTHONPATH="$site${PYTHONPATH:+:$PYTHONPATH}"
+if [[ ${1:-} == doctor ]]; then
+    exec python3 doctor.py
+fi
 export VLLM_WORKER_MULTIPROC_METHOD=spawn HF_HUB_OFFLINE=1
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True

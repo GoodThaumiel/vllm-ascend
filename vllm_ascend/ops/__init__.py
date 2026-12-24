@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from importlib import import_module
+
 import torch
 from vllm.triton_utils import HAS_TRITON
 
@@ -23,11 +25,16 @@ import vllm_ascend.ops.layernorm  # noqa
 import vllm_ascend.ops.register_custom_ops  # noqa
 
 if HAS_TRITON:
-    from vllm.model_executor.layers.rotary_embedding import mrope_vit_setup
-
-    # vLLM v0.32.0 has only the legacy function; its fix lives on the release branch.
-    if hasattr(mrope_vit_setup, "VitMropeSetup"):
-        import vllm_ascend.ops.mrope_vit_setup  # noqa: F401
+    # Older vLLM builds omit the ViT module or expose only the legacy function.
+    _VIT_MROPE_MODULE = "vllm.model_executor.layers.rotary_embedding.mrope_vit_setup"
+    try:
+        mrope_vit_setup = import_module(_VIT_MROPE_MODULE)
+    except ModuleNotFoundError as exc:
+        if exc.name != _VIT_MROPE_MODULE:
+            raise
+    else:
+        if hasattr(mrope_vit_setup, "VitMropeSetup") and hasattr(mrope_vit_setup, "_vit_mrope_setup_kernel"):
+            import vllm_ascend.ops.mrope_vit_setup  # noqa: F401
 
     import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope
     import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_rope  # noqa
