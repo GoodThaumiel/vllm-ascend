@@ -251,3 +251,25 @@ cat "$out/mrv2_tp4.json"
 - `can_skip` 为初始化后的判断，`skip` 和 `require` 统计实际分支。`length` 含 CPU 更新及原有等待，`producer` 含回读判断和命中时的异步提交，`record` 统计实际记录完成事件的次数，`wait` 计时原有事件同步。没有额外的逐步同步，无法据此测量纯 D2H 传输时长。
 - `attention` 计时目标模型的 prepare_attn，`qsa` 汇总索引元数据构造，`qsa_work` 与 `qsa_plain` 按是否传入 k_work 缓冲区区分。时间包含主机下发，不能当作设备 kernel 时长。
 - `placement` 和 `after` 是预热后和最后一次插桩后的快照。tid 为当前线程，threads 记录当前及可按名字识别的下发线程的名称、允许 CPU 列表和最近运行的 CPU。mems 是允许的内存节点，nodes 是 NUMA 节点与 CPU 的映射，masks 是各绑核范围的线程数。cgroup 尽可能读取配额和限流计数。缺失项代表不可读。脚本不修改亲和性，快照无法证明整个执行期间的实际驻留位置。
+
+### QSA 固定宽度 Decode 的 AscendC 融合
+
+可选实验。复用已构建的 A2 插件与 65ada0c40 核心，仅在本机用匹配的 CANN、PyTorch 和 torch-npu 编译两个小型动态库。无需重编 vLLM Ascend。通过 910C 双 die 上板测试后仍须独立验证 B4 的编译、整数输出和整网结果。先在仓库根目录设置模型绝对路径 `model`，选择已独占的四张空闲设备并设置 `ASCEND_RT_VISIBLE_DEVICES`。
+
+```bash
+bash tools/qwen4_a2/qsa_decode/build.sh
+out=/tmp/q4-qsa-$(date +%s)
+bash tools/qwen4_a2/run.sh qsa-micro --graph --out "$out-micro.json"
+bash tools/qwen4_a2/run.sh qsa-compare --tp 4 --model "$model" --out "$out"
+cat "$out/qsa_tp4.json"
+```
+
+- 第一步编译到 build/qsa_decode 的新目录并切换 current。不要在正在运行的测试中途切换版本。
+- 单设备探针使用当前可见设备中的第一个。原版和融合版都按每次依次构造环形与压缩两组 metadata 计时。runs 的键 0 为 Torch，其余数字为计算块数，额外一个 AIV 块可并行清理 slot 尾部。每个样本依次为主机提交、设备流事件及含同步墙钟时间，单位 µs。直接调用的事件区间会包含主机供给间隙。可选的 graph_us 在图内展开 8 次、每轮回放 15 次，另校验改变设备端序列长度后输出随之更新。
+- 模型对照默认使用 reference、40 层、4K 合成输入、TP4 BF16、MTP3，C8/1/4/16/32，各 4 组交替次序。可用 `--batches 8` 缩短测试。验证轮每个命中分别运行融合版和 Torch，精确比较位置、请求号、可见块、完整槽位和 k_work。性能轮关闭逐步校验，以每步最大 rank 事件时间为准，forward_worker_ms 的两列分别为主干 Forward 和含采样的 Worker。matched 是每对测量轮结束时各请求生成 token 序列摘要是否相同，不代表业务质量评测。保留 qsa_steps.jsonl 以追踪早停、上下文和每步偏差。
+
+回传 `qsa_tp4.json` 和微基准 JSON 即可。请检查 verified 两类调用均非零，matched 是否逐轮一致。若提示 Missing QSA hits，请保留 qsa_steps.jsonl 和日志中的 qsa miss。TP2 环境从仓库根目录用 `python3 tools/qwen4_a2/layer_profile.py --qsa-decode --tp 2 --model "$model" --lengths 4096 --batches 8 1 4 16 32 --steps 8 --repeats 4 --out "$out"`。要求预先加载配套的 910C 核心和插件，仅运行时可见两个已分配的 die。
+
+通过本机验证后如需在独立测试服务启用，可在现有 `run.sh full` 命令中追加 `--qsa-decode`。此开关选用派生自 NPUWorker 的 worker，在标准图预热后替换本进程 QSA 索引构造入口。原始服务命令保持原行为。去掉开关即回退，无需变动插件安装。只应在使用本目录配套版本的专用测试环境中使用。
+
+固定路径针对 1–32 请求、每请求 4 个验证位置、压缩比 4 及对应环形缓存。兼容 int32 和 int64 原槽掩码，读取设备端实际序列长度和查询边界。预填充、混合批次、CPU 端存在零长度或非等宽请求、PCP、已有映射缓存和不支持的布局走原构造器。原位更新仅用于模型预分配的独立输出区。不要改变图回放所用的输入地址、复用未完成的输出或单独替换动态库。

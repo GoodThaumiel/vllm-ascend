@@ -57,6 +57,10 @@ def command(args):
         cmd.extend(["--scheduler-cls", SCHEDULER])
     if kernels:
         cmd.extend(["--additional-config", json.dumps({"tp_kernel_overrides": kernels})])
+    if getattr(args, "qsa_decode", False):
+        if args.mode != "full":
+            raise ValueError("--qsa-decode requires full mode")
+        cmd.extend(["--worker-cls", "qsa_serve.QsaWorker"])
     return cmd
 
 
@@ -96,9 +100,12 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--port", type=int, default=18791)
     parser.add_argument("--kernel", choices=KERNELS, action="append", default=[])
+    parser.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
     parser.add_argument("--benchmark", action="store_true", help="Enable cache reset only for the isolated test server")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.qsa_decode and args.mode != "full":
+        parser.error("--qsa-decode requires full mode")
     if args.mode == "check":
         check_install(args.tp)
         from probe import check
@@ -114,6 +121,12 @@ def main():
     if not args.model.is_absolute() or not (args.model / "config.json").is_file():
         parser.error("Provide an absolute local model path with config.json")
     check_install(args.tp)
+    if args.qsa_decode:
+        from qsa_fast import LIBRARY
+
+        if not LIBRARY.is_file():
+            parser.error("Run bash tools/qwen4_a2/qsa_decode/build.sh first")
+        os.environ["PYTHONPATH"] = str(Path(__file__).resolve().parent) + os.pathsep + os.environ["PYTHONPATH"]
     if args.benchmark:
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
     else:

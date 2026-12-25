@@ -100,7 +100,7 @@ def options(args, directory):
     return cfg
 
 
-def wave(llm, length, c, stagger, steps, input_seed):
+def wave(llm, length, c, stagger, steps, input_seed, tokens_out=None):
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -129,6 +129,8 @@ def wave(llm, length, c, stagger, steps, input_seed):
         for out in outputs:
             if out.outputs and out.outputs[0].token_ids:
                 ready.add(out.request_id)
+                if tokens_out is not None:
+                    tokens_out[out.request_id] = list(out.outputs[0].token_ids)
         if any(out.finished for out in outputs):
             print(
                 "early finish",
@@ -201,14 +203,19 @@ def execute(args):
     opts = options(args, directory)
     if args.mrv2:
         opts["worker_extension_cls"] = "mrv2_probe.LightTiming"
+    if args.qsa_decode:
+        opts["worker_extension_cls"] = "qsa_worker.QsaTiming"
     llm = LLM(**opts)
     ranks = llm.collective_rpc("q4_begin_timing", args=(args.depth,))
     if sorted(ranks) != list(range(args.tp)):
         raise RuntimeError("Rank setup failed")
     wave(llm, 2048, 1, False, 2, args.input_seed)
     timings(llm, args.tp)
-    if args.mrv2:
-        from mrv2_probe import run
+    if args.mrv2 or args.qsa_decode:
+        if args.qsa_decode:
+            from qsa_worker import run
+        else:
+            from mrv2_probe import run
 
         try:
             run(llm, args, wave, timings)
@@ -279,6 +286,7 @@ def main():
     p.add_argument("--steps", type=int, default=6)
     p.add_argument("--trace", choices=("all", "focus", "none"), default="all")
     p.add_argument("--mrv2", action="store_true", help="Paired C8 4K host probe on a 12-layer reference model")
+    p.add_argument("--qsa-decode", action="store_true", help="Paired 40-layer Decode with AscendC QSA metadata")
     p.add_argument("--exact", action="store_true", help="Run the real 40-layer model instead of estimating")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--report-only", action="store_true")
@@ -287,6 +295,10 @@ def main():
     os.umask(0o077)
     if not args.out.is_absolute():
         p.error("--out must be absolute")
+    if args.qsa_decode:
+        if args.mrv2 or args.report_only or args.depth not in (None, 40):
+            p.error("--qsa-decode runs a standalone 40-layer comparison")
+        args.exact, args.trace = True, "none"
     if args.mrv2:
         if args.exact or args.report_only or args.preset != "reference" or args.depth not in (None, 12):
             p.error("--mrv2 uses the 12-layer reference model only")
@@ -365,7 +377,7 @@ def main():
             paths = [tmp, str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH", "")]
             env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), VLLM_CACHE_ROOT=str(folder / "cache"))
             subprocess.run([sys.executable, __file__, *sys.argv[1:], "--depth", str(depth)], env=env, check=True)
-    if args.mrv2:
+    if args.mrv2 or args.qsa_decode:
         return
     if args.trace != "none":
         analyse(args.out)
