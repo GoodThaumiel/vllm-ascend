@@ -186,3 +186,28 @@ python3 tools/qwen4_a2/compare_layers.py /data/tp2-key.json "$out/key.json" --ou
 bash tools/qwen4_a2/run.sh layers --model "$model" --out "${out}-8k32" \
   --devices 0,1,2,3,4,5,6,7 --lengths 8192 --batches 32 --input-seed 42
 ```
+
+### 已有轨迹的 Decode 离线分析
+
+在仓库根目录运行。只用 Python 3.10+ 标准库和 CPU，不调用 NPU、不改原始记录、不需要重新编译。传入原始 layers 输出根目录，下面应有 tp4 或 tp8。需要已经解析完成的 ASCEND_PROFILER_OUTPUT，只有 summary.zip 或 key.json 时无法恢复事件边界。
+
+```bash
+python3 tools/qwen4_a2/decode_timeline.py "$out"
+```
+
+默认读取 4096 token、C8 和 C32 的 4 层与 12 层数据。每个 TP 输出一个 `$out/decode_timeline/decode_tpN.json` 用于回传。较大的 detail_tpN.json 用于本地逐步复核。另选场景时使用 `--length 8192 --batches 8 16 --out "$out/decode_8k"`。输出目录须为新目录。只分析自己可信且已停止写入的轨迹。
+
+可直接检查的原始文件如下，示例目录为 `$out/tp4/d12/profiles/l4096_c8_s0/`。
+
+- `steps.json` 给出抓取轮的逐 rank 设备事件时长和调度形状。上两级的 `events.jsonl` 为独立计时轮。
+- `*ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv` 给出每个 kernel、stream 及起止时间。用有完整主干 GMM 的词表 GatherV2 区分主模型和草稿。按 Name 匹配 `communication.json` 内的 collective 可分别查看两个 AR 的 Wait、Synchronization 与 Transit。可用 `trace_view.json` 查看时间线。
+- `ascend_pytorch_profiler*.db` 的 TASK 和 CANN_API 补充设备记录、拷贝、图执行与部分主机下发证据。若数据库缺失、计时边界不唯一或场景缺失，脚本保留可用结果，提示部分缺测并非零退出。请检查 db、matched 及 errors。无启动映射时不解释 pre_before_launch。
+- 另可从 `$out/tp4/summary/communication.csv` 筛选 phase=decode、transition=False、stagger=0。first_two_ar_wait_ms 已包含在 wait_ms 中，interval_ms 为连续两次主模型 embedding 的间隔。
+
+口径及限制如下。
+
+- 排除首个满批切换步和没有下一步边界的最后一步。三个同流 EVENT RECORD 须同时匹配该步的 Forward 与 Worker，两个误差均不超过 2.5 微秒。存在相距超过 5 微秒的多解则拒绝。max_err_ns 单位为纳秒，其他时间为毫秒。先核对 pad、depth、steps、plan 和 matched。
+- unprofiled 采用计时轮逐步最大 rank，沿用原表全量满批样本。max_fwd_rank 采用抓取轮每步 Forward 最大的 rank，按 pre_embed、embed_to_ar1、ar1_span、ar1_to_ar2、ar2_span、ar2_end_to_fwd 分段。mean 为所有 rank 步的均值。抓取轮会增加时延，不能把其中一段直接从计时轮扣除。
+- pre_embed 以首次 GDN 准备、QSA 长度准备和主模型词表 GatherV2 为界。pre_gap 为计算、通信及可见异步拷贝时间并集没有覆盖的部分。gaps 按空隙后的算子归类，不能解读成该算子的执行时间。pre_gap_mapped 是能关联到下个启动 API 的空隙，pre_before_launch 是其中早于该 API 开始的部分，不能等同于 Python 时间。models 是 Forward 内 MODEL_EXECUTE 计数。
+- ranks 按 rank 编号排列，字段见 rank_columns。offset 为同一步同一标记相对最早 rank 的延后时间。skew 的 spread 为逐步极差的平均值。late 列出每步两次 AR 最晚进入的 rank。arrival_wait_mae 是 Wait 与距最晚到达时间之差的绝对值均值。用结束时间离散度检查对时和重叠，跨卡时间戳未独立校准。等得久可能因为到得早。
+- layers 用每层首个 TextGR 至下层首个 TextGR 切分，并校验每段两次 GMM，末层止于最终 TextGR。fwd_to_logits_ag_end 止于主干末次 GMM 后首个 AllGather 结束，ag_end_to_draft 包含采样相关工作。draft1、draft2 用连续草稿 embedding 切分，draft3_tail 含收尾。上述区间是时间线近似，不能视为纯算子自耗时。
