@@ -211,3 +211,24 @@ python3 tools/qwen4_a2/decode_timeline.py "$out"
 - pre_embed 以首次 GDN 准备、QSA 长度准备和主模型词表 GatherV2 为界。pre_gap 为计算、通信及可见异步拷贝时间并集没有覆盖的部分。gaps 按空隙后的算子归类，不能解读成该算子的执行时间。pre_gap_mapped 是能关联到下个启动 API 的空隙，pre_before_launch 是其中早于该 API 开始的部分，不能等同于 Python 时间。models 是 Forward 内 MODEL_EXECUTE 计数。
 - ranks 按 rank 编号排列，字段见 rank_columns。offset 为同一步同一标记相对最早 rank 的延后时间。skew 的 spread 为逐步极差的平均值。late 列出每步两次 AR 最晚进入的 rank。arrival_wait_mae 是 Wait 与距最晚到达时间之差的绝对值均值。用结束时间离散度检查对时和重叠，跨卡时间戳未独立校准。等得久可能因为到得早。
 - layers 用每层首个 TextGR 至下层首个 TextGR 切分，并校验每段两次 GMM，末层止于最终 TextGR。fwd_to_logits_ag_end 止于主干末次 GMM 后首个 AllGather 结束，ag_end_to_draft 包含采样相关工作。draft1、draft2 用连续草稿 embedding 切分，draft3_tail 含收尾。上述区间是时间线近似，不能视为纯算子自耗时。
+
+### Decode 的 CPU 与 Runtime 离线分析
+
+复用上一轮完整 layers 输出，CPU 上使用 Python 3.10+ 标准库。无需编译、启动服务或访问 NPU。输入必须是可信、已经完成解析且不再写入的结果目录，包含 plan.json、events.jsonl、steps.json、kernel_details.csv、communication.json 和各 rank 的 ascend_pytorch_profiler*.db。仅有 summary 或 decode_tp4.json 时无法还原 CPU 操作。
+
+```bash
+# 默认 TP4，12 层，4096 token，C8，取 rank 1 和 3
+python3 tools/qwen4_a2/decode_host.py "$out"
+cat "$out/host_tp4_d12_l4096_c8/host_tp4.json"
+
+# 910C 参考侧取同场景的 rank 0、1
+python3 tools/qwen4_a2/decode_host.py "$ref" --tp 2
+```
+
+只需传回 host_tp4.json。detail_tp4.json 留在本地，含逐步完整计数。目录已存在时请用 `--out` 指定新目录。可选 `--ranks 1 3 --depth 12 --length 4096 --batch 8`。若有缺失或歧义，脚本非零退出，请保留报错与部分 JSON。工具以同机时间轴分析，跨 rank 偏移未做额外对时。
+
+- 复用 decode_timeline.py 的稳态满批步及同流事件三元组。把 TASK 的 connectionId 连到 CANN_API，再用同线程覆盖该调用的 Dequeue 和 CONNECTION_IDS 关联生产线程的 Enqueue。图执行取 MODEL_EXECUTE 对应的 API。主线程表示发起入队的线程，下发线程表示处理 GDN 的出队线程。
+- offsets 是 rank_order 首个 rank 减第二个 rank 的逐步时间差，正值表示前者更晚。lag 为设备标记减主机入队起点，submit 为 CANN 调用起点减入队起点，图执行直接以 API 起点为主机标记。设备入口至 GDN 时长等于 parts.input 加 lag.gdn 再减 lag.entry。不要把 CPU 工作和设备重叠部分重复相加。
+- windows 使用 window_columns 的列顺序。cpu_input 从入口事件入队到首次 GDN 入队，cpu_meta 从 GDN 至 Embedding，cpu_embed 从 Embedding 至第一次 AR 入队，cpu_bridge 从第一次 AR 入队到图启动 API。cpu_mapping 是 cpu_input 中从首次 token 映射提交起的子区间。device_input 和 device_bridge 以设备的入口到 GDN、第一次 AR 结束到图执行为窗口，统计此时 CPU 上可见的活动，可能包括流水中的其他工作。
+- 每个线程独立计算，裁剪跨界调用，重叠区间优先分配给最内层 Runtime API，再给入队或出队及 PyTorch 算子。unseen 为没有相应 CPU 记录的时间，不能据此区分 Python、调度抢占和其他未埋点执行。sync 是名称含 Synchronize 的 API 区间并集，不能当作所有等待。queue_avg 和 queue_max 按配对调用从入队结束到出队开始统计，重叠取零，按步取平均。
+- hot 按窗口列出主要 CPU 操作、Runtime 调用和较大的 rank 差异。各行依 rank_order 交替为每步次数和独占毫秒。main_gaps 用前后操作标记无记录区间，次数列占位为 0。核查 queue_unmatched、errors 和 max_err_ns 后再配对。除 max_err_ns 外时间单位为毫秒。各线程耗时不可相加。对照 unprofiled_max_fwd 和 profiled_max_fwd 时，注意两者使用全 TP 最大 rank，且有不同的采集开销和窗口。
