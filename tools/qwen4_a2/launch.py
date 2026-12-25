@@ -12,6 +12,7 @@ SCHEDULER = "vllm_ascend.models.qwen4_exp.rewrite_scheduler.RewriteScheduler"
 
 
 def command(args):
+    wide = getattr(args, "wide", False)
     kernels = KERNELS if args.mode == "full" else tuple(args.kernel)
     if args.kernel and args.mode != "scheduled":
         raise ValueError("--kernel is only for scheduled mode")
@@ -35,11 +36,11 @@ def command(args):
         "--mamba-ssm-cache-dtype",
         "bfloat16",
         "--max-model-len",
-        "9216",
+        "17408" if wide else "9216",
         "--max-num-batched-tokens",
         "16384",
         "--max-num-seqs",
-        "32",
+        "64" if wide else "32",
         "--gpu-memory-utilization",
         "0.90",
         "--enable-prefix-caching",
@@ -57,10 +58,11 @@ def command(args):
         cmd.extend(["--scheduler-cls", SCHEDULER])
     if kernels:
         cmd.extend(["--additional-config", json.dumps({"tp_kernel_overrides": kernels})])
-    if getattr(args, "qsa_decode", False):
+    wide_kernel = getattr(args, "qsa_wide", False)
+    if getattr(args, "qsa_decode", False) or wide_kernel:
         if args.mode != "full":
-            raise ValueError("--qsa-decode requires full mode")
-        cmd.extend(["--worker-cls", "qsa_serve.QsaWorker"])
+            raise ValueError("QSA metadata options require full mode")
+        cmd.extend(["--worker-cls", "qsa_serve.WideQsaWorker" if wide_kernel else "qsa_serve.QsaWorker"])
     return cmd
 
 
@@ -100,12 +102,15 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--port", type=int, default=18791)
     parser.add_argument("--kernel", choices=KERNELS, action="append", default=[])
-    parser.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
+    parser.add_argument("--wide", action="store_true", help="Use the 17408 context, 64-sequence profile in any mode")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--qsa-wide", action="store_true", help="Enable QSA for variable-width batches up to 16K rows")
+    group.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
     parser.add_argument("--benchmark", action="store_true", help="Enable cache reset only for the isolated test server")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if args.qsa_decode and args.mode != "full":
-        parser.error("--qsa-decode requires full mode")
+    if (args.qsa_decode or args.qsa_wide) and args.mode != "full":
+        parser.error("QSA metadata options require full mode")
     if args.mode == "check":
         check_install(args.tp)
         from probe import check
@@ -121,7 +126,7 @@ def main():
     if not args.model.is_absolute() or not (args.model / "config.json").is_file():
         parser.error("Provide an absolute local model path with config.json")
     check_install(args.tp)
-    if args.qsa_decode:
+    if args.qsa_decode or args.qsa_wide:
         from qsa_fast import LIBRARY
 
         if not LIBRARY.is_file():

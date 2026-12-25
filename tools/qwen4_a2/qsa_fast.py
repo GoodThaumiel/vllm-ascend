@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Qwen4 fixed-width decode for the paired vLLM core."""
+"""Opt-in Qwen4 QSA index construction for the paired vLLM core."""
 
 from collections import Counter
 from pathlib import Path
@@ -9,26 +9,29 @@ import torch
 LIBRARY = Path(__file__).resolve().parents[2] / "build/qsa_decode/current/bridge.so"
 
 
-def eligible(meta, block, ratio, ring, work):
+def eligible(meta, block, ratio, ring, work, wide=False):
     n = meta.num_reqs
     width = meta.num_actual_tokens
-    if not (1 <= n <= 32 and width == n * 4 and meta.max_query_len == 4):
+    if not (1 <= n <= 64 and 1 <= width <= 16384):
+        return False
+    if not wide and not (n <= 32 and width == n * 4 and meta.max_query_len == 4):
         return False
     if not 0 < block <= 65536:
         return False
     if ring:
         if ratio != 1 or work is not None or not 0 < ring <= 65536:
             return False
-    elif ratio != 4 or work is None or work.shape != (7 * n // 4, 2):
+    elif ratio != 4 or work is None or work.shape != ((width + 3 * n) // 4, 2):
         return False
-    flags = meta.is_prefilling
     starts = meta.query_start_loc_cpu
-    if flags is None or flags.device.type != "cpu" or starts.device.type != "cpu":
+    if starts.device.type != "cpu" or not 2 <= starts.numel() <= n + 1:
         return False
-    if flags.numel() < n or any(flags[:n].tolist()) or starts.numel() != n + 1:
-        return False
-    if starts.tolist() != list(range(0, width + 1, 4)):
-        return False
+    if not wide:
+        flags = meta.is_prefilling
+        if flags is None or flags.device.type != "cpu" or flags.numel() < n or any(flags[:n].tolist()):
+            return False
+        if starts.tolist() != list(range(0, width + 1, 4)):
+            return False
     table = meta.block_table_tensor
     mask = meta.slot_mapping
     return (
@@ -54,10 +57,14 @@ def eligible(meta, block, ratio, ring, work):
 
 
 class DecodeMetadata:
-    def __init__(self, reference, cores=1, verify=False):
+    def __init__(self, reference, cores=1, verify=False, wide=False):
         torch.ops.load_library(str(LIBRARY.resolve(strict=True)))
         self.reference = reference
-        self.build = torch.ops.q4_metadata.build
+        self.wide = wide
+        self.legacy_library = not hasattr(torch.ops.q4_metadata_wide, "build_wide")
+        if self.legacy_library and wide:
+            raise RuntimeError("Rebuild the QSA extension with tools/qwen4_a2/qsa_decode/build.sh")
+        self.build = torch.ops.q4_metadata.build if self.legacy_library else torch.ops.q4_metadata_wide.build_wide
         self.cores = cores
         self.verify = verify
         self.stats = Counter()
@@ -80,7 +87,9 @@ class DecodeMetadata:
         work = k_work_metadata_buffer
         size = meta.num_actual_tokens
         block = storage_block_size
-        if slots.numel() > 65536 or not eligible(meta, block, compress_ratio, ring, work):
+        supported = slots.numel() <= 65536 and eligible(meta, block, compress_ratio, ring, work, self.wide)
+        mapped = int(meta.query_start_loc_cpu[-1]) if supported and self.wide else size
+        if not supported or not 0 < mapped <= size:
             if self.verify and size == 4 * meta.num_reqs and not self.stats["miss"]:
                 self.stats["miss"] += 1
                 print(
@@ -120,7 +129,7 @@ class DecodeMetadata:
             )
 
         jobs = work if work is not None else req[:0].view(0, 2)
-        self.build(
+        args = (
             meta.query_start_loc,
             meta.seq_lens,
             meta.block_table_tensor,
@@ -132,8 +141,11 @@ class DecodeMetadata:
             jobs,
             block,
             ring,
-            min(self.cores, meta.num_reqs),
+            min(32, size, max(self.cores, (size + 63) // 64)) if self.wide else min(self.cores, meta.num_reqs),
+            size,
+            mapped,
         )
+        self.build(*(args[:-2] if self.legacy_library else args))
         result = req[:size], pos[:size], visible[:size], slots[:size]
         if self.verify:
             self.check(meta, result, slots, work, block, compress_ratio, ring, request_capacity)

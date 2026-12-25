@@ -52,10 +52,11 @@ def unique(pairs):
 
 
 def send(port, i, messages, barrier):
-    cap = 100 * (1 + i % 5)
+    math_case = isinstance(messages, dict)
+    cap = 500 if math_case else 100 * (1 + i % 5)
     payload = dict(
         model=MODEL,
-        messages=messages,
+        messages=messages["prompt"] if math_case else messages,
         temperature=0,
         max_tokens=cap,
         stream=True,
@@ -94,6 +95,7 @@ def send(port, i, messages, barrier):
         raise RuntimeError("Invalid completion stream")
     output = usage["completion_tokens"]
     valid = False
+    intent = None
     try:
         obj = json.loads(text, object_pairs_hook=unique)
         valid = (
@@ -101,9 +103,18 @@ def send(port, i, messages, barrier):
             and set(obj) == {"思考", "意图"}
             and all(isinstance(v, str) and v.strip() for v in obj.values())
         )
+        if valid and not math_case:
+            intent = hashlib.sha256(obj["意图"].strip().encode()).hexdigest()
     except ValueError:
         pass
+    if math_case:
+        from gsm_wide import last
+
+        if usage["prompt_tokens"] != messages["n"]:
+            raise RuntimeError("GSM8K template mismatch")
+        valid = last(text) == messages["expected"]
     return dict(
+        qid=messages["qid"] if math_case else i,
         i=i,
         cap=cap,
         start=start,
@@ -117,6 +128,7 @@ def send(port, i, messages, barrier):
         finish=finish,
         valid=valid,
         empty=not text.strip(),
+        intent=intent,
         digest=hashlib.sha256(text.encode()).hexdigest(),
     )
 
@@ -127,9 +139,10 @@ def wave(port, c, data):
         if not json.load(response).get("success"):
             raise RuntimeError("Cache reset failed")
     before = metrics(port)
+    count = max(c, 4) if isinstance(data[0], dict) else min(c * 10, 320)
     barrier = threading.Barrier(c)
     with concurrent.futures.ThreadPoolExecutor(max_workers=c) as pool:
-        rows = list(pool.map(lambda i: send(port, i, data[i], barrier if i < c else None), range(c * 10)))
+        rows = list(pool.map(lambda i: send(port, i, data[i], barrier if i < c else None), range(count)))
     after = metrics(port, before.get("request_success_total", 0) + len(rows))
     delta = {k: v - before.get(k, 0) for k, v in after.items()}
     if (
@@ -180,7 +193,9 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--port", type=int, default=18791)
+    parser.add_argument("--wide", action="store_true", help="Also test C64 with the first 320 requests")
     args = parser.parse_args()
+    levels = (*LEVELS, 64) if args.wide else LEVELS
     raw = args.data.read_bytes()
     data = json.loads(raw)
     if not isinstance(data, list) or len(data) < 320 or not all(isinstance(v, list) and v for v in data[:320]):
@@ -191,11 +206,12 @@ def main():
     with request(args.port, "v1/models") as reply:
         if MODEL not in {m["id"] for m in json.load(reply)["data"]}:
             raise RuntimeError("Wrong test server")
-    warm = wave(args.port, 32, data)
-    print("warmup", summarize([warm], 32), flush=True)
+    for c in (8, 64) if args.wide else (32,):
+        warm = wave(args.port, c, data)
+        print("warmup", summarize([warm], c), flush=True)
     waves = []
     with (args.out / "measurements.jsonl").open("x") as file:
-        for sequence in (LEVELS, LEVELS[::-1]):
+        for sequence in (levels, levels[::-1]):
             for c in sequence:
                 result = wave(args.port, c, data)
                 print(json.dumps(result), file=file, flush=True)
@@ -205,7 +221,7 @@ def main():
     with (args.out / "summary.csv").open("x") as file:
         writer = csv.DictWriter(file, fieldnames=merged)
         writer.writeheader()
-        for c in LEVELS:
+        for c in levels:
             writer.writerow(summarize([w for w in waves if w["c"] == c], c))
         writer.writerow(merged)
     print(merged)

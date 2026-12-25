@@ -273,3 +273,26 @@ cat "$out/qsa_tp4.json"
 通过本机验证后如需在独立测试服务启用，可在现有 `run.sh full` 命令中追加 `--qsa-decode`。此开关选用派生自 NPUWorker 的 worker，在标准图预热后替换本进程 QSA 索引构造入口。原始服务命令保持原行为。去掉开关即回退，无需变动插件安装。只应在使用本目录配套版本的专用测试环境中使用。
 
 固定路径针对 1–32 请求、每请求 4 个验证位置、压缩比 4 及对应环形缓存。兼容 int32 和 int64 原槽掩码，读取设备端实际序列长度和查询边界。预填充、混合批次、CPU 端存在零长度或非等宽请求、PCP、已有映射缓存和不支持的布局走原构造器。原位更新仅用于模型预分配的独立输出区。不要改变图回放所用的输入地址、复用未完成的输出或单独替换动态库。
+
+### 长输入和 C64 的独立实验
+
+`--wide` 把服务上下文调到 17408、并行序列上限调到 64，保留 MNBT 16384、BF16、MTP3 和自然 EOS。原版和实验版都应使用该参数。64 是客户端并发上限，16K 长输入可能需要排队，请检查 KV 容量和抢占次数。
+
+`full --qsa-wide` 启用适用于 Prefill、Mix 和 Decode 的 AscendC 索引构造，支持最多 64 个请求、16384 个查询位置以及图填充。它与 `--qsa-decode` 互斥。需要按上节重新编译小型动态库。旧库可继续使用固定宽度模式。不满足入口条件时沿用原构造器。
+
+在专用测试容器中自行选择空闲设备，先运行精度探针。将 `tp` 设为 4 或 8。下列服务只供隔离测试，业务服务不要打开 `--benchmark`。
+
+```bash
+bash tools/qwen4_a2/qsa_decode/build.sh
+bash tools/qwen4_a2/run.sh qsa-wide-micro --graph --out /tmp/qsa-wide.json
+bash tools/qwen4_a2/run.sh full --tp "$tp" --model "$model" --wide --qsa-wide --benchmark
+```
+
+在另一终端依次回放。每个结果目录必须是新路径。`gsm` 指向 [OpenAI GSM8K](https://github.com/openai/grade-school-math/tree/master/grade_school_math/data) 原版 train.jsonl 和 test.jsonl 所在目录，脚本会校验 SHA256。使用同一模型目录的分词器。
+
+```bash
+python3 tools/qwen4_a2/replay.py "$flat" "$out/qr" --wide
+python3 tools/qwen4_a2/gsm_wide.py "$gsm" "$out/gsm" --model "$model"
+```
+
+Query Rewrite 从真实会话列表读取原始消息，先预热 C8、C64，再正反序各一轮，每档取 min(10C,320) 条。GSM8K 在同一组测试题前添加完整训练示例，目标长度为 1K、2K、4K、8K 和 16K，每档取 max(C,4) 条，最多生成 500 token。准确率按正常结束且最后一个数字正确统计。可用 `--reverse` 复测逆序。两组都清空每轮前缀缓存，关闭思考，记录输出长度、摘要与服务端计数。请结合实际输入、输出和正确率比较同一档延迟。独立设备探针无法替代 B4 整网验证。

@@ -82,6 +82,37 @@ class MetadataTest(unittest.TestCase):
         self.meta.block_table_tensor.stride = lambda i: 2
         self.assertFalse(self.fast.eligible(self.meta, 32, 4, 0, self.work))
 
+    def test_wide_handles_device_padding_and_long_prefill(self):
+        for width, mapped, count, n in ((256, 244, 62, 64), (16384, 16384, 2, 1), (4097, 4093, 32, 31)):
+            m = self.meta
+            m.num_reqs = n
+            m.num_actual_tokens = width
+            m.query_start_loc.shape = (n + 1,)
+            m.seq_lens.shape = (n,)
+            m.slot_mapping.numel = lambda w=width: w
+            m.block_table_tensor.shape = (n, 18)
+            m.query_start_loc_cpu.numel.return_value = count
+            m.query_start_loc_cpu.__getitem__.return_value = mapped
+            self.fast.torch.ops = Mock()
+            with patch.object(self.fast, "LIBRARY", Mock()):
+                route = self.fast.DecodeMetadata(Mock(), wide=True)
+            work = NS(shape=((width + n * 3) // 4, 2))
+            self.assertFalse(self.fast.eligible(m, 32, 4, 0, work))
+            slots = Mock()
+            slots.numel.return_value = 16384
+            slots.__getitem__ = Mock()
+            route(m, slots, slots, slots, slots, storage_block_size=32, compress_ratio=4, k_work_metadata_buffer=work)
+            cores, actual, used = route.build.call_args[0][-3:]
+            self.assertEqual((actual, used), (width, mapped))
+            self.assertLessEqual(cores, 32)
+            self.assertLessEqual(width, 512 * cores)
+            m._token_to_req_indices_cache = None
+
+    def test_wide_unsupported(self):
+        for field, val in (("num_reqs", 65), ("num_actual_tokens", 16385), ("pcp_context", object())):
+            m = NS(**dict(vars(self.meta), **{field: val}))
+            self.assertFalse(self.fast.eligible(m, 8, 1, 8, None, wide=True))
+
     def test_selection_and_worker(self):
         row = dict(n=8, pre=0, m=32, pad=32, verify=24, shape=[(False, 4)] * 8)
         self.assertEqual(self.worker.select([row, dict(row, pad=48), dict(row, pre=1), dict(row, verify=23)], 8), [0])
@@ -131,3 +162,20 @@ class MetadataTest(unittest.TestCase):
             qi.build_qsa_metadata = object()
             with self.assertRaises(RuntimeError):
                 worker.qsa_mode("fused")
+
+
+class TestWideProfile(unittest.TestCase):
+    def test_profile_is_independent_of_kernel(self):
+        for tp in (4, 8):
+            for mode in ("native", "full"):
+                args = NS(mode=mode, tp=tp, model="/model", port=8000, kernel=[], wide=True)
+                cmd = launch.command(args)
+                self.assertEqual(cmd[cmd.index("--max-num-seqs") + 1], "64")
+                self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "17408")
+                self.assertNotIn("--worker-cls", cmd)
+                args.qsa_wide = True
+                if mode == "full":
+                    self.assertIn("qsa_serve.WideQsaWorker", launch.command(args))
+                else:
+                    with self.assertRaises(ValueError):
+                        launch.command(args)
