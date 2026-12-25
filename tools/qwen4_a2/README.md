@@ -310,3 +310,16 @@ bash tools/qwen4_a2/run.sh check --tp "$tp" --kernel textgr --kernel hc_vector
 可选的 textgr-mid 构建仅更换 TextGR 扩展，保留 vLLM 和插件主库。选择 textgr 的服务会在初始化时记录 M64 是否存在。20 个混合块时，129–768 行调用 M64，单次启动分为若干 256 行任务，每个 C0 块 64×64，L1 K 为 1024。其他形状沿用原分发规则。旧库不会启用该分支。运行 `bash tools/qwen4_a2/build.sh textgr` 可切回原分发。
 
 以上变更在 910C 上以独立探针检查。B4 TP4 和 TP8 需要分别做 check 及真实流式回放。探针的逐位对照与业务格式合格率是不同指标。
+
+### 长冷请求的入场窗口
+
+使用同一套模型、缓存重置和客户端并发，分别测量以下两条命令。每轮退出服务后再启动下一轮。此项只改 Python，在已有匹配的 A2 插件、配套核心和 RewriteScheduler 上无需编译。沿用设备选择设置，TP8 时把两处 4 改为 8。
+
+```bash
+bash tools/qwen4_a2/run.sh scheduled --tp 4 --model "$MODEL" --wide --benchmark
+bash tools/qwen4_a2/run.sh scheduled --tp 4 --model "$MODEL" --wide --benchmark --prompt-window
+```
+
+`--prompt-window` 可与 `--wide` 下的 scheduled 或 full 合用。对等待队首，用模板后长度减去可读前缀长度估算新计算量。低于 3072 行沿用原调度，其余按 3072、6144、12288 分界将新入场窗口设为 24、16、12。达到窗口后让在途请求降到四分之一再放行。客户端并发上限仍为 64，实际同时执行的序列数可能更少。此策略不读取请求内容或答案。适用于配套 vLLM 65ada0c40 的同步调度。
+
+910C TP2 组合试验显示大并发长输入的平均 E2E 降低，同时 P95 和吞吐可能退化。单独开关的收益、910B4 TP4 和 TP8 表现须另测。默认关闭，移除参数即可恢复原调度。不要将 910C 单端 256 宽的 down 投影布局推及 128 或 64 宽的 TP4、TP8。

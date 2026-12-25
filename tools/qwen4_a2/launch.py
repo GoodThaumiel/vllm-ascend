@@ -13,6 +13,9 @@ SCHEDULER = "vllm_ascend.models.qwen4_exp.rewrite_scheduler.RewriteScheduler"
 
 def command(args):
     wide = getattr(args, "wide", False)
+    window = getattr(args, "prompt_window", False)
+    if window and (not wide or args.mode not in ("scheduled", "full")):
+        raise ValueError("--prompt-window requires --wide with scheduled or full mode")
     kernels = KERNELS if args.mode == "full" else tuple(args.kernel)
     if args.kernel and args.mode != "scheduled":
         raise ValueError("--kernel is only for scheduled mode")
@@ -55,7 +58,7 @@ def command(args):
     if args.mode != "native":
         cmd.extend(["--block-size", "896"])
     if args.mode in ("scheduled", "full"):
-        cmd.extend(["--scheduler-cls", SCHEDULER])
+        cmd.extend(["--scheduler-cls", "prompt_window.PromptWindow" if window else SCHEDULER])
     if kernels:
         cmd.extend(["--additional-config", json.dumps({"tp_kernel_overrides": kernels})])
     wide_kernel = getattr(args, "qsa_wide", False)
@@ -103,12 +106,15 @@ def main():
     parser.add_argument("--port", type=int, default=18791)
     parser.add_argument("--kernel", choices=KERNELS, action="append", default=[])
     parser.add_argument("--wide", action="store_true", help="Use the 17408 context, 64-sequence profile in any mode")
+    parser.add_argument("--prompt-window", action="store_true", help="Group cold long prompts into admission windows")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--qsa-wide", action="store_true", help="Enable QSA for variable-width batches up to 16K rows")
     group.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
     parser.add_argument("--benchmark", action="store_true", help="Enable cache reset only for the isolated test server")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.prompt_window and (not args.wide or args.mode not in ("scheduled", "full")):
+        parser.error("--prompt-window requires --wide with scheduled or full mode")
     if (args.qsa_decode or args.qsa_wide) and args.mode != "full":
         parser.error("QSA metadata options require full mode")
     if args.mode == "check":
@@ -131,7 +137,9 @@ def main():
 
         if not LIBRARY.is_file():
             parser.error("Run bash tools/qwen4_a2/qsa_decode/build.sh first")
-        os.environ["PYTHONPATH"] = str(Path(__file__).resolve().parent) + os.pathsep + os.environ["PYTHONPATH"]
+    if args.qsa_decode or args.qsa_wide or args.prompt_window:
+        tool_dir = str(Path(__file__).resolve().parent)
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (tool_dir, os.environ.get("PYTHONPATH"))))
     if args.benchmark:
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
     else:
