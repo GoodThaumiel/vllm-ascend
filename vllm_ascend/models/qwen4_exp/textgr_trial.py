@@ -22,14 +22,16 @@ def _load_bridge() -> None:
 
 
 @cache
-def has_mid() -> bool:
+def mid_limit() -> int:
     _load_bridge()
     supported = getattr(torch.ops.q4_loop, "supports_mid", None)
     if supported is None or not supported():
-        return False
+        return 0
     if not (Path(__file__).resolve().parent / "_textgr/M64.so").is_file():
         raise RuntimeError("Missing M64.so in the TextGR build")
-    return True
+    limit = getattr(torch.ops.q4_loop, "max_mid_rows", None)
+    # The first M64 bridge rejects step 256 above 768 rows.
+    return limit() if limit is not None else 768
 
 
 @cache
@@ -39,12 +41,12 @@ def load_textgr(device: int) -> int:
     if cores <= 0:
         raise RuntimeError("TextGR could not determine mixed Cube/Vector resources")
     _load_bridge()
-    logger.info("TextGR ready device=%d mixed blocks=%d M64=%s", device, cores, has_mid())
+    logger.info("TextGR ready device=%d mixed blocks=%d M64 max rows=%d", device, cores, mid_limit())
     return cores
 
 
 def _dispatch(x, down, up, gate, gamma, cores):
-    step = plan(x.size(0), cores, mid=has_mid())
+    step = plan(x.size(0), cores, mid_limit=mid_limit())
     if step is not None and all(
         t.is_contiguous() and torch_npu.get_npu_format(t) in (0, 2) for t in (x, down, up, gate, gamma)
     ):

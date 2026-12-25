@@ -19,6 +19,14 @@ PREVIOUS = {
 }
 
 
+# Keep local source protection when refreshing an existing 61be9e8 or
+# 9f83133 install. These versions only support M64 up to 768 rows.
+MID_V1 = {
+    "models/qwen4_exp/textgr_plan.py": "e13ace58bd482a85642533afd72f32d14ae83eb1677e1f648ee1850ec5b689a2",
+    "models/qwen4_exp/textgr_trial.py": "3a165d698d86ce43e1d1c199dddef2f653f899bbf6a8d3bd580d0dcc988cf713",
+}
+
+
 def verify(site: Path) -> None:
     for name in PREVIOUS:
         path = Path("vllm_ascend") / name
@@ -43,7 +51,7 @@ def refresh() -> None:
             raise RuntimeError(f"Unexpected linked Python source: {installed}")
         data = installed.read_bytes()
         if data != src.read_bytes():
-            if hashlib.sha256(data).hexdigest() != digest:
+            if hashlib.sha256(data).hexdigest() not in (digest, MID_V1.get(name)):
                 raise RuntimeError(f"Local or incompatible changes in {installed}. Original site left untouched.")
             updates.append(name)
     if not updates:

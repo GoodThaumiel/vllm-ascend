@@ -27,7 +27,7 @@ static std::tuple<Tensor, Tensor> apply_tgr(const Tensor& x, const Tensor& d, co
   bool small = m >= 1 && m <= 128;
   bool mid = false;
 #if Q4_TEXTGR_MID
-  mid = m >= 129 && m <= 768 && cores == 20 && step == 256;
+  mid = m >= 129 && m <= 1536 && cores == 20 && step == 256;
 #endif
   TORCH_CHECK((small && step == 128) || mid || (m >= 1024 && m <= 16384 && step >= 56 && step <= 112 && step % 8 == 0));
   TORCH_CHECK(x.dim() == 2 && x.size(1) == 8192 && d.sizes() == at::IntArrayRef({256, 8192}) &&
@@ -60,6 +60,7 @@ static std::tuple<Tensor, Tensor> apply_tgr(const Tensor& x, const Tensor& d, co
 }
 TORCH_LIBRARY(q4_loop, m) {
 #if Q4_TEXTGR_MID
+  m.def("max_mid_rows() -> int", []() -> int64_t { return 1536; });
   m.def("supports_mid() -> bool", []() { return true; });
 #endif
   m.def("run(Tensor x, Tensor d, Tensor u, Tensor w, Tensor g, int step, int cores) -> (Tensor, Tensor)");

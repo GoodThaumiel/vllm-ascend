@@ -43,18 +43,41 @@ def _textgr():
     )
 
     from vllm_ascend.models.qwen4_exp.textgr_plan import plan
-    from vllm_ascend.models.qwen4_exp.textgr_trial import has_mid, load_textgr
+    from vllm_ascend.models.qwen4_exp.textgr_trial import load_textgr, mid_limit
 
     cores = load_textgr(0)
     down, up = _rand(256, 8192) * 0.01, _rand(8192, 256) * 0.05
     gate = _rand(4, 8192) * 0.01
     gamma = torch.randn(8192, device="npu") * 0.1
-    for rows in (1, 4, 32, 127, 128, 129, 255, 256, 257, 512, 768, 769, 1023, 1024, 2241, 8193, 16384):
+    for rows in (
+        1,
+        4,
+        32,
+        127,
+        128,
+        129,
+        255,
+        256,
+        257,
+        512,
+        768,
+        769,
+        896,
+        1023,
+        1024,
+        1280,
+        1535,
+        1536,
+        1537,
+        2241,
+        8193,
+        16384,
+    ):
         x = _rand(rows, 8192)
         ref = torch.ops.cann_ops_transformer.text_gated_residual(
             x.unsqueeze(0), down, up, w_gate=gate, channels=4, gamma=gamma, eps=1e-6, need_backward=False
         )[:2]
-        step = plan(rows, cores, mid=has_mid())
+        step = plan(rows, cores, mid_limit=mid_limit())
         if step:
             # Exercise the compiled operator directly so a format fallback cannot mask a failure.
             direct = torch.ops.q4_loop.run(x, down, up, gate, gamma, step, cores)

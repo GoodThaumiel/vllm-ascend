@@ -307,7 +307,7 @@ bash tools/qwen4_a2/build.sh textgr-mid
 bash tools/qwen4_a2/run.sh check --tp "$tp" --kernel textgr --kernel hc_vector
 ```
 
-可选的 textgr-mid 构建仅更换 TextGR 扩展，保留 vLLM 和插件主库。选择 textgr 的服务会在初始化时记录 M64 是否存在。20 个混合块时，129–768 行调用 M64，单次启动分为若干 256 行任务，每个 C0 块 64×64，L1 K 为 1024。其他形状沿用原分发规则。旧库不会启用该分支。运行 `bash tools/qwen4_a2/build.sh textgr` 可切回原分发。
+可选的 textgr-mid 构建仅更换 TextGR 扩展，保留 vLLM 和插件主库。选择 textgr 的服务会在初始化时记录 M64 是否存在。20 个混合块时，129–1536 行调用 M64，单次启动分为若干 256 行任务，每个 C0 块 64×64，L1 K 为 1024。其他形状沿用原分发规则。已有 768 行版桥接可用 refresh 更新 Python 并保留原来的上限。若需扩展到 1536 行，重新运行 textgr-mid 构建。没有 M64 的旧库不会启用该分支。运行 `bash tools/qwen4_a2/build.sh textgr` 可切回原分发。
 
 以上变更在 910C 上以独立探针检查。B4 TP4 和 TP8 需要分别做 check 及真实流式回放。探针的逐位对照与业务格式合格率是不同指标。
 

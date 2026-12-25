@@ -55,6 +55,15 @@ class TestRefresh(unittest.TestCase):
         refresh.refresh()
         self.assertEqual(current, self.link.resolve())
 
+    def test_mid_bridge_upgrade(self):
+        previous = b"mid v1"
+        for name in refresh.MID_V1:
+            (self.pkg / name).write_bytes(previous)
+        with patch.dict(refresh.MID_V1, dict.fromkeys(refresh.MID_V1, hashlib.sha256(previous).hexdigest())):
+            refresh.refresh()
+        refresh.verify(self.link.resolve())
+        self.assertEqual((self.link / self.bridge).resolve(), (self.old / self.bridge).resolve())
+
     def test_no_overwrite_on_local_edit(self):
         (self.pkg / "ascend_config.py").write_bytes(b"custom")
         with self.assertRaisesRegex(RuntimeError, "Local or incompatible"):
