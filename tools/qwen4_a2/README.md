@@ -114,3 +114,39 @@ python3 tools/qwen4_a2/replay.py /data/flat.json /tmp/qr-native
 python3 -B -m unittest discover -s tools/qwen4_a2
 python3 tools/qwen4_a2/launch.py full --model /home/Qwen4-35B-A3B --dry-run
 ```
+
+## 6. 少量层模拟 TP4 和 TP8 全矩阵
+
+在已通过 TP4 full 的 910B4 环境中使用。保留配套的 vLLM 65ada0c40、A2 插件和模型。先退出本次测试占用设备上的旧测试进程，确认 8 张卡均已独占分配。以下示例使用容器内编号 0 到 7。TP4 只使用列表前 4 张，进程退出后 TP8 使用全部 8 张。不会自动停服务、申请其他卡或联网获取权重。
+
+```bash
+git pull --ff-only
+bash tools/qwen4_a2/run.sh refresh
+model=/home/Qwen4-35B-A3B
+out=/data/q4-layers-$(date +%Y%m%d-%H%M%S)
+bash tools/qwen4_a2/run.sh layers --model "$model" --out "$out" --devices 0,1,2,3,4,5,6,7
+```
+
+已有配套环境无需执行 `build.sh`。每个深度仍需加载完整权重、分配缓存、编译运行图和预热。因此内存需求与原模型相近。首次运行先确保输出目录所在磁盘有足够空间保存各 rank 的原始采样。每次使用新目录。运行完成后优先查看 `$out/comparison.csv`，分享 `$out/summary.zip` 即可。压缩包只包含计划、版本、步骤计数、形状和性能数据，完整权重、原始轨迹、输入和输出 token 不在包中。原始结果保留在测试机。
+
+|参数|用途|
+|---|---|
+|`--dry-run`|检查本地模型配置和两组设备选择，打印计划，不启动推理|
+|`--tp 4` 或 `--tp 8`|仅跑指定 TP，设备列表长度需对应。也可用已有的 ASCEND_RT_VISIBLE_DEVICES|
+|`--preset reference`|默认，MNBT 8192，vLLM 原生调度，保留四项优化核开关，与 910C 固定回放设置靠齐|
+|`--preset full`|部署配置，MNBT 16384、block 896、RewriteScheduler，保留四项优化核开关。此时只作 TP4 与 TP8 对照|
+|`--trace all`|默认，每个场景每个深度在独立轮次采集所有 rank 的算子与通信|
+|`--trace focus`|全量计时，仅对 4096 输入的 C8、C32 采集算子轨迹，减少磁盘与解析开销|
+|`--trace none`|只计时，无通信拆分|
+|`--exact`|执行完整 40 层，无缩层或线性外推。可以配合 `--lengths 4096 --batches 8` 验证估算偏差|
+|`--report-only`|使用原 `--out` 目录重做轨迹解析与汇总，无需再次推理。仍需原驱动与 CANN 环境|
+
+### 计时口径
+
+- 输入 2048、4096、8192 token，C1、4、8、16、32，BF16、MTP3、同步调度。每档使用固定种子的合成 token ID，原生分词模板和业务文本不参与。每轮重置前缀缓存。默认三轮交替顺序，可用 `--repeats` 修改。先预热，再分开计时和采集轨迹。
+- 真实模型执行从 embedding 到采样、MTP，保留所有层的注册、权重和 KV 布局。只有临时私有 Python 副本中的主模型循环执行深度变化，不改安装目录。4 层和 12 层都保留第 2 层的 PLE，每四层包含三个线性注意力和一个全注意力。外推用 `T40 = T4 + 4.5 × (T12 − T4)`。它只放大重复层的边际成本。若深度增加而测量反向，则相应估算留空，保留两次实测。特别是 HCCL 等待受 rank 到达时间和计算重叠影响，优先看实测以及 `--exact` 校验。
+- 请求上限按 100 到 500 循环，温度 0，保留 EOS。全部请求进入生成后默认观察 6 个步进，随后终止本波未完成请求。可用 `--steps` 调整。不测自然生成完毕的 E2E、MTP 接受率或输出质量。缩层会改变生成、路由和 KV 内容，不能用来验证模型精度。
+- 从 V2 调度数据识别纯 Prefill、Mix 和满批 Decode。Mix 要求同一步既有 prefill 也有 decode。若自然进流未出现 Mix，额外先让一路进入解码再加入余下请求，仅计该波的 Mix。C1 的 Mix 标为不适用。满批 Decode 要求所有 C 路各调度 4 个位置，验证 3C 个草稿 token。缩批、验证不足和缺测不补零。大档若因 KV 不足、抢占或提前停止未形成满批，请检查每档样本数。
+- `forward_ms` 为 V2 execute_model 的设备流事件区间。`worker_ms` 从 execute_model 入口至 sample_tokens 返回，包含采样和草稿。每步取各 rank 最大值，独立于 profiler。通信由每个 rank 的 kernel_details.csv 与 communication.json 按调用对应，再对各 rank 取均值。HCCL 的同步时间包含在等待内。聚合时舍弃没有下一步边界的末步和首个满批 Decode 切换步。记录前两次 AllReduce、所有 AllReduce 和 AllGather 的等待与实际传输。事件区间和 HCCL 时间有重叠。
+- `stages.csv` 提供每种深度的结果和 `target_*` 列，`kind` 区分实测与估算。对齐每步实际行数、填充行数、验证总数和分请求调度长度，按较深模型的形状分布加权。TP4 与 TP8 只在形状权重一致且状态正常时计算百分比，正值表示 TP8 更慢。检查 `status`、`trace_status` 和 `trace_errors.txt`，保留原始数据以便排查版本不同、轨迹不齐等问题。
+- `ref_*` 来自 910C 单卡双 die TP2、40 层、4096 冷输入 C8、MNBT 8192 的固定回放。五轮设备计时的 Worker 均值分别为 Prefill 345.250、Mix 344.215、满批 Decode 41.904 ms。单独采样的 2、5、18 个步骤给出对应的通信分解。只在 `reference` 下且该阶段形状符合记录时列出差异。910B4 用合成输入，未锁定与参考相同的路由、KV 和输出。差值同时包含 TP、硬件、输入内容和测量边界的影响，不能单独归因于卡间链路。
