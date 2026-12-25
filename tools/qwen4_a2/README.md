@@ -232,3 +232,22 @@ python3 tools/qwen4_a2/decode_host.py "$ref" --tp 2
 - windows 使用 window_columns 的列顺序。cpu_input 从入口事件入队到首次 GDN 入队，cpu_meta 从 GDN 至 Embedding，cpu_embed 从 Embedding 至第一次 AR 入队，cpu_bridge 从第一次 AR 入队到图启动 API。cpu_mapping 是 cpu_input 中从首次 token 映射提交起的子区间。device_input 和 device_bridge 以设备的入口到 GDN、第一次 AR 结束到图执行为窗口，统计此时 CPU 上可见的活动，可能包括流水中的其他工作。
 - 每个线程独立计算，裁剪跨界调用，重叠区间优先分配给最内层 Runtime API，再给入队或出队及 PyTorch 算子。unseen 为没有相应 CPU 记录的时间，不能据此区分 Python、调度抢占和其他未埋点执行。sync 是名称含 Synchronize 的 API 区间并集，不能当作所有等待。queue_avg 和 queue_max 按配对调用从入队结束到出队开始统计，重叠取零，按步取平均。
 - hot 按窗口列出主要 CPU 操作、Runtime 调用和较大的 rank 差异。各行依 rank_order 交替为每步次数和独占毫秒。main_gaps 用前后操作标记无记录区间，次数列占位为 0。核查 queue_unmatched、errors 和 max_err_ns 后再配对。除 max_err_ns 外时间单位为毫秒。各线程耗时不可相加。对照 unprofiled_max_fwd 和 profiled_max_fwd 时，注意两者使用全 TP 最大 rank，且有不同的采集开销和窗口。
+
+### MRV2 轻量计时
+
+在已配对核心和 A2 插件的测试容器中，从仓库根目录执行。复用现有 Python 环境和编译产物。先将 `ASCEND_RT_VISIBLE_DEVICES` 设为分配的四张空闲设备，将 `model` 设为模型绝对路径。脚本会重新加载模型，不启动服务，不读旧 profiler 目录。
+
+```bash
+out=/tmp/q4-mrv2-tp4-$(date +%s)
+bash tools/qwen4_a2/run.sh mrv2 --tp 4 --model "$model" --out "$out"
+cat "$out/mrv2_tp4.json"
+```
+
+只需回传 `mrv2_tp4.json`。包含模块路径、版本、源码哈希、线程信息和设备编号，内网路径可脱敏。保留 `steps.jsonl` 供本地复核。910C 在隔离且已加载 TP2 插件的环境中运行 `python3 tools/qwen4_a2/layer_profile.py --mrv2 --tp 2 --model "$model" --out "$out"`。两个入口使用相同的计时实现。
+
+- 固定 reference、主干前 12 层、BF16、MTP3、MNBT 8192、4096 合成输入、C8、种子 20261225。预热后默认三组交替顺序的对照和插桩，轮间重置前缀缓存。只统计 8 个请求各 4 个位置、24 个草稿验证位置、无填充的满批 Decode。保留 EOS，提前退出时满批步数可能减少。
+- `control_ms` 和 `probe_ms` 为各轮每步取最大 rank 后的平均 Forward。两组均保留原有 NPU 事件，关闭完整 profiler。每个 `pairs` 元素按运行顺序给出两轮满批步数及步号和平均上下文长度是否一致。相同形状不保证路由或输出一致。
+- `timings` 按 forward 和 sample 分开，每行依次给出总调用数、每步墙钟均值、中位数、当前线程 CPU 均值，后三项单位为微秒。先在步内求和，再跨步统计。上下层时间相互包含。原始调用依次为阶段、名称、相对主机入口偏移、墙钟、线程 CPU 时间，时间单位为纳秒。
+- `can_skip` 为初始化后的判断，`skip` 和 `require` 统计实际分支。`length` 含 CPU 更新及原有等待，`producer` 含回读判断和命中时的异步提交，`record` 统计实际记录完成事件的次数，`wait` 计时原有事件同步。没有额外的逐步同步，无法据此测量纯 D2H 传输时长。
+- `attention` 计时目标模型的 prepare_attn，`qsa` 汇总索引元数据构造，`qsa_work` 与 `qsa_plain` 按是否传入 k_work 缓冲区区分。时间包含主机下发，不能当作设备 kernel 时长。
+- `placement` 和 `after` 是预热后和最后一次插桩后的快照。tid 为当前线程，threads 记录当前及可按名字识别的下发线程的名称、允许 CPU 列表和最近运行的 CPU。mems 是允许的内存节点，nodes 是 NUMA 节点与 CPU 的映射，masks 是各绑核范围的线程数。cgroup 尽可能读取配额和限流计数。缺失项代表不可读。脚本不修改亲和性，快照无法证明整个执行期间的实际驻留位置。

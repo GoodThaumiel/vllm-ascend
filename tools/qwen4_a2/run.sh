@@ -20,6 +20,10 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn HF_HUB_OFFLINE=1
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export VLLM_HOST_IP=127.0.0.1
+if [[ ${1:-} == mrv2 ]]; then
+    shift
+    exec python3 layer_profile.py --mrv2 "$@"
+fi
 if [[ ${1:-} == layers ]]; then
     shift
     exec python3 layers.py "$@"

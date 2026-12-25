@@ -199,12 +199,23 @@ def execute(args):
 
     directory = args.out / f"d{args.depth}"
     opts = options(args, directory)
+    if args.mrv2:
+        opts["worker_extension_cls"] = "mrv2_probe.LightTiming"
     llm = LLM(**opts)
     ranks = llm.collective_rpc("q4_begin_timing", args=(args.depth,))
     if sorted(ranks) != list(range(args.tp)):
         raise RuntimeError("Rank setup failed")
     wave(llm, 2048, 1, False, 2, args.input_seed)
     timings(llm, args.tp)
+    if args.mrv2:
+        from mrv2_probe import run
+
+        try:
+            run(llm, args, wave, timings)
+        finally:
+            if hasattr(llm, "shutdown"):
+                llm.shutdown()
+        return
     cases = list(itertools.product(args.lengths, args.batches))
     staged = set()
     with (directory / "events.jsonl").open("x", buffering=1) as f:
@@ -267,6 +278,7 @@ def main():
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--steps", type=int, default=6)
     p.add_argument("--trace", choices=("all", "focus", "none"), default="all")
+    p.add_argument("--mrv2", action="store_true", help="Paired C8 4K host probe on a 12-layer reference model")
     p.add_argument("--exact", action="store_true", help="Run the real 40-layer model instead of estimating")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--report-only", action="store_true")
@@ -275,6 +287,10 @@ def main():
     os.umask(0o077)
     if not args.out.is_absolute():
         p.error("--out must be absolute")
+    if args.mrv2:
+        if args.exact or args.report_only or args.preset != "reference" or args.depth not in (None, 12):
+            p.error("--mrv2 uses the 12-layer reference model only")
+        args.lengths, args.batches, args.trace = [4096], [8], "none"
     if args.report_only:
         plan = json.loads((args.out / "plan.json").read_text())
         if plan["tp"] != args.tp:
@@ -296,6 +312,8 @@ def main():
         execute(args)
         return
     depths = [40] if args.exact else [4, 12]
+    if args.mrv2:
+        depths = [12]
     plan = dict(
         tp=args.tp,
         depths=depths,
@@ -308,6 +326,8 @@ def main():
         repeats=args.repeats,
         config_sha256=hashlib.sha256((args.model / "config.json").read_bytes()).hexdigest(),
     )
+    if args.mrv2:
+        plan["probe_sha256"] = hashlib.sha256(Path(__file__).with_name("mrv2_probe.py").read_bytes()).hexdigest()
     print(json.dumps(plan), flush=True)
     if args.dry_run:
         return
@@ -345,6 +365,8 @@ def main():
             paths = [tmp, str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH", "")]
             env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), VLLM_CACHE_ROOT=str(folder / "cache"))
             subprocess.run([sys.executable, __file__, *sys.argv[1:], "--depth", str(depth)], env=env, check=True)
+    if args.mrv2:
+        return
     if args.trace != "none":
         analyse(args.out)
     report(args.out)
