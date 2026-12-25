@@ -43,18 +43,18 @@ def _textgr():
     )
 
     from vllm_ascend.models.qwen4_exp.textgr_plan import plan
-    from vllm_ascend.models.qwen4_exp.textgr_trial import load_textgr
+    from vllm_ascend.models.qwen4_exp.textgr_trial import has_mid, load_textgr
 
     cores = load_textgr(0)
     down, up = _rand(256, 8192) * 0.01, _rand(8192, 256) * 0.05
     gate = _rand(4, 8192) * 0.01
     gamma = torch.randn(8192, device="npu") * 0.1
-    for rows in (1, 4, 32, 127, 128, 129, 1023, 1024, 2241, 8193, 16384):
+    for rows in (1, 4, 32, 127, 128, 129, 255, 256, 257, 512, 768, 769, 1023, 1024, 2241, 8193, 16384):
         x = _rand(rows, 8192)
         ref = torch.ops.cann_ops_transformer.text_gated_residual(
             x.unsqueeze(0), down, up, w_gate=gate, channels=4, gamma=gamma, eps=1e-6, need_backward=False
         )[:2]
-        step = plan(rows, cores)
+        step = plan(rows, cores, mid=has_mid())
         if step:
             # Exercise the compiled operator directly so a format fallback cannot mask a failure.
             direct = torch.ops.q4_loop.run(x, down, up, gate, gamma, step, cores)
@@ -68,7 +68,7 @@ def _textgr():
 def _hc():
     from vllm_ascend.ops.triton.qwen4_exp.hc import _hc_combine_final_vector_kernel
 
-    for rows in (1, 32, 129, 1024, 8192):
+    for rows in (1, 32, 129, 1024, 8192, 8193, 16128, 16384):
         residual, x, injection = _rand(rows, 8192), _rand(rows, 2048), _rand(rows, 4)
         got = torch.empty_like(residual)
         _hc_combine_final_vector_kernel[(rows,)](residual, x, injection, got, 4, 2048, enable_fp_fusion=False)

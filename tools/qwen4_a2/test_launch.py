@@ -79,6 +79,15 @@ class TestLaunch(unittest.TestCase):
         self.assertIsNone(tile.plan(128, 0))
         self.assertIsNone(tile.plan(1024, 21))
 
+    def test_mid_plan(self):
+        for cores in (0, 1, 16, 19, 20, 21):
+            for rows in range(16400):
+                current = tile.plan(rows, cores, mid=True)
+                if cores == 20 and 129 <= rows <= 768:
+                    self.assertEqual(current, 256)
+                else:
+                    self.assertEqual(current, tile.plan(rows, cores))
+
     def test_source_contract(self):
         for rows in range(1024, 16385):
             quantum = 160 * ((rows + 2239) // 2240)

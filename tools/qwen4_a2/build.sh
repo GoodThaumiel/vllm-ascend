@@ -9,14 +9,14 @@ pkg=$out/site/vllm_ascend
 cann=${ASCEND_HOME_PATH:?Source the A2 CANN 9.3.0.P253 environment first}
 mode=${1:-all}
 case "$mode" in
-    plugin|textgr|all) ;;
-    *) echo "usage: bash tools/qwen4_a2/build.sh [plugin|textgr|all]" >&2; exit 2 ;;
+    plugin|textgr|textgr-mid|all) ;;
+    *) echo "usage: bash tools/qwen4_a2/build.sh [plugin|textgr|textgr-mid|all]" >&2; exit 2 ;;
 esac
 export SOC_VERSION=ascend910b4 COMPILE_CUSTOM_KERNELS=1
 command -v bisheng
 printf 'CANN=%s SOC=%s\n' "$(realpath "$cann")" "$SOC_VERSION"
 mkdir -p "$out"
-if [[ $mode != textgr ]]; then
+if [[ $mode == all || $mode == plugin ]]; then
     if [[ ! -d csrc/third_party/catlass/include ]]; then
         git submodule update --init csrc/third_party/catlass
     fi
@@ -48,9 +48,15 @@ ops=$cann/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc
 headers=$ops/text_gated_residual/op_kernel
 (cd "$headers" && sha256sum -c "$src/headers.sha")
 stage=$(mktemp -d "$out/textgr.XXXXXXXX")
-for variant in Dnkv Pgv; do
+variants=(Dnkv Pgv)
+mid=0
+if [[ $mode == textgr-mid ]]; then
+    variants+=(M64)
+    mid=1
+fi
+for variant in "${variants[@]}"; do
     small=0
-    if [[ $variant == Dnkv ]]; then small=1; fi
+    if [[ $variant != Pgv ]]; then small=1; fi
     work=$stage/$variant
     mkdir -p "$work"
     cp -rL "$headers"/{arch22,hc_vector_fallback.hpp,catlass_hc_forward_mul_sum_tiling_data.h} "$work/"
@@ -64,7 +70,7 @@ torch_dir=$(python3 -c 'from pathlib import Path; import torch; print(Path(torch
 npu_dir=$(python3 -c 'from pathlib import Path; from importlib.util import find_spec; print(Path(find_spec("torch_npu").origin).parent)')
 py_include=$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
 abi=$(python3 -c 'import torch; print(int(torch.compiled_with_cxx11_abi()))')
-g++ -std=c++17 -O2 -shared -fPIC -D_GLIBCXX_USE_CXX11_ABI="$abi" "$src/bridge.cpp" \
+g++ -std=c++17 -O2 -shared -fPIC -D_GLIBCXX_USE_CXX11_ABI="$abi" -DQ4_TEXTGR_MID="$mid" "$src/bridge.cpp" \
     -I"$torch_dir/include" -I"$torch_dir/include/torch/csrc/api/include" \
     -I"$npu_dir/include" -I"$npu_dir/include/third_party/acl/inc" -I"$cann/include" \
     -I"$py_include" -L"$torch_dir/lib" -L"$npu_dir/lib" \

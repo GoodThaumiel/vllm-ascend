@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # Only replace known TP4 sources. Preserve local edits elsewhere, including
 # the optional rotary import workaround, paired core and TextGR symlink.
 PREVIOUS = {
+    "ops/triton/qwen4_exp/hc.py": "8b533affa6df7012670769f305a2f2f1d7166c9e353c36000f526e85f875f238",
+    "models/qwen4_exp/textgr_plan.py": "e3bb84ce246baa66b37b3918f7d8cb8c049b17ae9d0a428d1e39b19e778ea0fc",
+    "models/qwen4_exp/textgr_trial.py": "250b0f7dd1b790bd25c5228f0d4d0c98e3b8ea5065adaba97624680758f6cddf",
     "ascend_config.py": "977bb1fb1ff823b2359a7e6a5dcfa38fabed3c0e6d898d24bfdfb6ce09369baa",
     "ops/fused_moe/routed_experts.py": "93ce3b4f6b78f196b90439ef99b8351a8596ae42cc35df3e8aed176c10eef054",
 }
@@ -55,7 +58,7 @@ def refresh() -> None:
             shutil.copy2(ROOT / "vllm_ascend" / name, new / "vllm_ascend" / name)
         verify(new)
         textgr = Path("vllm_ascend/models/qwen4_exp/_textgr")
-        for binary in ("bridge.so", "Dnkv.so", "Pgv.so"):
+        for binary in ("bridge.so", "Dnkv.so", "Pgv.so", "M64.so"):
             if (old / textgr / binary).is_file() and not (new / textgr / binary).is_file():
                 raise RuntimeError(f"Missing TextGR library in staged site: {binary}")
         (stage / "previous").symlink_to(old)

@@ -20,7 +20,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 _HC_VECTOR_CHANNELS = 4
 _HC_VECTOR_WIDTH = 2048
-_HC_VECTOR_MAX_ROWS = 8192
+_HC_VECTOR_MAX_ROWS = 16384
 
 
 @triton.jit

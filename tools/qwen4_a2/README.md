@@ -296,3 +296,17 @@ python3 tools/qwen4_a2/gsm_wide.py "$gsm" "$out/gsm" --model "$model"
 ```
 
 Query Rewrite 从真实会话列表读取原始消息，先预热 C8、C64，再正反序各一轮，每档取 min(10C,320) 条。GSM8K 在同一组测试题前添加完整训练示例，目标长度为 1K、2K、4K、8K 和 16K，每档取 max(C,4) 条，最多生成 500 token。准确率按正常结束且最后一个数字正确统计。可用 `--reverse` 复测逆序。两组都清空每轮前缀缓存，关闭思考，记录输出长度、摘要与服务端计数。请结合实际输入、输出和正确率比较同一档延迟。独立设备探针无法替代 B4 整网验证。
+
+### TextGatedResidual 中等批次和长输入 HC
+
+若已安装本分支前一版私有插件，先停用自己的测试服务并在仓库根目录更新 Python 文件。refresh 只在识别到已知旧文件时更新，保留旧站点以便回退。原有动态库仍可用。启用 hc_vector 时，四通道、每通道 2048 的连续 BF16 向量路径上限从 8192 扩到 16384。
+
+```bash
+bash tools/qwen4_a2/run.sh refresh
+bash tools/qwen4_a2/build.sh textgr-mid
+bash tools/qwen4_a2/run.sh check --tp "$tp" --kernel textgr --kernel hc_vector
+```
+
+可选的 textgr-mid 构建仅更换 TextGR 扩展，保留 vLLM 和插件主库。选择 textgr 的服务会在初始化时记录 M64 是否存在。20 个混合块时，129–768 行调用 M64，单次启动分为若干 256 行任务，每个 C0 块 64×64，L1 K 为 1024。其他形状沿用原分发规则。旧库不会启用该分支。运行 `bash tools/qwen4_a2/build.sh textgr` 可切回原分发。
+
+以上变更在 910C 上以独立探针检查。B4 TP4 和 TP8 需要分别做 check 及真实流式回放。探针的逐位对照与业务格式合格率是不同指标。

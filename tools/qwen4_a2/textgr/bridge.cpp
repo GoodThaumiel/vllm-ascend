@@ -25,7 +25,11 @@ static std::tuple<Tensor, Tensor> apply_tgr(const Tensor& x, const Tensor& d, co
   static auto prefill = resolve("Pgv.so"), decode = resolve("Dnkv.so");
   int64_t m = x.size(0);
   bool small = m >= 1 && m <= 128;
-  TORCH_CHECK((small && step == 128) || (m >= 1024 && m <= 16384 && step >= 56 && step <= 112 && step % 8 == 0));
+  bool mid = false;
+#if Q4_TEXTGR_MID
+  mid = m >= 129 && m <= 768 && cores == 20 && step == 256;
+#endif
+  TORCH_CHECK((small && step == 128) || mid || (m >= 1024 && m <= 16384 && step >= 56 && step <= 112 && step % 8 == 0));
   TORCH_CHECK(x.dim() == 2 && x.size(1) == 8192 && d.sizes() == at::IntArrayRef({256, 8192}) &&
               u.sizes() == at::IntArrayRef({8192, 256}) && w.sizes() == at::IntArrayRef({4, 8192}) &&
               g.numel() == 8192);
@@ -34,11 +38,17 @@ static std::tuple<Tensor, Tensor> apply_tgr(const Tensor& x, const Tensor& d, co
                 t->scalar_type() == (t == &g ? at::kFloat : at::kBFloat16));
   }
   auto y = at::empty({m, 2048}, x.options()), z = at::empty({m, 4}, x.options());
-  auto bytes =
-      small ? (m * (8192 + 256) * 2 + 2 * step * 260 * 2) : (cores * step * (3 * 8192 + 2 * 256 + 2 * 260) * 2);
+  auto bytes = (small || mid) ? (m * (8192 + 256) * 2 + 2 * step * 260 * 2)
+                              : (cores * step * (3 * 8192 + 2 * 256 + 2 * 260) * 2);
   bytes += m * 8192 * 2;
   auto ws = at::empty({bytes + 4096}, x.options().dtype(at::kByte));
   auto fn = small ? decode : prefill;
+#if Q4_TEXTGR_MID
+  if (mid) {
+    static auto medium = resolve("M64.so");
+    fn = medium;
+  }
+#endif
   auto stream = c10_npu::getCurrentNPUStream(x.get_device());
   void *xx = x.data_ptr(), *dd = d.data_ptr(), *uu = u.data_ptr(), *ww = w.data_ptr(), *gg = g.data_ptr();
   void *yy = y.data_ptr(), *zz = z.data_ptr(), *buf = ws.data_ptr();
@@ -49,6 +59,9 @@ static std::tuple<Tensor, Tensor> apply_tgr(const Tensor& x, const Tensor& d, co
   return {y, z};
 }
 TORCH_LIBRARY(q4_loop, m) {
+#if Q4_TEXTGR_MID
+  m.def("supports_mid() -> bool", []() { return true; });
+#endif
   m.def("run(Tensor x, Tensor d, Tensor u, Tensor w, Tensor g, int step, int cores) -> (Tensor, Tensor)");
   m.impl("run", c10::DispatchKey::PrivateUse1, TORCH_FN(apply_tgr));
 }
