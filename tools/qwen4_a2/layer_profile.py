@@ -83,6 +83,11 @@ def options(args, directory):
         additional_config={"tp_kernel_overrides": list(KERNELS)},
         worker_extension_cls="layer_worker.LayerTiming",
     )
+    if args.tp == 2:
+        # The paired 910C image supplies its own TP2 kernels.
+        cfg.pop("additional_config")
+        if args.preset != "reference":
+            raise ValueError("TP2 reference requires MNBT 8192")
     if args.preset == "full":
         cfg.update(block_size=896, scheduler_cls=SCHEDULER)
     if args.trace != "none":
@@ -242,7 +247,7 @@ def analyse(directory):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", type=Path)
-    p.add_argument("--tp", type=int, choices=(4, 8), default=4)
+    p.add_argument("--tp", type=int, choices=(2, 4, 8), default=4)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--preset", choices=("reference", "full"), default="reference")
     p.add_argument("--lengths", type=int, nargs="+", choices=(2048, 4096, 8192), default=[2048, 4096, 8192])
@@ -295,7 +300,18 @@ def main():
         return
     if args.out.exists():
         p.error("Choose a new output directory")
-    check_install(args.tp)
+    if args.tp == 2:
+        import torch
+        import torch_npu  # noqa: F401
+
+        if torch.npu.device_count() != 2:
+            raise RuntimeError("Expected an isolated two-die 910C environment")
+        names = [torch.npu.get_device_name(i) for i in range(2)]
+        if not all(name.lower().startswith(("ascend910_93", "ascend910c")) for name in names):
+            raise RuntimeError(f"Expected two 910C dies, found {names}")
+        print("TP2", names, flush=True)
+    else:
+        check_install(args.tp)
     plan["packages"] = {}
     for pkg in ("vllm", "torch", "torch-npu", "triton-ascend", "transformers", "cann-ops-transformer"):
         with contextlib.suppress(importlib.metadata.PackageNotFoundError):

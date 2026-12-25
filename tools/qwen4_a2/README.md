@@ -150,3 +150,32 @@ bash tools/qwen4_a2/run.sh layers --model "$model" --out "$out" --devices 0,1,2,
 - `forward_ms` 为 V2 execute_model 的设备流事件区间。`worker_ms` 从 execute_model 入口至 sample_tokens 返回，包含采样和草稿。每步取各 rank 最大值，独立于 profiler。通信由每个 rank 的 kernel_details.csv 与 communication.json 按调用对应，再对各 rank 取均值。HCCL 的同步时间包含在等待内。聚合时舍弃没有下一步边界的末步和首个满批 Decode 切换步。记录前两次 AllReduce、所有 AllReduce 和 AllGather 的等待与实际传输。事件区间和 HCCL 时间有重叠。
 - `stages.csv` 提供每种深度的结果和 `target_*` 列，`kind` 区分实测与估算。对齐每步实际行数、填充行数、验证总数和分请求调度长度，按较深模型的形状分布加权。TP4 与 TP8 只在形状权重一致且状态正常时计算百分比，正值表示 TP8 更慢。检查 `status`、`trace_status` 和 `trace_errors.txt`，保留原始数据以便排查版本不同、轨迹不齐等问题。
 - `ref_*` 来自 910C 单卡双 die TP2、40 层、4096 冷输入 C8、MNBT 8192 的固定回放。五轮设备计时的 Worker 均值分别为 Prefill 345.250、Mix 344.215、满批 Decode 41.904 ms。单独采样的 2、5、18 个步骤给出对应的通信分解。只在 `reference` 下且该阶段形状符合记录时列出差异。910B4 用合成输入，未锁定与参考相同的路由、KV 和输出。差值同时包含 TP、硬件、输入内容和测量边界的影响，不能单独归因于卡间链路。
+
+### 纯文本回传与 910C TP2 同脚本对照
+
+新版本的 `run.sh layers` 会在输出根目录生成精简 JSON。已有 b468960 版的测试结果也能离线转换。只需 Python 3 标准库，不用 NPU、压缩包、原始轨迹或重新推理。参数为包含 tp4 或 tp8 子目录的结果根目录。
+
+```bash
+python3 tools/qwen4_a2/export_layers.py "$out"
+cat "$out/key.json"
+```
+
+|优先级|文件|用途|
+|---|---|---|
+|首选|key.json|同时包含 TP4、TP8 两套测试参数、阶段状态、形状摘要、实测与估算。已发此文件就不用再发下面的子集|
+|文本受限|key_4k.json|仅 4096 输入的 C8、C32，适合先看三阶段及通信时间|
+|可分两次|key_tp4.json、key_tp8.json|按 TP 拆分的所有场景|
+|进一步定位|decode_ranks.json|各 rank 的满批 Decode 等待、传输、同步、前两次 AllReduce 等待及调用数。仅在成功解析采样时生成|
+|采集异常|tp4/summary/trace_errors.txt、tp8/summary/trace_errors.txt|定位哪些场景没有成功解析|
+
+如果只能读取原文件，分别取每个 TP 的 `summary/plan.json` 与 `summary/stages.csv`。需要进一步定位时补充 `summary/communication.csv` 中目标输入长度和并发的 Decode 行。精简 JSON 不包含模型路径、输入、输出文本或完整轨迹。每一组的 columns 和 rows 按相同列顺序对应。时间单位为毫秒每步。空值表示缺测、无法对齐或无可靠外推。
+
+拿到同一矩阵的 910C TP2 key.json 后，可以在装有 Python 3.10+ 的机器上比较。示例中的两个 JSON 分别来自 TP2 测试与 TP4/8 测试。
+
+```bash
+python3 tools/qwen4_a2/compare_layers.py /data/tp2-key.json "$out/key.json" --out "$out/vs_tp2.csv"
+```
+
+对比按各阶段实际形状及权重的摘要匹配。模型配置摘要、层数、预设、步数或重复次数不同会单列原因。正百分比表示相对 TP2 时延增加。以 d4 和 d12 实测列为主，target 为外推。这个比较独立于 stages.csv 中历史 40 层的 ref 列。未固定跨机器的实际生成和路由，TP 与硬件差异仍然同时存在。
+
+910C 端使用带有 TP2 优化核的配套镜像，先在隔离环境核对仅两枚 die 可见，选择与 A2 同一版本的 vLLM 核心、配套 910C 插件和相同模型，再直接运行 `python3 tools/qwen4_a2/layer_profile.py --tp 2 --model "$model" --out "$out/tp2"`，最后以 `export_layers.py "$out"` 转换。此参考入口不使用 A2 专属内核开关，支持 reference 预设。部署侧仍使用原有 A2 的 `run.sh layers`。

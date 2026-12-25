@@ -8,6 +8,7 @@ import statistics as st
 import zipfile
 from collections import Counter, defaultdict
 
+from export_layers import export
 from layer_trace import extract
 
 
@@ -291,3 +292,4 @@ def combine(root, groups):
                 p = root / f"tp{tp}" / "summary" / name
                 bundle.write(p, p.relative_to(root))
     print("Summary:", root / "summary.zip", flush=True)
+    export(root, groups)

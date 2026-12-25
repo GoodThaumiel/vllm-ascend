@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import compare_layers
+import export_layers
 import layer_profile
 import layer_report
 import layer_trace
@@ -90,6 +92,30 @@ class TestLayers(unittest.TestCase):
         )
         self.assertEqual(layer_worker.describe(batch)["pre"], 1)
 
+    def test_compare_saved(self):
+        meta = dict(preset="reference", depths=[4, 12], steps=6, repeats=3, config_sha256="a")
+        row = dict(status="ok", shape_id="aabb", context=2048, d12_worker_ms=20, target_worker_ms=60)
+        result = dict(row, d12_worker_ms=25, target_worker_ms=None)
+        key = 2048, 4, "decode"
+
+        def compare(reference, case):
+            return next(compare_layers.results({2: (meta, {key: row}), 4: (reference, {key: case})}))
+
+        ok = compare(meta, result)
+        self.assertEqual(ok["pct_d12_worker_ms"], 25)
+        self.assertNotIn("delta_target_worker_ms", ok)
+        self.assertEqual(compare(meta, dict(result, shape_id="aaab"))["status"], "different_shapes")
+        self.assertEqual(compare(dict(meta, depths=[40]), result)["status"], "settings_depths")
+
+    def test_tp2_options(self):
+        args = SimpleNamespace(tp=2, model="/m", preset="reference", trace="all")
+        opts = layer_profile.options(args, Path("."))
+        self.assertNotIn("additional_config", opts)
+        self.assertEqual(opts["tensor_parallel_size"], 2)
+        args.preset = "full"
+        with self.assertRaises(ValueError):
+            layer_profile.options(args, Path("."))
+
     def test_project(self):
         self.assertEqual(layer_report.project({4: 11, 12: 19}), 47)
         self.assertEqual(layer_report.project({40: 35}), 35)
@@ -129,6 +155,7 @@ class TestLayers(unittest.TestCase):
                 plan = dict(
                     lengths=[4096], batches=[8], depths=[4, 12], tp=tp, preset="reference", repeats=1, trace="none"
                 )
+                plan.update(steps=6, config_sha256="abc", devices="omit_this", outside="omit_this")
                 (p / "plan.json").write_text(json.dumps(plan))
                 for depth in [4, 12]:
                     d = p / f"d{depth}"
@@ -146,5 +173,12 @@ class TestLayers(unittest.TestCase):
             self.assertEqual(mix["tp4_reference_match"], "False")
             self.assertEqual(float(decode["tp4_target_worker_ms"]), 47)
             self.assertAlmostEqual(float(decode["tp8_vs_tp4_worker_ms_pct"]), 400 / 47, 5)
+            key = json.loads((root / "key.json").read_text())
+            self.assertNotIn("omit_this", json.dumps(key))
+            self.assertEqual([r["plan"]["tp"] for r in key["runs"]], [4, 8])
+            self.assertEqual(len(key["runs"][0]["rows"]), 3)
+            self.assertEqual(key["runs"][0]["rows"][2][key["runs"][0]["columns"].index("target_worker_ms")], 47)
+            self.assertEqual(json.loads((root / "key_4k.json").read_text())["runs"], key["runs"])
+            export_layers.export(root)
             with zipfile.ZipFile(root / "summary.zip") as z:
                 self.assertFalse(any("events.jsonl" in n for n in z.namelist()))
