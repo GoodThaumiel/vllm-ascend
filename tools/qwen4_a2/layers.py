@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--preset", choices=("reference", "full"), default="reference")
     parser.add_argument("--trace", choices=("none", "all", "focus"), default="all")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--input-seed", type=int, default=20261225)
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--lengths", type=int, nargs="+", default=[2048, 4096, 8192])
     parser.add_argument("--batches", type=int, nargs="+", default=[1, 4, 8, 16, 32])
@@ -59,6 +60,8 @@ def main():
                     args.preset,
                     "--trace",
                     args.trace,
+                    "--input-seed",
+                    str(args.input_seed),
                     "--steps",
                     str(args.steps),
                     "--repeats",

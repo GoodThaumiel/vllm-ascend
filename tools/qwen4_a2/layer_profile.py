@@ -100,7 +100,7 @@ def options(args, directory):
     return cfg
 
 
-def wave(llm, length, c, stagger, steps):
+def wave(llm, length, c, stagger, steps, input_seed):
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -111,7 +111,7 @@ def wave(llm, length, c, stagger, steps):
     ready = set()
 
     def add(i):
-        rng = random.Random(20261225 + i)
+        rng = random.Random(input_seed + i)
         tokens = rng.choices(range(1000, 30000), k=length)
         rid = f"probe-{i}"
         ids.append(rid)
@@ -130,6 +130,17 @@ def wave(llm, length, c, stagger, steps):
             if out.outputs and out.outputs[0].token_ids:
                 ready.add(out.request_id)
         if any(out.finished for out in outputs):
+            print(
+                "early finish",
+                length,
+                c,
+                [
+                    (o.request_id, o.outputs[0].finish_reason, len(o.outputs[0].token_ids))
+                    for o in outputs
+                    if o.finished and o.outputs
+                ],
+                flush=True,
+            )
             break
         if stagger and len(ids) == 1 and ready:
             for i in range(1, c):
@@ -192,7 +203,7 @@ def execute(args):
     ranks = llm.collective_rpc("q4_begin_timing", args=(args.depth,))
     if sorted(ranks) != list(range(args.tp)):
         raise RuntimeError("Rank setup failed")
-    wave(llm, 2048, 1, False, 2)
+    wave(llm, 2048, 1, False, 2, args.input_seed)
     timings(llm, args.tp)
     cases = list(itertools.product(args.lengths, args.batches))
     staged = set()
@@ -202,7 +213,7 @@ def execute(args):
                 for stagger in (False, True):
                     if stagger and (length, c) not in staged:
                         continue
-                    wave(llm, length, c, stagger, args.steps)
+                    wave(llm, length, c, stagger, args.steps, args.input_seed)
                     rows = timings(llm, args.tp)
                     if not stagger and c > 1 and not any(0 < x["pre"] < x["n"] for x in rows):
                         staged.add((length, c))
@@ -223,7 +234,7 @@ def execute(args):
                     directory,
                     name,
                     args.tp,
-                    lambda length=length, c=c, stagger=stagger: wave(llm, length, c, stagger, 4),
+                    lambda length=length, c=c, stagger=stagger: wave(llm, length, c, stagger, 4, args.input_seed),
                 )
     if hasattr(llm, "shutdown"):
         llm.shutdown()
@@ -252,6 +263,7 @@ def main():
     p.add_argument("--preset", choices=("reference", "full"), default="reference")
     p.add_argument("--lengths", type=int, nargs="+", choices=(2048, 4096, 8192), default=[2048, 4096, 8192])
     p.add_argument("--batches", type=int, nargs="+", choices=(1, 4, 8, 16, 32), default=[1, 4, 8, 16, 32])
+    p.add_argument("--input-seed", type=int, default=20261225)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--steps", type=int, default=6)
     p.add_argument("--trace", choices=("all", "focus", "none"), default="all")
@@ -287,6 +299,7 @@ def main():
     plan = dict(
         tp=args.tp,
         depths=depths,
+        input_seed=args.input_seed,
         lengths=args.lengths,
         batches=args.batches,
         steps=args.steps,

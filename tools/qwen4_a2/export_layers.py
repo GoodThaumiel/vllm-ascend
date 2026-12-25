@@ -37,6 +37,7 @@ def read_summary(folder):
     plan = json.loads((folder / "plan.json").read_text())
     keys = ("tp", "depths", "lengths", "batches", "steps", "preset", "trace", "repeats", "config_sha256")
     meta = {key: plan[key] for key in keys}
+    meta["input_seed"] = plan.get("input_seed", 20261225)
     packages = plan.get("packages", {})
     meta["packages"] = {
         key: packages.get(key) for key in ("torch", "torch-npu", "vllm", "triton-ascend", "transformers")

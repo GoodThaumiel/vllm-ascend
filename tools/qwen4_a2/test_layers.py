@@ -106,6 +106,7 @@ class TestLayers(unittest.TestCase):
         self.assertNotIn("delta_target_worker_ms", ok)
         self.assertEqual(compare(meta, dict(result, shape_id="aaab"))["status"], "different_shapes")
         self.assertEqual(compare(dict(meta, depths=[40]), result)["status"], "settings_depths")
+        self.assertEqual(compare(dict(meta, input_seed=42), result)["status"], "settings_input_seed")
 
     def test_tp2_options(self):
         args = SimpleNamespace(tp=2, model="/m", preset="reference", trace="all")

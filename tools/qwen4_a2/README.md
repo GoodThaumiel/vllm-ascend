@@ -179,3 +179,10 @@ python3 tools/qwen4_a2/compare_layers.py /data/tp2-key.json "$out/key.json" --ou
 对比按各阶段实际形状及权重的摘要匹配。模型配置摘要、层数、预设、步数或重复次数不同会单列原因。正百分比表示相对 TP2 时延增加。以 d4 和 d12 实测列为主，target 为外推。这个比较独立于 stages.csv 中历史 40 层的 ref 列。未固定跨机器的实际生成和路由，TP 与硬件差异仍然同时存在。
 
 910C 端使用带有 TP2 优化核的配套镜像，先在隔离环境核对仅两枚 die 可见，选择与 A2 同一版本的 vLLM 核心、配套 910C 插件和相同模型，再直接运行 `python3 tools/qwen4_a2/layer_profile.py --tp 2 --model "$model" --out "$out/tp2"`，最后以 `export_layers.py "$out"` 转换。此参考入口不使用 A2 专属内核开关，支持 reference 预设。部署侧仍使用原有 A2 的 `run.sh layers`。
+
+如遇请求提前结束使某档无法形成满批，保留原矩阵，另选新目录补测。以下命令与 910C 单独补测的输入种子相同，仅覆盖 8192、C32。旧脚本默认种子为 20261225，补测种子为 42。新旧种子不能跨组混比。保持原始 EOS 行为，生成内容仍可能提前结束。
+
+```bash
+bash tools/qwen4_a2/run.sh layers --model "$model" --out "${out}-8k32" \
+  --devices 0,1,2,3,4,5,6,7 --lengths 8192 --batches 32 --input-seed 42
+```

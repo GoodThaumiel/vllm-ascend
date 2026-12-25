@@ -42,6 +42,8 @@ def results(runs):
     for tp in sorted(runs.keys() - {2}):
         plan, table = runs[tp]
         changed = [k for k in ("depths", "preset", "config_sha256", "steps", "repeats") if ref[k] != plan[k]]
+        if ref.get("input_seed", 20261225) != plan.get("input_seed", 20261225):
+            changed.append("input_seed")
         for key in sorted(table):
             other = table[key]
             a = base.get(key)
