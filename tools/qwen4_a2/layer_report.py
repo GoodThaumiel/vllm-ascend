@@ -3,7 +3,6 @@
 
 import csv
 import json
-import re
 import statistics as st
 import zipfile
 from collections import Counter, defaultdict
@@ -65,8 +64,12 @@ def percentage(b, a):
 
 
 def profile_rows(path, depth, tp):
-    name = re.fullmatch(r"l(\d+)_c(\d+)_s([01])", path.name)
-    length, c, stagger = map(int, name.groups())
+    length_part, batch_part, mode = path.name.split("_")
+    if not (length_part.startswith("l") and batch_part.startswith("c") and mode in ("s0", "s1")):
+        raise ValueError(f"Unexpected profile name: {path.name}")
+    if not (length_part[1:].isdecimal() and batch_part[1:].isdecimal()):
+        raise ValueError(f"Invalid length or batch: {path.name}")
+    length, c, stagger = int(length_part[1:]), int(batch_part[1:]), int(mode[1])
     steps, ranks = extract(path, depth, tp)
     rows = []
     first_decode = True

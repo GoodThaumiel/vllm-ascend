@@ -3,7 +3,6 @@
 
 import csv
 import json
-import re
 from collections import defaultdict
 
 
@@ -70,7 +69,13 @@ def extract(path, depth, tp):
     steps = json.loads((path / "steps.json").read_text())
     ranks = {}
     for sub in sorted(path.glob("*ascend_pt")):
-        key = int(re.search(r"rank(\d+)_", sub.name)[1])
+        for suffix in sub.name.split("rank")[1:]:
+            number, sep, _ = suffix.partition("_")
+            if sep and number.isdecimal():
+                key = int(number)
+                break
+        else:
+            raise ValueError(f"Missing rank in {sub.name}")
         if key in ranks:
             raise ValueError("duplicate rank")
         ranks[key] = rank_steps(sub, depth, steps)
