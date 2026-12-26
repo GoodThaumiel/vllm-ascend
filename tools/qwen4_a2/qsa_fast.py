@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in Qwen4 QSA index construction for the paired vLLM core."""
 
+import os
 from collections import Counter
 from pathlib import Path
 
 import torch
 
-LIBRARY = Path(__file__).resolve().parents[2] / "build/qsa_decode/current/bridge.so"
+_BUILD = Path(__file__).resolve().parents[2] / "build"
+if os.environ.get("Q4_A3_LAYOUT") == "1":
+    _BUILD = _BUILD / "q4a3"
+LIBRARY = _BUILD / "qsa_decode/current/bridge.so"
 
 
 def eligible(meta, block, ratio, ring, work, wide=False):

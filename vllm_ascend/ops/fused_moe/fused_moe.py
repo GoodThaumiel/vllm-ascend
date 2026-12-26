@@ -511,7 +511,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Do not branch on output_is_reduced: it can describe the tracing
         # batch rather than the batch replaying this graph. Early reduction
         # and sequence parallelism are static properties of the layer.
-        if not self.moe_config.is_sequence_parallel and not self._should_reduce_routed_before_combine():
+        # Only the dedicated TP2 worker marks validated Qwen4 layers. Their
+        # caller owns the single all-reduce or reduce-scatter, including MTP.
+        if not getattr(self, "_q4_hybrid_caller_reduces", False) and (
+            not self.moe_config.is_sequence_parallel and not self._should_reduce_routed_before_combine()
+        ):
             states = torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:
             return states[..., :trunc_size]

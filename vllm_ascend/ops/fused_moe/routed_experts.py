@@ -680,7 +680,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 def _pack_gate_up_nz(layer) -> bool:
     """Pack only the BF16 35B local expert shard, once at model load."""
     tp = layer.moe_config.tp_size
-    if tp not in (4, 8):
+    if tp not in (2, 4, 8):
         logger.warning_once("TP%d GMM keeps native layout: unsupported expert partition", tp)
         return False
     width = 512 // tp
@@ -698,6 +698,21 @@ def _pack_gate_up_nz(layer) -> bool:
     restored = torch_npu.npu_format_cast(packed, 2).transpose(1, 2)
     if int(torch_npu.get_npu_format(packed)) != ACL_FORMAT_FRACTAL_NZ or not torch.equal(restored, weight.data):
         raise RuntimeError(f"TP{tp} expert gate/up NZ round-trip failed")
+    if tp == 2:
+        # Only the 256-wide local down shard improved in the TP2 tests.
+        # Keep the narrower TP4 and TP8 shards in their original format.
+        down = layer.w2_weight
+        if down.dtype != torch.bfloat16 or not down.is_contiguous() or int(torch_npu.get_npu_format(down)) != 2:
+            logger.warning_once("TP2 GMM keeps native layout: unsupported down projection")
+            return False
+        nz = torch_npu.npu_format_cast(down.data.transpose(1, 2).contiguous(), ACL_FORMAT_FRACTAL_NZ)
+        check_down = torch_npu.npu_format_cast(nz, 2).transpose(1, 2)
+        if int(torch_npu.get_npu_format(nz)) != ACL_FORMAT_FRACTAL_NZ or not torch.equal(
+            check_down.contiguous().view(torch.int16), down.data.view(torch.int16)
+        ):
+            raise RuntimeError("TP2 expert down NZ round-trip failed")
+        down.data = nz.transpose(1, 2)
+        logger.info_once("GMM_DOWN_OK TP2 stride=%s", down.stride())
     weight.data = packed.transpose(1, 2)
     logger.info_once("GMM_PACK_OK TP%d W13=%s stride=%s", tp, weight.shape, weight.stride())
     return True

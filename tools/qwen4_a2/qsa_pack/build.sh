@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 cann=${ASCEND_HOME_PATH:?Source the CANN 9.3 environment first}
-root="$(realpath ../../..)/build/qsa_pack"
+root=$(realpath ../../..)/build
+if [[ ${Q4_A3_LAYOUT:-0} == 1 ]]; then root=$root/q4a3; fi
+root=$root/qsa_pack
 mkdir -p "$root"
 stage=$(mktemp -d "$root/lib.XXXXXXXX")
 bisheng -x asc --npu-arch=dav-2201 -fPIC -shared -O3 -std=c++17 \

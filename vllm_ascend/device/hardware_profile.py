@@ -193,6 +193,8 @@ class HardwareCapability(Enum):
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
     # Eligible for opt-in TP4/TP8 trial dispatch. Does not enable any kernel by default.
     TP_KERNEL_TRIAL = auto()
+    # Paired arch22 dies. The down projection and hybrid HC partition are TP2-only.
+    QWEN4EXP_TP2_TRIAL = auto()
     # Run the decomposed TextGR projections with prepacked BF16 NZ weights.
     QWEN4EXP_TEXTGR_DECOMPOSED_NZ = auto()
     # Enable the A3/A5 Qwen4Exp QSA hot-path bundle: shared projection,
@@ -422,6 +424,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.QWEN4EXP_TP2_TRIAL,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.CANN_MEGAMOE_INT8_ACTIVE_MASK,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,

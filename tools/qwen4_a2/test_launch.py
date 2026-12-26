@@ -59,7 +59,10 @@ class TestLaunch(unittest.TestCase):
             probe.check.assert_called_once_with(["gmm_nz"], tp)
 
     def test_kernel_selection(self):
-        self.assertEqual(json.loads(self.cmd("full")[-1])["tp_kernel_overrides"], list(launch.KERNELS))
+        cmd = self.cmd("full")
+        self.assertEqual(
+            json.loads(cmd[cmd.index("--additional-config") + 1])["tp_kernel_overrides"], list(launch.KERNELS)
+        )
         for kernel in launch.KERNELS:
             self.assertEqual(json.loads(self.cmd("scheduled", kernel)[-1]), {"tp_kernel_overrides": [kernel]})
         with self.assertRaises(ValueError):

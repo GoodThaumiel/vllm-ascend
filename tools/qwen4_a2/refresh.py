@@ -10,7 +10,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # Only replace known TP4 sources. Preserve local edits elsewhere, including
 # the optional rotary import workaround, paired core and TextGR symlink.
+PACK_V1 = {
+    "device/hardware_profile.py": "bd1b2f3461e522eb2e0be2639929eb617931a0b4e88e85aa60ef77a56ca4ed8b",
+    "ascend_config.py": "5638f6e20723dbd8059be1780b391097d42e671530e85cb156f2fb43430ce91b",
+    "ops/fused_moe/routed_experts.py": "dbdead07c8470cca3556b547f7c11a2b85b0c110549569539bee6fb7b92ea522",
+}
+
 PREVIOUS = {
+    "device/hardware_profile.py": "85d8351b06898387cc261a68bd4f7812687211c18f218780e04b89e758d41cbd",
+    "ops/fused_moe/fused_moe.py": "a8201b73c54908c183b2647f70b0b7dc53bab3d84341f6a3b5a5a80f7e2c4666",
     "ops/triton/qwen4_exp/hc.py": "8b533affa6df7012670769f305a2f2f1d7166c9e353c36000f526e85f875f238",
     "models/qwen4_exp/textgr_plan.py": "e3bb84ce246baa66b37b3918f7d8cb8c049b17ae9d0a428d1e39b19e778ea0fc",
     "models/qwen4_exp/textgr_trial.py": "250b0f7dd1b790bd25c5228f0d4d0c98e3b8ea5065adaba97624680758f6cddf",
@@ -51,7 +59,7 @@ def refresh() -> None:
             raise RuntimeError(f"Unexpected linked Python source: {installed}")
         data = installed.read_bytes()
         if data != src.read_bytes():
-            if hashlib.sha256(data).hexdigest() not in (digest, MID_V1.get(name)):
+            if hashlib.sha256(data).hexdigest() not in (digest, MID_V1.get(name), PACK_V1.get(name)):
                 raise RuntimeError(f"Local or incompatible changes in {installed}. Original site left untouched.")
             updates.append(name)
     if not updates:

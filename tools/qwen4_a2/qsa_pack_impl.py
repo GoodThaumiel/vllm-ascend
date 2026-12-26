@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in LI-v2 packing for live, unremapped Qwen4 Prefill rows."""
 
+import os
 from collections import Counter
 from pathlib import Path
 
 import torch
 import torch_npu
 
-LIBRARY = Path(__file__).resolve().parents[2] / "build/qsa_pack/current/bridge.so"
+_BUILD = Path(__file__).resolve().parents[2] / "build"
+if os.environ.get("Q4_A3_LAYOUT") == "1":
+    _BUILD = _BUILD / "q4a3"
+LIBRARY = _BUILD / "qsa_pack/current/bridge.so"
 
 
 class PrefillPack:

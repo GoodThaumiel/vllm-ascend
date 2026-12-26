@@ -69,7 +69,9 @@ class WindowTests(unittest.TestCase):
             cmd = launch.command(args)
             self.assertEqual(cmd[cmd.index("--scheduler-cls") + 1], "prompt_window.PromptWindow")
             self.assertEqual(cmd[cmd.index("--max-num-seqs") + 1], "64")
-            for mode, wide in [("full", False), ("pc", True), ("native", True)]:
+            args.wide = False
+            self.assertIn("prompt_window.PromptWindow", launch.command(args))
+            for mode, wide in [("scheduled", False), ("pc", True), ("native", True)]:
                 args.mode, args.wide = mode, wide
                 with self.assertRaises(ValueError):
                     launch.command(args)

@@ -117,6 +117,8 @@ class MetadataTest(unittest.TestCase):
         row = dict(n=8, pre=0, m=32, pad=32, verify=24, shape=[(False, 4)] * 8)
         self.assertEqual(self.worker.select([row, dict(row, pad=48), dict(row, pre=1), dict(row, verify=23)], 8), [0])
         args = NS(mode="full", tp=4, model="/model", port=8000, kernel=[])
+        self.assertIn("qsa_serve.PackWideWorker", launch.command(args))
+        args.legacy_full = True
         self.assertNotIn("--worker-cls", launch.command(args))
         args.qsa_decode = True
         self.assertIn("qsa_serve.QsaWorker", launch.command(args))
@@ -172,7 +174,10 @@ class TestWideProfile(unittest.TestCase):
                 cmd = launch.command(args)
                 self.assertEqual(cmd[cmd.index("--max-num-seqs") + 1], "64")
                 self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "17408")
-                self.assertNotIn("--worker-cls", cmd)
+                if mode == "full":
+                    self.assertIn("qsa_serve.PackWideWorker", cmd)
+                    args.legacy_full = True
+                self.assertNotIn("--worker-cls", launch.command(args))
                 args.qsa_wide = True
                 if mode == "full":
                     self.assertIn("qsa_serve.WideQsaWorker", launch.command(args))

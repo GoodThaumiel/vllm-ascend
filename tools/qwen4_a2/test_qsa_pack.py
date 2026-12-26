@@ -33,6 +33,7 @@ class TestLaunch(unittest.TestCase):
                     tp=tp,
                     model="/model",
                     port=18791,
+                    legacy_full=True,
                     qsa_pack=True,
                     qsa_decode=decode,
                     qsa_wide=wide,

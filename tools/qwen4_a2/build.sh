@@ -6,13 +6,22 @@ root=$PWD
 tool=$root/tools/qwen4_a2
 out=$root/build/q4a2
 pkg=$out/site/vllm_ascend
-cann=${ASCEND_HOME_PATH:?Source the A2 CANN 9.3.0.P253 environment first}
+cann=${ASCEND_HOME_PATH:?Source the paired CANN 9.3.0.P253 environment first}
 mode=${1:-all}
 case "$mode" in
-    plugin|textgr|textgr-mid|all) ;;
-    *) echo "usage: bash tools/qwen4_a2/build.sh [plugin|textgr|textgr-mid|all]" >&2; exit 2 ;;
+    plugin|textgr|textgr-mid|full|a3-full|all) ;;
+    *) echo "usage: bash tools/qwen4_a2/build.sh [plugin|textgr|textgr-mid|full|a3-full|all]" >&2; exit 2 ;;
 esac
+unset Q4_A3_LAYOUT
 export SOC_VERSION=ascend910b4 COMPILE_CUSTOM_KERNELS=1
+if [[ $mode == a3-full ]]; then
+    export Q4_A3_LAYOUT=1 SOC_VERSION=ascend910_9362
+    out=$root/build/q4a3
+    pkg=$out/site/vllm_ascend
+    python3 "$tool/stage_a3.py"
+elif [[ $mode == full ]]; then
+    python3 "$tool/refresh.py"
+fi
 command -v bisheng
 printf 'CANN=%s SOC=%s\n' "$(realpath "$cann")" "$SOC_VERSION"
 mkdir -p "$out"
@@ -50,7 +59,7 @@ headers=$ops/text_gated_residual/op_kernel
 stage=$(mktemp -d "$out/textgr.XXXXXXXX")
 variants=(Dnkv Pgv)
 mid=0
-if [[ $mode == textgr-mid ]]; then
+if [[ $mode != textgr ]]; then
     variants+=(M64)
     mid=1
 fi
@@ -76,4 +85,8 @@ g++ -std=c++17 -O2 -shared -fPIC -D_GLIBCXX_USE_CXX11_ABI="$abi" -DQ4_TEXTGR_MID
     -I"$py_include" -L"$torch_dir/lib" -L"$npu_dir/lib" \
     -ltorch_npu -ltorch_cpu -ltorch -lc10 -ldl -o "$stage/bridge.so"
 sha256sum "$stage"/*.so
+if [[ $mode == full || $mode == a3-full || $mode == all ]]; then
+    bash "$tool/qsa_decode/build.sh"
+    bash "$tool/qsa_pack/build.sh"
+fi
 ln -sfnT "$stage" "$pkg/models/qwen4_exp/_textgr"

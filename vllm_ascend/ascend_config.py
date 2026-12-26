@@ -809,9 +809,12 @@ class AscendConfig:
         pc = vc.parallel_config
         model = vc.model_config
         architectures = getattr(model.hf_config, "architectures", None) or ()
+        profile = get_current_hardware_profile()
+        valid_tp = (pc.tensor_parallel_size in (4, 8) and profile.supports(HardwareCapability.TP_KERNEL_TRIAL)) or (
+            pc.tensor_parallel_size == 2 and profile.supports(HardwareCapability.QWEN4EXP_TP2_TRIAL)
+        )
         if not (
-            get_current_hardware_profile().supports(HardwareCapability.TP_KERNEL_TRIAL)
-            and pc.tensor_parallel_size in (4, 8)
+            valid_tp
             and pc.pipeline_parallel_size == 1
             and not pc.enable_expert_parallel
             and not self.enable_fused_mc2
@@ -819,8 +822,10 @@ class AscendConfig:
             and str(model.dtype) in ("torch.bfloat16", "bfloat16")
             and any(name.startswith("Qwen4") for name in architectures)
         ):
-            raise ValueError("tp_kernel_overrides requires A2 Qwen4 BF16 TP4/TP8, PP1, no EP/quantization/fused MC2")
-        logger.info("A2 TP%d kernel trials requested: %s", pc.tensor_parallel_size, self.tp_kernel_overrides)
+            raise ValueError(
+                "tp_kernel_overrides requires A2 TP4/TP8 or A3 TP2 Qwen4 BF16, PP1, no EP/quantization/fused MC2"
+            )
+        logger.info("Qwen4 TP%d kernel trials requested: %s", pc.tensor_parallel_size, self.tp_kernel_overrides)
 
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled

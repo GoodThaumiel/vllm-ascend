@@ -1,20 +1,46 @@
-# Qwen4-35B-A3B 在 910B4 上的 TP4 与 TP8 验证
+# Qwen4-35B-A3B 的 full 档位
 
-此分支用于独立 A2 实验。先运行 `native`、`pc`、`scheduled`，验证原生推理与整块缓存，最后启用算子。四组默认使用 TP4，可用 `--tp 8` 切换到 TP8。均使用 BF16、同步调度、MTP3、MNBT 16384、最大长度 9216、最多 32 个序列。TP8 尚待 910B4 板端验证。
+## 已有 B4 TP4 或 TP8 环境
 
-## 从已跑通 full 的 TP4 环境升级
-
-在原工作目录和相同 A2 镜像中操作，先退出旧测试服务。保留已编译插件、配套核心与 TextGR 三个动态库。无需重新执行 `build.sh`。首次启动仍可能编译 Triton 内核并捕获新图。
+在已配对 vLLM 核心和 A2 插件的目录里更新。先结束自己占用该目录和设备的旧测试，在相同开发镜像内加载 CANN 9.3.0.P253。每个实例只使用已分配的空闲设备。用 `ASCEND_RT_VISIBLE_DEVICES` 在容器内选择对应的 4 或 8 个运行时设备。
 
 ```bash
-git pull --ff-only
-bash tools/qwen4_a2/run.sh refresh
+git switch qwen4-a2-tp4
+git pull --ff-only origin qwen4-a2-tp4
+bash tools/qwen4_a2/build.sh full
 model=/home/Qwen4-35B-A3B
-bash tools/qwen4_a2/run.sh check --tp 8 --kernel hc_vector --kernel gmm_nz --kernel textgr
-bash tools/qwen4_a2/run.sh full --tp 8 --model "$model" --benchmark
+tp=4
+bash tools/qwen4_a2/run.sh check --tp "$tp" --kernel hc_vector --kernel gmm_nz --kernel textgr
+bash tools/qwen4_a2/run.sh full --tp "$tp" --model "$model"
 ```
 
-`refresh` 识别 56070bf 和 ec4d8d0 的插件，在 `build/q4a2` 创建私有副本，只替换 `ascend_config.py` 和 `ops/fused_moe/routed_experts.py`，验证后切换 `site` 软链接。若两个文件有额外定制，保留原目录并报错。重复执行不会重复复制相同版本。需要撤销更新时，停止服务，将 `build/q4a2/site` 指回命令打印的 `Previous site` 路径，再使用原版 TP4 命令。正常切回 TP4 只需改用 `--tp 4`。
+TP8 将 `tp=4` 改成 `tp=8`。已有插件时 `build.sh full` 会刷新已知版本的 Python 源文件，重新编译 TextGR、QSA 元数据和 QSA 打包三个扩展。它复用原来的 vLLM、vllm-ascend wheel 和 ACLNN。全新部署使用 `build.sh all`。源文件有未知本地修改时，refresh 拒绝覆盖。构建脚本打印共享库哈希，保留旧扩展目录。请勿在服务运行时切换扩展。
+
+| full 默认启用 | 适用条件与观察方法 |
+| --- | --- |
+| BF16、同步调度、MTP3、前缀缓存 | MNBT 16384，最大长度 17408，最多 64 个序列。服务只监听本机，`--benchmark` 仅用于隔离测量的缓存重置 |
+| 896 块和 14/6 调度 | `prompt_window.PromptWindow` 继承 RewriteScheduler，保留共享边界保护和私有尾段优化。长冷输入按未缓存量选择入场窗口 24、16、12 |
+| HC 向量合并、TextGR | HC 最多 16384 行。检查 `TextGR ready`、混合块数和 M64 上限 1536。Dnkv、M64、Pgv 及小图 NZ 分支按布局与形状分发 |
+| GMM 预打包 | W13 转置 NZ，检查 `GMM_PACK_OK`。B4 TP4/8 保持原 W2。A3 TP2 另做 W2 转置 NZ 和按位回读，检查 `GMM_DOWN_OK` |
+| QSA | 共享投影、紧凑索引、宽批 AscendC 元数据与大行数 LI-v2 打包写入。检查各 rank 的 `wide=True` 和 `QSA Prefill pack hit`，安装日志只证明完成注册 |
+| 图捕获 | Prefill 12 档至 896 行，Decode 38 档至 64 个请求。使用配套 vLLM 65ada0c40 的分阶段图配置 |
+| A3 TP2 的 Hybrid2 | 未捕获且至少 4096 行的主干切分 HC，短批、回放和 MTP 保持整行。检查 `Q4_HYBRID`。只对校验通过的 TP2 MoE 层切换归约 |
+
+在 B4 上可加 `--stock-graph` 保留框架默认图档，`--no-qsa-pack` 仅回退 LI-v2 打包，`--qsa-decode` 将宽批元数据切到固定宽度版本。`full --legacy-full` 恢复旧的启动参数，仍使用当前安装的算子库，不能替代旧版二进制基线。要单独测原生性能，使用 `native --wide` 保持上下文和并发档一致。原有 `pc`、`scheduled`、分层采集脚本的开关保持独立。异步调度在前一轮的端到端对照中回退，full 保留同步路径。
+
+## 910C 双 die TP2
+
+仅适用于已配对的 910C 910_9362 镜像，vLLM 65ada0c40 和原生 A3 插件 cd01a021e。请在已分配两个 die 的独立环境执行。Q4_A3_SITE 指向含原生 vllm_ascend 的目录。脚本核对关键文件哈希，将插件复制到 build/q4a3 下，再加载本分支的 Python 实现并构建扩展。它不会改写原生目录。A3 的扩展与 A2 分开存储。
+
+```bash
+export Q4_A3_SITE=/vllm-workspace/vllm-ascend
+bash tools/qwen4_a2/build.sh a3-full
+bash tools/qwen4_a2/run.sh full --tp 2 --model /home/Qwen4-35B-A3B
+```
+
+TP2 只提供完整档位。以上实现的算子精度和整网测试有不同范围。910C 测量不能替代 B4 TP4 或 TP8 上的本机验证。
+
+## B4 的设备与环境核对
 
 `check`、`native`、`pc`、`scheduled` 和 `full` 都接受 `--tp 4` 或 `--tp 8`。只让所选的独占设备对进程可见。在八卡容器测试 TP4 可先指定四张已分配设备的 `ASCEND_RT_VISIBLE_DEVICES`，切回 TP8 时恢复八卡可见。HCCL 的 BF16 求和值应为 TP4 的 10 或 TP8 的 36。单算子检查在设备 0 执行，QSA 仍需整网验证。TP8 首次验证请检查八个 rank、`PC geometry verified`、`GMM_PACK_OK TP8` 和 `TextGR ready`。若整网失败，按下文分组复测并在每条命令中保留 `--tp 8`。每组回放指定不同的输出目录。
 
@@ -71,25 +97,25 @@ bash tools/qwen4_a2/run.sh scheduled --model "$model" --benchmark
 | native | A2 原生 | 模型加载、KV 容量、MTP3 和正常结束 |
 | pc | 单独指定 896 完整块 | 公共前缀典型命中 1792，记录实际命中分布 |
 | scheduled | 896 加 14/6 调度及私有检查点省略 | 首次调度出现 `PC geometry verified`，三个块尺寸均为 896、四组递归状态 |
-| full | scheduled 加四个试验开关 | 逐一定位算子收益，检查输出与回退日志 |
+| full | 全套优化与长输入配置 | 核对各项实际命中，按需做单项回退 |
 
 当所选并行度的块尺寸、状态组数或整页分配不满足条件时，调度器会拒绝运行。不要删除保护断言。可先回到 `pc`，若 896 本身不适配则回到 `native`。Mamba 页填充会影响 KV 容量，检查抢占和并发上限。更改 MNBT、精度或 MTP 档位需要重新验证调度器。
 
 ## 3. 可选算子
 
-停止测试服务后再执行单算子检查。仅在 A2 本机构建。TextGR 校验安装目录的原始头文件指纹，修改隔离副本后编译 `dav-2201` 内核和匹配当前 PyTorch ABI 的桥接库。若头文件缺失或不匹配，请保留前三组，排查开发包。重新构建插件后应重新构建 TextGR。`build.sh all` 可一次完成两步。
+停止测试服务后再执行单算子检查。仅在 A2 本机构建。TextGR 校验安装目录的原始头文件指纹，修改隔离副本后编译 `dav-2201` 内核和匹配当前 PyTorch ABI 的桥接库。若头文件缺失或不匹配，请保留前三组，排查开发包。重新构建插件后应重新构建 TextGR。`build.sh all` 可同时构建插件与全部扩展。
 
 ```bash
-bash tools/qwen4_a2/build.sh textgr
+bash tools/qwen4_a2/build.sh full
 bash tools/qwen4_a2/run.sh check --kernel hc_vector --kernel gmm_nz --kernel textgr
 bash tools/qwen4_a2/run.sh full --model "$model" --benchmark
 ```
 
-使用 `scheduled --kernel gmm_nz` 可单独打开一个优化，可以重复传入不同的 `--kernel`。四个选项默认关闭。
+使用 `scheduled --kernel gmm_nz` 可单独打开一个优化，可以重复传入不同的 `--kernel`。scheduled 的四个选项默认关闭，full 默认开启。
 
 - `gmm_nz` 仅转置预打包连续 BF16 ND 的 W13。TP4 的 W13 和 W2 分片分别为 `[256,2048,256]` 和 `[256,128,2048]`，TP8 分别为 `[256,2048,128]` 和 `[256,64,2048]`。完整回读相等才替换。检查 `GMM_PACK_OK`，形状或格式不匹配时打印 `GMM keeps native layout`。
-- `hc_vector` 适用于 1 至 8192 行的连续 BF16 四通道最终合并。探针与 FP32 参考计算转 BF16 后对比。
-- `textgr` 记录 `TextGR ready` 和实际分核。1 至 128 行走 Dnkv，1024 至 16384 行走 Pgv，保留原有小图 NZ 路径。其他形状和不匹配的存储格式可走 CANN。探针对混合输出与注入权重进行逐位检查，覆盖跨界及尾块。
+- `hc_vector` 适用于 1 至 16384 行的连续 BF16 四通道最终合并。探针与 FP32 参考计算转 BF16 后对比。
+- `textgr` 记录 `TextGR ready` 和实际分核。1 至 128 行走 Dnkv，20 个混合块时 129 至 1536 行走 M64，更长的合格输入走 Pgv，保留原有小图 NZ 路径。其他形状和不匹配的存储格式可走 CANN。探针对混合输出与注入权重进行逐位检查，覆盖跨界及尾块。
 - `qsa` 仅通过整网验证。此选项试启用原 A3/A5 的共享投影、紧凑索引和缓存写入。若出错或质量波动，先用 `scheduled --kernel hc_vector --kernel gmm_nz --kernel textgr` 隔离。
 
 ## 4. Query Rewrite 回放
@@ -134,7 +160,7 @@ bash tools/qwen4_a2/run.sh layers --model "$model" --out "$out" --devices 0,1,2,
 |`--dry-run`|检查本地模型配置和两组设备选择，打印计划，不启动推理|
 |`--tp 4` 或 `--tp 8`|仅跑指定 TP，设备列表长度需对应。也可用已有的 ASCEND_RT_VISIBLE_DEVICES|
 |`--preset reference`|默认，MNBT 8192，vLLM 原生调度，保留四项优化核开关，与 910C 固定回放设置靠齐|
-|`--preset full`|部署配置，MNBT 16384、block 896、RewriteScheduler，保留四项优化核开关。此时只作 TP4 与 TP8 对照|
+|`--preset full`|分层侧写的历史配置，与 run.sh full 独立，MNBT 16384、block 896、RewriteScheduler，保留四项优化核开关。此时只作 TP4 与 TP8 对照|
 |`--trace all`|默认，每个场景每个深度在独立轮次采集所有 rank 的算子与通信|
 |`--trace focus`|全量计时，仅对 4096 输入的 C8、C32 采集算子轨迹，减少磁盘与解析开销|
 |`--trace none`|只计时，无通信拆分|
@@ -270,13 +296,13 @@ cat "$out/qsa_tp4.json"
 
 回传 `qsa_tp4.json` 和微基准 JSON 即可。请检查 verified 两类调用均非零，matched 是否逐轮一致。若提示 Missing QSA hits，请保留 qsa_steps.jsonl 和日志中的 qsa miss。TP2 环境从仓库根目录用 `python3 tools/qwen4_a2/layer_profile.py --qsa-decode --tp 2 --model "$model" --lengths 4096 --batches 8 1 4 16 32 --steps 8 --repeats 4 --out "$out"`。要求预先加载配套的 910C 核心和插件，仅运行时可见两个已分配的 die。
 
-通过本机验证后如需在独立测试服务启用，可在现有 `run.sh full` 命令中追加 `--qsa-decode`。此开关选用派生自 NPUWorker 的 worker，在标准图预热后替换本进程 QSA 索引构造入口。原始服务命令保持原行为。去掉开关即回退，无需变动插件安装。只应在使用本目录配套版本的专用测试环境中使用。
+仅测旧固定宽度路径时，在 B4 服务命令中使用 `full --legacy-full --qsa-decode`。此开关选用派生自 NPUWorker 的 worker，在标准图预热后替换本进程 QSA 索引构造入口。在 legacy-full 中去掉该开关即回退，无需变动插件安装。只应在使用本目录配套版本的专用测试环境中使用。
 
 固定路径针对 1–32 请求、每请求 4 个验证位置、压缩比 4 及对应环形缓存。兼容 int32 和 int64 原槽掩码，读取设备端实际序列长度和查询边界。预填充、混合批次、CPU 端存在零长度或非等宽请求、PCP、已有映射缓存和不支持的布局走原构造器。原位更新仅用于模型预分配的独立输出区。不要改变图回放所用的输入地址、复用未完成的输出或单独替换动态库。
 
 ### 长输入和 C64 的独立实验
 
-`--wide` 把服务上下文调到 17408、并行序列上限调到 64，保留 MNBT 16384、BF16、MTP3 和自然 EOS。原版和实验版都应使用该参数。64 是客户端并发上限，16K 长输入可能需要排队，请检查 KV 容量和抢占次数。
+`--wide` 把服务上下文调到 17408、并行序列上限调到 64，保留 MNBT 16384、BF16、MTP3 和自然 EOS。full 已默认开启，基线请显式加此参数。64 是客户端并发上限，16K 长输入可能需要排队，请检查 KV 容量和抢占次数。
 
 `full --qsa-wide` 启用适用于 Prefill、Mix 和 Decode 的 AscendC 索引构造，支持最多 64 个请求、16384 个查询位置以及图填充。它与 `--qsa-decode` 互斥。需要按上节重新编译小型动态库。旧库可继续使用固定宽度模式。不满足入口条件时沿用原构造器。
 
@@ -322,9 +348,9 @@ bash tools/qwen4_a2/run.sh scheduled --tp 4 --model "$MODEL" --wide --benchmark 
 
 `--prompt-window` 可与 `--wide` 下的 scheduled 或 full 合用。对等待队首，用模板后长度减去可读前缀长度估算新计算量。低于 3072 行沿用原调度，其余按 3072、6144、12288 分界将新入场窗口设为 24、16、12。达到窗口后让在途请求降到四分之一再放行。客户端并发上限仍为 64，实际同时执行的序列数可能更少。此策略不读取请求内容或答案。适用于配套 vLLM 65ada0c40 的同步调度。
 
-910C TP2 组合试验显示大并发长输入的平均 E2E 降低，同时 P95 和吞吐可能退化。单独开关的收益、910B4 TP4 和 TP8 表现须另测。默认关闭，移除参数即可恢复原调度。不要将 910C 单端 256 宽的 down 投影布局推及 128 或 64 宽的 TP4、TP8。
+910C TP2 组合试验显示大并发长输入的平均 E2E 降低，同时 P95 和吞吐可能退化。单独开关的收益、910B4 TP4 和 TP8 表现须另测。full 默认启用，scheduled 需显式添加。不要将 910C 单端 256 宽的 down 投影布局推及 128 或 64 宽的 TP4、TP8。
 
-### 可选的 LI-v2 索引打包与主 KV 写入
+### LI-v2 索引打包与主 KV 写入
 
 在已配对核心和插件、启用 Qwen4 QSA 热路径的 A2 环境中，可单独构建此实验扩展。使用同一 CANN、torch 和 torch-npu 环境运行以下命令。单算子脚本只使用运行时逻辑设备 0，先确认对应设备已分配给本次试验。
 
@@ -335,6 +361,6 @@ bash tools/qwen4_a2/run.sh qsa-pack-micro --out qsa-pack.json
 
 在 24 个长度、两种布局和 INT32/INT64 两种槽类型下，逐一比较旧 Triton 算子、新算子与 CPU 判定。检查返回 JSON 中的 verified 等于 96。rows 列出同进程乱序交错回放的单次耗时，单位为微秒。aiv24、aiv40 和 aiv48 代表启动的逻辑分块数量。原版和新版用同一组合成数据。该测量不含网络和模型其他层。
 
-在现有的 full 启动命令中追加 `--qsa-pack`。可以独立使用，也可与 `--qsa-decode` 或 `--qsa-wide` 组合。只在标准图预热后安装。每个 rank 的 `QSA Prefill pack installed` 表示已加载，`QSA Prefill pack hit` 表示首次执行，后者附带 M、槽类型和分块数。用足够长的无缓存输入检查实际命中。去掉开关即可回退，默认启动行为不变。
+full 默认包含该扩展。B4 可用 `full --legacy-full --qsa-pack` 单项试验。只在标准图预热后安装。每个 rank 的 `QSA Prefill pack installed` 表示已加载，`QSA Prefill pack hit` 表示首次执行，后者附带 M、槽类型和分块数。用足够长的无缓存输入检查实际命中。在 B4 上加 `--no-qsa-pack` 即可单独回退。
 
 适用范围为 Qwen4 的 LI-v2，压缩比 4、top-k 2048、单头宽 256 的 BF16 主 KV 和 515 列紧凑输出。要求活动槽唯一，位置和长度由模型构造，最多 64 个请求。启用范围为单步 896–16384 行，使用 40 个逻辑分块。短批、未融合、源行重映射和不支持的张量布局保留原实现。Full Decode 不切换。910B4 的 TP4、TP8 均需独立测量，核对输出摘要、正确率和同档时延。
