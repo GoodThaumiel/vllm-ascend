@@ -62,10 +62,16 @@ def command(args):
     if kernels:
         cmd.extend(["--additional-config", json.dumps({"tp_kernel_overrides": kernels})])
     wide_kernel = getattr(args, "qsa_wide", False)
-    if getattr(args, "qsa_decode", False) or wide_kernel:
+    decode = getattr(args, "qsa_decode", False)
+    pack = getattr(args, "qsa_pack", False)
+    if decode or wide_kernel or pack:
         if args.mode != "full":
-            raise ValueError("QSA metadata options require full mode")
-        cmd.extend(["--worker-cls", "qsa_serve.WideQsaWorker" if wide_kernel else "qsa_serve.QsaWorker"])
+            raise ValueError("QSA worker options require full mode")
+        if pack:
+            worker = "PackWideWorker" if wide_kernel else "PackDecodeWorker" if decode else "PackWorker"
+        else:
+            worker = "WideQsaWorker" if wide_kernel else "QsaWorker"
+        cmd.extend(["--worker-cls", "qsa_serve." + worker])
     return cmd
 
 
@@ -107,6 +113,7 @@ def main():
     parser.add_argument("--kernel", choices=KERNELS, action="append", default=[])
     parser.add_argument("--wide", action="store_true", help="Use the 17408 context, 64-sequence profile in any mode")
     parser.add_argument("--prompt-window", action="store_true", help="Group cold long prompts into admission windows")
+    parser.add_argument("--qsa-pack", action="store_true", help="Try AscendC LI-v2 group packing and KV store")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--qsa-wide", action="store_true", help="Enable QSA for variable-width batches up to 16K rows")
     group.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
@@ -115,8 +122,8 @@ def main():
     args = parser.parse_args()
     if args.prompt_window and (not args.wide or args.mode not in ("scheduled", "full")):
         parser.error("--prompt-window requires --wide with scheduled or full mode")
-    if (args.qsa_decode or args.qsa_wide) and args.mode != "full":
-        parser.error("QSA metadata options require full mode")
+    if (args.qsa_decode or args.qsa_wide or args.qsa_pack) and args.mode != "full":
+        parser.error("QSA worker options require full mode")
     if args.mode == "check":
         check_install(args.tp)
         from probe import check
@@ -137,7 +144,12 @@ def main():
 
         if not LIBRARY.is_file():
             parser.error("Run bash tools/qwen4_a2/qsa_decode/build.sh first")
-    if args.qsa_decode or args.qsa_wide or args.prompt_window:
+    if args.qsa_pack:
+        from qsa_pack_impl import LIBRARY as PACK_LIBRARY
+
+        if not PACK_LIBRARY.is_file():
+            parser.error("Run bash tools/qwen4_a2/qsa_pack/build.sh first")
+    if args.qsa_decode or args.qsa_wide or args.prompt_window or args.qsa_pack:
         tool_dir = str(Path(__file__).resolve().parent)
         os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (tool_dir, os.environ.get("PYTHONPATH"))))
     if args.benchmark:
