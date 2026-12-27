@@ -1,5 +1,34 @@
 # Qwen4-35B-A3B 的 full 档位
 
+## B4 TP4 / TP8 增量验证版
+
+已有上一版 A2 `full` 时，先停掉自己使用该目录的旧测试，在配套 vLLM 65ada0c40、CANN 9.3.0.P253 A2 开发镜像里执行。全新安装先按下文运行 `build.sh all`。已分配设备必须独占，运行时可见设备数与所选 TP 一致。两种 TP 共用一次增量编译，保留旧插件和旧内核。
+
+```bash
+git switch qwen4-a2-tp4
+git pull --ff-only origin qwen4-a2-tp4
+bash tools/qwen4_a2/build.sh b4-v2
+tp=4
+model=/home/Qwen4-35B-A3B
+bash tools/qwen4_a2/run.sh check --tp "$tp" --b4-v2 --kernel hc_vector --kernel gmm_nz --kernel textgr
+bash tools/qwen4_a2/run.sh full --tp "$tp" --model "$model" --b4-v2 --verify-step
+```
+
+1. `check` 会在各 rank 核对 BF16 AllReduce、7 种输入与补齐布局和 4 组真实跨卡采样。覆盖 BF16、FP32、分片尾块、并列最大值和 MTP3 接受长度。各 rank 都应有 `B4_STEP_OK`。检查异常时保留报错，停止验收。
+2. 在验证服务上发一小批温度 0、关闭思考、无需 logprobs 的正常请求。确认各 rank 打印 `B4_DRAFT_CAPTURE` 且 QSA=48、`B4_STEP_READY`、`B4_INPUT_HIT` 和 `B4_PICK_HIT`，最后两条要有 `verify=True`。前两条只证明安装或捕获。验证模式对命中的纯 Decode 步逐次比较输入、位置、长度、映射及采样结果，用原采样输出继续推理。它会同步和重复计算，仅用于排错。草稿图 QSA 和整网质量需要另做业务对照。
+3. 结束自己的验证服务后，以相同 TP、数据、客户端与独立的输出目录分两次启动下面的命令。每次只启动一个，先测原版，停止该实例后再测候选。`--benchmark` 开启本机测试用缓存重置，正常使用可省去。TP8 将 `tp` 设为 8，切换到分配好的 8 张卡后重新跑检查。
+
+```bash
+# 原 full
+bash tools/qwen4_a2/run.sh full --tp "$tp" --model "$model" --benchmark
+# 停止上一个服务后再启动候选
+bash tools/qwen4_a2/run.sh full --tp "$tp" --model "$model" --benchmark --b4-v2
+```
+
+候选使用 MRV2 两个物理槽、单个未完成目标批次、三档 Prefill 图及 21 档 Decode 图。队列适配只针对指定版本的 EngineCore，核对实现摘要，保持原队列对象。待上游可以独立配置物理槽和提交上限后移除该限制。模型图预热期间在 MTP 后两步捕获 AscendC QSA，目标模型继续用已有 wide QSA 和打包扩展。主模型每请求四行的纯 Decode 使用 AscendC 准备输入。标准未填充词表按 62,080 或 31,040 列切分，各卡分块取最大值，只汇总分片候选后验证连续草稿前缀。要求有限 logits、单副本、无 LoRA、原始 248320 词表。非贪心、结构化、惩罚处理、logprobs 等不适合的采样保留原路径。Prefill、混批和非常规验证长度保留原输入与采样路径。
+
+此版不迁移 TP2 专属的 W2 布局、图内词表尾部、融合状态提交、GDN 分页与混批归一化，也没有 B4 实测吞吐承诺。若设备、核心版本或检查不兼容，去掉 `--b4-v2` 与 `--verify-step` 即可回到原 full。请同时比较生成 token/s、合格请求/s、输出长度、PC、MTP 和时延。
+
 ## 已有 B4 TP4 或 TP8 环境
 
 在已配对 vLLM 核心和 A2 插件的目录里更新。先结束自己占用该目录和设备的旧测试，在相同开发镜像内加载 CANN 9.3.0.P253。每个实例只使用已分配的空闲设备。用 `ASCEND_RT_VISIBLE_DEVICES` 在容器内选择对应的 4 或 8 个运行时设备。

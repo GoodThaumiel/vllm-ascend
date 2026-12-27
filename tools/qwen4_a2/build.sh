@@ -9,11 +9,20 @@ pkg=$out/site/vllm_ascend
 cann=${ASCEND_HOME_PATH:?Source the paired CANN 9.3.0.P253 environment first}
 mode=${1:-all}
 case "$mode" in
-    plugin|textgr|textgr-mid|full|a3-full|all) ;;
-    *) echo "usage: bash tools/qwen4_a2/build.sh [plugin|textgr|textgr-mid|full|a3-full|all]" >&2; exit 2 ;;
+    plugin|textgr|textgr-mid|full|b4-v2|a3-full|all) ;;
+    *) echo "usage: bash tools/qwen4_a2/build.sh [plugin|textgr|textgr-mid|full|b4-v2|a3-full|all]" >&2; exit 2 ;;
 esac
 unset Q4_A3_LAYOUT
 export SOC_VERSION=ascend910b4 COMPILE_CUSTOM_KERNELS=1
+if [[ $mode == b4-v2 ]]; then
+    [[ -e $pkg/_build_info.py ]] || { echo 'Build the A2 full bundle first' >&2; exit 1; }
+    python3 "$tool/refresh.py"
+    [[ -f "$pkg/models/qwen4_exp/_textgr/M64.so" && -f build/qsa_pack/current/bridge.so && -f build/qsa_decode/current/bridge.so ]] || {
+        echo 'Run bash tools/qwen4_a2/build.sh full before building b4-v2' >&2
+        exit 1
+    }
+    exec bash "$tool/b4_step/build.sh"
+fi
 if [[ $mode == a3-full ]]; then
     export Q4_A3_LAYOUT=1 SOC_VERSION=ascend910_9362
     out=$root/build/q4a3

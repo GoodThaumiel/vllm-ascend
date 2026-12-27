@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch_npu
 
 
-def _rank(rank, init_method, tp):
+def _rank(rank, init_method, tp, b4_v2=False):
     torch.npu.set_device(rank)
     dist.init_process_group("hccl", init_method=init_method, rank=rank, world_size=tp, timeout=timedelta(seconds=120))
     try:
@@ -20,6 +20,10 @@ def _rank(rank, init_method, tp):
         torch.npu.synchronize()
         torch.testing.assert_close(x.cpu(), torch.full_like(x.cpu(), tp * (tp + 1) // 2), rtol=0, atol=0)
         print(f"HCCL rank {rank} BF16 OK", flush=True)
+        if b4_v2:
+            from b4_probe import validate
+
+            validate(rank, tp)
     finally:
         dist.destroy_process_group()
 
@@ -125,9 +129,9 @@ def _gmm(tp):
         print("GMM NZ OK", rows, flush=True)
 
 
-def check(kernels, tp):
+def check(kernels, tp, b4_v2=False):
     with tempfile.TemporaryDirectory() as folder:
-        torch.multiprocessing.spawn(_rank, args=((Path(folder) / "store").as_uri(), tp), nprocs=tp)
+        torch.multiprocessing.spawn(_rank, args=((Path(folder) / "store").as_uri(), tp, b4_v2), nprocs=tp)
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = True
     torch.manual_seed(1223)

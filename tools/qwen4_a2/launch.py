@@ -25,7 +25,19 @@ def options(args):
     return wide, window, decode, metadata, pack
 
 
+def validate_b4(args):
+    if getattr(args, "verify_step", False) and (not getattr(args, "b4_v2", False) or args.mode != "full"):
+        raise ValueError("--verify-step requires full --b4-v2")
+    if not getattr(args, "b4_v2", False):
+        return
+    if args.tp not in (4, 8) or args.mode not in ("check", "full"):
+        raise ValueError("--b4-v2 requires check or full with B4 TP4/8")
+    if any(getattr(args, k, False) for k in ("stock_graph", "legacy_full", "no_qsa_pack", "qsa_decode")):
+        raise ValueError("--b4-v2 requires integrated full graphs and wide QSA packing")
+
+
 def command(args):
+    validate_b4(args)
     wide, window, decode, wide_kernel, pack = options(args)
     if args.tp == 2 and (not bundled(args) or not wide_kernel or not pack):
         raise ValueError("A3 TP2 requires the integrated full worker")
@@ -92,6 +104,20 @@ def command(args):
         else:
             worker = "WideQsaWorker" if wide_kernel else "QsaWorker"
         cmd.extend(["--worker-cls", "hybrid_tp2.HybridWorker" if args.tp == 2 else "qsa_serve." + worker])
+    if getattr(args, "b4_v2", False):
+        from b4_contract import DECODE, PREFILL
+
+        cmd[cmd.index("--no-async-scheduling")] = "--async-scheduling"
+        cmd[cmd.index("--scheduler-cls") + 1] = "b4_window.B4Window"
+        cmd[cmd.index("--worker-cls") + 1] = (
+            "b4_runtime.B4VerifyWorker" if getattr(args, "verify_step", False) else "b4_runtime.B4Worker"
+        )
+        cmd[cmd.index("--compilation-config") + 1] = json.dumps(
+            {
+                "prefill_cudagraph_capture_token_sizes": PREFILL,
+                "decode_cudagraph_capture_request_sizes": DECODE,
+            }
+        )
     return cmd
 
 
@@ -143,8 +169,16 @@ def main():
     group.add_argument("--qsa-wide", action="store_true", help="Enable QSA for variable-width batches up to 16K rows")
     group.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
     parser.add_argument("--benchmark", action="store_true", help="Enable cache reset only for the isolated test server")
+    parser.add_argument("--b4-v2", action="store_true", help="Enable B4 TP4/8 async scheduling and fused MTP3 steps")
+    parser.add_argument(
+        "--verify-step", action="store_true", help="Compare each accelerated B4 step to MRV2 before use"
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    try:
+        validate_b4(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.tp == 2:
         os.environ["Q4_A3_LAYOUT"] = "1"
     else:
@@ -162,7 +196,13 @@ def main():
         check_install(args.tp)
         from probe import check
 
-        check(args.kernel, args.tp)
+        if args.b4_v2:
+            from b4_contract import library
+
+            library()
+            check(args.kernel, args.tp, b4_v2=True)
+        else:
+            check(args.kernel, args.tp)
         return
     if args.model is None:
         parser.error("--model is required")
@@ -173,6 +213,10 @@ def main():
     if not args.model.is_absolute() or not (args.model / "config.json").is_file():
         parser.error("Provide an absolute local model path with config.json")
     check_install(args.tp)
+    if args.b4_v2:
+        from b4_contract import library
+
+        library()
     if bundled(args):
         from refresh import verify
 
