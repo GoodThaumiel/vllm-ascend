@@ -29,6 +29,8 @@ bash tools/qwen4_a2/run.sh full --tp "$tp" --model "$model" --benchmark --b4-v2
 
 此版不迁移 TP2 专属的 W2 布局、图内词表尾部、融合状态提交、GDN 分页与混批归一化，也没有 B4 实测吞吐承诺。若设备、核心版本或检查不兼容，去掉 `--b4-v2` 与 `--verify-step` 即可回到原 full。请同时比较生成 token/s、合格请求/s、输出长度、PC、MTP 和时延。
 
+已有 B4 V2 的 TP4 或 TP8 编译环境，可直接运行 [Query Rewrite 排队消融](queue_study/README.md)，拆分主动等待、首次调度和接纳开销。
+
 ## 已有 B4 TP4 或 TP8 环境
 
 在已配对 vLLM 核心和 A2 插件的目录里更新。先结束自己占用该目录和设备的旧测试，在相同开发镜像内加载 CANN 9.3.0.P253。每个实例只使用已分配的空闲设备。用 `ASCEND_RT_VISIBLE_DEVICES` 在容器内选择对应的 4 或 8 个运行时设备。
