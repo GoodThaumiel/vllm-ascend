@@ -23,6 +23,9 @@ PLANS = {
     "T": "AT",
     "all": "ABZ",
     "F": "AF",
+    "P": "AP",
+    "R": "AR",
+    "factor": "APFR",
     "split": "ASTBZ",
     "study": "ASTBZF",
 }
@@ -117,10 +120,10 @@ def plan(variant, levels):
             yield arm, c
 
 
-def compare(old, new):
+def compare(old, new, *, reference="A"):
     a, x = old
     b, y = new
-    if a["arm"] != "A" or a["concurrency"] != b["concurrency"] or len(x) != len(y):
+    if a["arm"] != reference or a["tp"] != b["tp"] or a["concurrency"] != b["concurrency"] or len(x) != len(y):
         raise RuntimeError("Invalid reference wave")
 
     def valid(r):
@@ -196,6 +199,24 @@ def write_pairs(root, results, variant, levels):
         output.writeheader()
         output.writerows(pairs)
     print("Results", root / "summary.csv", root / "pairs.csv", flush=True)
+    if variant == "factor":
+        # The same-output subset differs by contrast. Re-pair the requests
+        # directly instead of subtracting two independently filtered means.
+        order = PLANS[variant]
+        size = len(order)
+        contrasts = []
+        for start in range(0, len(results), 2 * size):
+            waves = results[start : start + 2 * size]
+            for side, group in (("forward", waves[:size]), ("reverse", waves[size:][::-1])):
+                arms = dict(zip(order, group))
+                for left, right in (("A", "P"), ("R", "F"), ("A", "R"), ("P", "F"), ("A", "F")):
+                    row = compare(arms[left], arms[right], reference=left)
+                    contrasts.append(dict(side=side, reference=left, **row))
+        with (root / "factors.csv").open("x", newline="") as f:
+            output = csv.DictWriter(f, fieldnames=list(contrasts[0]))
+            output.writeheader()
+            output.writerows(contrasts)
+        print("Conditional effects", root / "factors.csv", flush=True)
 
 
 def run(args):

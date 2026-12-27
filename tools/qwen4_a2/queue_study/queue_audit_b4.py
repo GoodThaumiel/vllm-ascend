@@ -62,7 +62,7 @@ class MeasuredWindow(B4Window):
             if not policy.exists():
                 return ok
             seq, arm = policy.read_text().split()
-            if arm not in ("A", "B", "Z", "S", "T", "F") or int(seq) != self.seq + 1:
+            if arm not in ("A", "B", "Z", "S", "T", "F", "P", "R") or int(seq) != self.seq + 1:
                 raise RuntimeError("Expected one isolated client and sequential resets")
             self.export()
             self.begin(int(seq), arm)
@@ -81,7 +81,7 @@ class MeasuredWindow(B4Window):
         return result
 
     def _window(self, running, waiting, previous):
-        # Keep PromptWindow's bookkeeping and original cap. F can hold an
+        # Keep PromptWindow's bookkeeping and original cap. R and F can hold an
         # additional step when the parent would have admitted the whole queue.
         limit = super()._window(running, waiting, previous)
         return min(limit, running) if self._extra_hold else limit
@@ -96,12 +96,19 @@ class MeasuredWindow(B4Window):
             or any(r.is_prefill_chunk for r in self.running)
         ):
             return False, False
+        self.steps["fill_checks"] += 1
+        by_age = False
+        if self.arm in ("P", "F"):
+            dt = median(self._recent) if self._recent else DEFAULT_DECODE_SECONDS
+            by_age = age + dt > FILL_LIMIT_SECONDS
+        if self.arm == "P":
+            # Do not pay for any prefix probes in the time-only arm.
+            self.steps["fill_expired"] += int(by_age)
+            return by_age, False
         rows = running * ROWS_PER_DECODE + sum(
             max(1, r.num_prompt_tokens - self.kv_cache_manager.get_num_cached_tokens(r)) for r in self.waiting
         )
-        self.steps["fill_checks"] += 1
-        dt = median(self._recent) if self._recent else DEFAULT_DECODE_SECONDS
-        if age + dt > FILL_LIMIT_SECONDS or (NEAR_FULL_ROWS <= rows <= MEDIUM_GRAPH_ROWS and self._deferred_steps):
+        if by_age or (NEAR_FULL_ROWS <= rows <= MEDIUM_GRAPH_ROWS and self._deferred_steps):
             self.steps["fill_expired"] += 1
             return True, False
         original = max(2, round(load * 0.47))
@@ -127,7 +134,7 @@ class MeasuredWindow(B4Window):
             or (self.arm in ("B", "S") and self._deferred_steps >= STEP_LIMIT)
             or (self.arm in ("B", "T") and age >= AGE_LIMIT_SECONDS)
         )
-        if self.arm == "F":
+        if self.arm in ("P", "R", "F"):
             expired, self._extra_hold = self._fill(now, running, waiting, age)
         if expired:
             self._deferred_steps = PARENT_LIMIT

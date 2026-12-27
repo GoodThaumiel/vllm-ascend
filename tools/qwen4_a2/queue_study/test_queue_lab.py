@@ -81,7 +81,12 @@ def check(cls, arm, running, waiting, steps, aged=False, suffix=2000, extra=0):
         s._first_defer = None
         s._deferred_steps = 0
         s._state_groups = []
-        s.kv_cache_manager = N(get_num_cached_tokens=lambda r: r.num_prompt_tokens - suffix)
+
+        def cached(r):
+            assert arm != "P", "Time-only control must not probe the cache"
+            return r.num_prompt_tokens - suffix
+
+        s.kv_cache_manager = N(get_num_cached_tokens=cached)
         s.kv_holding_waiting = s.async_kv_waiting = []
         s.num_waiting_for_streaming_input = 0
 
@@ -162,6 +167,22 @@ def check_report():
             assert row["delta_tpot_ms"] is None
             assert row["same"] == 2 - (row["arm"] == "Z")
             assert row["lost"] == (row["arm"] == "Z") and row["queue_ok"] == (row["arm"] != "Z")
+        if variant == "factor":
+            assert "".join(r["arm"] for r, _ in results) == "APFRRFPA"
+            with TemporaryDirectory() as folder:
+                results[1][1][0].update(digest="alt", valid=False)
+                results[2][1][0].update(digest="alt", valid=False)
+                queue_lab.write_pairs(Path(folder), results, variant, [5])
+                with (Path(folder) / "factors.csv").open() as stream:
+                    factors = list(csv.DictReader(stream))
+                assert len(factors) == 10
+                assert [r["reference"] + r["arm"] for r in factors] == ["AP", "RF", "AR", "PF", "AF"] * 2
+                assert [int(r["delta_e2e_ms"]) for r in factors] == [1, -1, 3, 1, 2, -1, 1, -3, -1, -2]
+                assert [int(r["same"]) for r in factors] == [1, 1, 2, 2, 1] + [2] * 5
+                assert [int(r["lost"]) for r in factors] == [1, 1, 0, 0, 1] + [0] * 5
+                assert all(r["queue_ok"] == "True" for r in factors)
+    variant = "study"
+    results = [wave(i, a) for i, (a, c) in enumerate(list(queue_lab.plan(variant, [5]))[1:], 1)]
     with TemporaryDirectory() as folder:
         queue_lab.write_pairs(Path(folder), results, variant, [5])
         with (Path(folder) / "pairs.csv").open() as stream:
@@ -221,4 +242,11 @@ if __name__ == "__main__":
     check(cls, "F", 3, 2, 6, suffix=1000, extra=6)
     check(cls, "F", 10, 1, 6, True)
     check(cls, "F", 4, 4, 0)
-    print("PASS 34 schedule cases, queue accounting, paired reports and TP4/8 launch plans")
+    for arm in ("P", "R"):
+        check(cls, arm, 0, 1, 0)
+        check(cls, arm, 7, 1, 6)
+        check(cls, arm, 7, 1, 0 if arm == "P" else 6, True)
+        check(cls, arm, 7, 1, 1 if arm == "R" else 6, suffix=700)
+        check(cls, arm, 3, 2, 6 if arm == "R" else 0, suffix=180, extra=6 if arm == "R" else 0)
+        check(cls, arm, 10, 1, 6, True)
+    print("PASS 46 schedule cases, queue accounting, paired reports, factor contrasts and TP4/8 launch plans")
