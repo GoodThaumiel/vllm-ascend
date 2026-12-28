@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.whl
+/dist/
+/build/
+/native/
+*.so
+*.so.*
+*.a
+*.o
+*.run
+*.bin
+build*/

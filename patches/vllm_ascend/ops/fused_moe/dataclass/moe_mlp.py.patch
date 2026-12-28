@@ -1,0 +1,20 @@
+diff --git a/vllm_ascend/ops/fused_moe/dataclass/moe_mlp.py b/vllm_ascend/ops/fused_moe/dataclass/moe_mlp.py
+index 8e6a804b6..a9f5f3a4c 100644
+--- a/vllm_ascend/ops/fused_moe/dataclass/moe_mlp.py
++++ b/vllm_ascend/ops/fused_moe/dataclass/moe_mlp.py
+@@ -59,6 +59,7 @@ class MoEMlpComputeInput:
+     topk_ids: torch.Tensor | None = None
+     # Optional per-layer MoE LoRA state, propagated from MoEFusedExpertsInput.
+     lora_context: Any = None
++    gmm1_source_rows: torch.Tensor | None = None
+ 
+ 
+ def build_mlp_compute_input(
+@@ -88,6 +89,7 @@ def build_mlp_compute_input(
+         group_list=token_dispatch_output.group_list,
+         group_list_type=token_dispatch_output.group_list_type,
+         dynamic_scale=token_dispatch_output.dynamic_scale,
++        gmm1_source_rows=token_dispatch_output.gmm1_source_rows,
+         topk_scales=token_dispatch_output.topk_scales,
+         weights=fused_experts_input.weights,
+         quant=fused_experts_input.quant,

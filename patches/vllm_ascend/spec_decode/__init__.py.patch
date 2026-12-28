@@ -1,0 +1,23 @@
+diff --git a/vllm_ascend/spec_decode/__init__.py b/vllm_ascend/spec_decode/__init__.py
+index 448bff43d..bdc8107a9 100644
+--- a/vllm_ascend/spec_decode/__init__.py
++++ b/vllm_ascend/spec_decode/__init__.py
+@@ -18,6 +18,7 @@
+ #
+ 
+ 
++from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.spec_decode.dflash2_proposer import AscendDflash2Proposer, is_dflash2_draft
+ from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
+ from vllm_ascend.spec_decode.draft_proposer import AscendDraftModelProposer
+@@ -59,6 +60,10 @@ def get_spec_decode_method(method, vllm_config, device, runner):
+             return AscendMultiKVCacheGroupMTPProposer(vllm_config, device, runner)
+         return AscendEagleProposer(vllm_config, device, runner)
+     elif method == "dflash":
++        if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
++            from vllm_ascend._310p.spec_decode.dflash_proposer_310 import AscendDFlashProposer310
++
++            return AscendDFlashProposer310(vllm_config, device, runner)
+         if is_dflash2_draft(vllm_config.speculative_config):
+             return AscendDflash2Proposer(vllm_config, device, runner)
+         return AscendDflashProposer(vllm_config, device, runner)
