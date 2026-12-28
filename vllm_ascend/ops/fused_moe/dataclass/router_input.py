@@ -37,3 +37,5 @@ class MoeRouterInput:
     apply_router_weight_on_input: bool
     log2phy: torch.Tensor | None = None
     pertoken_scale: torch.Tensor | None = None
+    # 310P full-expert W8A8 prefill passes INT8 activations and row scales to GMM1.
+    prequantize_gmm1: bool = False

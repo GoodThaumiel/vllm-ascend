@@ -392,6 +392,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
             )
 
+    use_replayssm_sd = False
+
     def _init_reorder_batch_threshold(
         self,
         reorder_batch_threshold: int | None = 1,
@@ -445,6 +447,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self.num_accepted_tokens[:graph_batch_size].zero_()
         if self.spec_actual_seq_lengths is not None:
             self.spec_actual_seq_lengths[: graph_batch_size + 1].zero_()
+        if self.use_replayssm_sd:
+            self.sd_slots[:graph_batch_size].zero_()
+            self.sd_ring_slots[:graph_batch_size].zero_()
+            self.sd_positions[:graph_batch_size].zero_()
+            self.sd_bases[:graph_batch_size].zero_()
+            self.sd_flush[:graph_batch_size].zero_()
+            self.sd_lengths[:graph_batch_size].zero_()
 
     def _attach_non_spec_prefill_metadata(
         self,
@@ -564,6 +573,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     # Common GDN/KDA kernels consume prebuilt chunks and recurrent lengths.
     # 310P consumes top-level fields and only shares the spec conv wrapper.
     _USE_COMMON_KERNEL_METADATA = True
+
+    def _attach_mixed_prefill_host_offsets(
+        self, attn_metadata: GDNAttentionMetadata, non_spec_offsets: torch.Tensor | None
+    ) -> None:
+        """Allow the backend to consume the untrimmed CPU offsets from this build."""
 
     def _can_pad_spec_decode(self, graph_request_count: int, num_spec_decode_tokens: int) -> bool:
         return (
@@ -699,7 +713,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 num_accepted_tokens = num_accepted_tokens[:num_actual_reqs]
             if num_decode_draft_tokens_cpu is not None:
                 num_decode_draft_tokens_cpu = num_decode_draft_tokens_cpu[:num_actual_reqs]
-        m = _treat_single_token_prefills_with_state_as_decodes(m)
+        if self._USE_COMMON_KERNEL_METADATA or not self.use_replayssm_sd:
+            m = _treat_single_token_prefills_with_state_as_decodes(m)
 
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
@@ -708,6 +723,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             m.seq_lens,
             self.kv_cache_spec,
             self.vllm_config.cache_config.mamba_cache_mode,
+        )
+        spec_block_table = (
+            block_table_tensor[:, :1].expand(-1, self.num_spec + 1)
+            if self.use_replayssm_sd
+            else block_table_tensor[:, : self.num_spec + 1]
         )
 
         spec_sequence_masks_cpu: torch.Tensor | None = None
@@ -721,7 +741,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
             runtime_draft_tokens = num_decode_draft_tokens_cpu[num_decode_draft_tokens_cpu >= 0]
-            if runtime_draft_tokens.sum().item() > 0:
+            if self.use_replayssm_sd:
+                if m.is_prefilling is None:
+                    raise ValueError("ReplaySSM SD requires is_prefilling metadata")
+                query_lens_cpu = torch.diff(query_start_loc_cpu)
+                torch.logical_and(
+                    ~m.is_prefilling[:num_reqs],
+                    query_lens_cpu[:num_reqs] > 0,
+                    out=spec_sequence_masks_cpu,
+                )
+                if bool((query_lens_cpu[:num_reqs][spec_sequence_masks_cpu] > self.num_spec + 1).any()):
+                    raise ValueError(f"ReplaySSM SD decode window exceeds MTP{self.num_spec} width")
+            elif runtime_draft_tokens.sum().item() > 0:
                 torch.ge(
                     num_decode_draft_tokens_cpu,
                     0,
@@ -796,7 +827,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     device=query_start_loc.device,
                 )
                 spec_state_indices_tensor = torch.index_select(
-                    block_table_tensor[:, : self.num_spec + 1],
+                    spec_block_table,
                     0,
                     spec_sequence_indices,
                 )
@@ -816,7 +847,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = torch.index_select(
-                    block_table_tensor[:, : self.num_spec + 1],
+                    spec_block_table,
                     0,
                     spec_sequence_indices,
                 )
@@ -951,6 +982,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_token_indx=non_spec_token_indx,
             num_accepted_tokens=num_accepted_tokens,
         )
+        if num_prefills > 0 and num_spec_decodes > 0:
+            self._attach_mixed_prefill_host_offsets(attn_metadata, non_spec_query_start_loc_cpu)
         if (
             self.use_full_cuda_graph
             and num_prefills == 0
@@ -972,6 +1005,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         self._attach_spec_decode_metadata(attn_metadata)
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
+        if self.use_replayssm_sd:
+            self._attach_replayssm_sd_metadata(m, attn_metadata, spec_sequence_masks_cpu, spec_sequence_indices)
         return attn_metadata
 
     def _build_prefill_has_initial_state(

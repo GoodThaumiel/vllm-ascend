@@ -65,6 +65,20 @@ def merge_mrope_cos_sin_for_apply(
     )
 
 
+def _mrope_output_views(
+    cache: torch.Tensor, num_tokens: int, capacity_tokens: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    global _mrope_cos_slice
+    global _mrope_sin_slice
+
+    # Keep the addresses captured by the model graph stable across forwards.
+    if _mrope_cos_slice is None or _mrope_sin_slice is None:
+        shape = (1, max(capacity_tokens, num_tokens), 1, cache.shape[-1])
+        _mrope_cos_slice = torch.empty(shape, dtype=cache.dtype, device=cache.device)
+        _mrope_sin_slice = torch.empty_like(_mrope_cos_slice)
+    return _mrope_cos_slice[:, :num_tokens], _mrope_sin_slice[:, :num_tokens]
+
+
 def set_mrope_apply_rotary_slices(
     cos_sin_cache: torch.Tensor,
     positions: torch.Tensor,
@@ -72,12 +86,31 @@ def set_mrope_apply_rotary_slices(
     mrope_section: list[int] | None = None,
     mrope_interleaved: bool = False,
     capacity_tokens: int = 0,
-) -> None:
+    shared_positions: bool = False,
+) -> bool:
     """Build cos/sin views for `npu_apply_rotary_pos_emb` from positions; must run once per forward before layers."""
-    global _mrope_cos_slice
-    global _mrope_sin_slice
-
     assert positions.ndim in (1, 2), "M-RoPE positions must be [num_tokens] or [3, num_tokens]."
+    num_tokens = positions.shape[-1]
+    if (
+        shared_positions
+        and positions.ndim == 2
+        and positions.shape[0] == 3
+        and num_tokens > 0
+        and num_tokens % 8 == 0
+        and positions.stride(-1) == 1
+        and positions.storage_offset() % 4 == 0
+        and cos_sin_cache.device.type == "npu"
+        and cos_sin_cache.dtype == torch.float16
+        and cos_sin_cache.shape[-1] == 64
+        and cos_sin_cache.is_contiguous()
+        and hasattr(torch.ops.dflash_310p, "text_mrope_")
+    ):
+        # Completion positions have the same coordinate in every axis.
+        # Both forms of the interleaved merge reduce to a single cache row.
+        cos_out, sin_out = _mrope_output_views(cos_sin_cache, num_tokens, capacity_tokens)
+        torch.ops.dflash_310p.text_mrope_(cos_sin_cache, positions[0], cos_out, sin_out, 7)
+        return True
+
     cos_sin = cos_sin_cache[positions]
     cos, sin = cos_sin.chunk(2, dim=-1)
     if positions.ndim == 2:
@@ -94,28 +127,13 @@ def set_mrope_apply_rotary_slices(
     # MRoPE merge above gives half-dim cos/sin, so expand to full dim here.
     cos = torch.cat((cos, cos), dim=-1)
     sin = torch.cat((sin, sin), dim=-1)
-    num_tokens = positions.shape[-1]
     cos_view = cos.contiguous().view(1, num_tokens, 1, -1)
     sin_view = sin.contiguous().view(1, num_tokens, 1, -1)
 
-    # Keep stable storage across forwards for graph replay.
-    if _mrope_cos_slice is None or _mrope_sin_slice is None:
-        capacity = capacity_tokens if capacity_tokens is not None else num_tokens
-        if capacity < num_tokens:
-            capacity = num_tokens
-        _mrope_cos_slice = torch.empty(
-            (1, capacity, 1, cos_view.shape[-1]),
-            dtype=cos_view.dtype,
-            device=cos_view.device,
-        )
-        _mrope_sin_slice = torch.empty(
-            (1, capacity, 1, sin_view.shape[-1]),
-            dtype=sin_view.dtype,
-            device=sin_view.device,
-        )
-
-    _mrope_cos_slice[:, :num_tokens].copy_(cos_view)
-    _mrope_sin_slice[:, :num_tokens].copy_(sin_view)
+    cos_out, sin_out = _mrope_output_views(cos_sin_cache, num_tokens, capacity_tokens)
+    cos_out.copy_(cos_view)
+    sin_out.copy_(sin_view)
+    return False
 
 
 def _rope_forward_oot(
@@ -236,19 +254,22 @@ class AscendMRotaryEmbedding310(MRotaryEmbedding):
         return query, key
 
 
-def prepare_mrope_cos_sin_slices_from_runner(runner: Any, positions: torch.Tensor) -> None:
+def prepare_mrope_cos_sin_slices_from_runner(
+    runner: Any, positions: torch.Tensor, *, shared_positions: bool = False
+) -> bool:
     """Resolve MRoPE embedding from the runner and populate `_mrope_cos_slice` / `_mrope_sin_slice`."""
     emb = getattr(runner, "_mrope_embedding", None)
     if emb is None:
         emb = next(module for module in runner.model.modules() if isinstance(module, AscendMRotaryEmbedding310))
         runner._mrope_embedding = emb
     assert isinstance(emb, AscendMRotaryEmbedding310)
-    set_mrope_apply_rotary_slices(
+    return set_mrope_apply_rotary_slices(
         emb.cos_sin_cache,
         positions,
         mrope_section=emb.mrope_section,
         mrope_interleaved=emb.mrope_interleaved,
         capacity_tokens=runner.max_num_tokens,
+        shared_positions=shared_positions,
     )
 
 

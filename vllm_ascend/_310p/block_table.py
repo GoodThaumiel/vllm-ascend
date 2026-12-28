@@ -12,6 +12,26 @@ from vllm_ascend.worker.block_table import MultiGroupBlockTable as AscendMultiGr
 
 
 class BlockTable(AscendBlockTable):
+    _resident_rows: np.ndarray | None = None
+
+    def commit_block_table(self, num_reqs: int) -> None:
+        self._resident_rows = None
+        super().commit_block_table(num_reqs)
+
+    def commit_resident_rows(self, num_reqs: int) -> bool:
+        """Upload only when the live table differs from its last resident upload."""
+        rows = self.block_table.np[:num_reqs]
+        if self._resident_rows is not None and np.array_equal(rows, self._resident_rows):
+            return False
+        super().commit_block_table(num_reqs)
+        # The scheduler and graph dummy paths can mutate the host table in place.
+        self._resident_rows = rows.copy()
+        return True
+
+    def clear(self) -> None:
+        self._resident_rows = None
+        super().clear()
+
     def compute_slot_mapping(self, *args: Any) -> None:
         req_indices, positions = self._normalize_slot_mapping_inputs(*args)
         self._compute_slot_mapping_numpy(req_indices, positions)
@@ -153,6 +173,9 @@ class MultiGroupBlockTable(AscendMultiGroupBlockTable):
                     block_sizes, kernel_sizes, max_num_blocks
                 )
             ]
+
+    def commit_resident_rows(self, num_reqs: int) -> int:
+        return sum(cast(BlockTable, table).commit_resident_rows(num_reqs) for table in self.block_tables)
 
     def compute_slot_mapping(
         self,

@@ -120,6 +120,7 @@ from vllm.v1.worker.utils import (
 )
 
 # yapf: enable
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -182,6 +183,13 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 from vllm_ascend.models.glm5next.cache_views import view_glm5_next_cache
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.ops.fused_moe.force_eplb import build_force_eplb_topk
+from vllm_ascend.ops.replayssm.cache import (
+    ReplaySSMSDRingSlots,
+    prepare_replayssm_decode_base_cpu,
+    replayssm_sd_enabled,
+    replayssm_sd_ring_capacity,
+    replayssm_sd_ring_len,
+)
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.triton.spec_decode.ngram import triton_ngram_spec_decode
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -355,7 +363,7 @@ class ExecuteModelState(NamedTuple):
     sample_tokens(), after execute_model() returns None."""
 
     scheduler_output: "SchedulerOutput"
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     spec_decode_metadata: SpecDecodeMetadata | None
     spec_decode_common_attn_metadata: AscendCommonAttentionMetadata | None
     hidden_states: torch.Tensor
@@ -366,6 +374,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: "ECConnectorOutput | None"
     cudagraph_stats: CUDAGraphStat | None
     batch_desc: BatchDescriptor
+    greedy_target_ids: torch.Tensor | None
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -385,6 +394,18 @@ class NPUModelRunner(GPUModelRunner):
 
         with _torch_cuda_wrapper():
             super().__init__(vllm_config, device)
+        self._replayssm_sd_deferred_state: dict[str, tuple[int, int | torch.Tensor]] = {}
+        self._replayssm_sd_ring_slots = (
+            ReplaySSMSDRingSlots(replayssm_sd_ring_capacity(vllm_config))
+            if replayssm_sd_enabled(vllm_config)
+            else None
+        )
+        self._replayssm_sd_ring_slots_cpu = (
+            torch.zeros(self.max_num_reqs, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY)
+            if self._replayssm_sd_ring_slots is not None
+            else None
+        )
+        self._replayssm_sd_ring_bytes = 0
         self.lookback_token_ids: CpuGpuBuffer | None = None
 
         self.device_metadata_executor: DeviceMetadataExecutor | None = None
@@ -632,6 +653,7 @@ class NPUModelRunner(GPUModelRunner):
             ),
             cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
             reasoning_config = getattr(self.vllm_config, "reasoning_config", None),
+            use_replayssm=self.cache_config.use_replayssm or replayssm_sd_enabled(self.vllm_config),
         )
         self.num_draft_tokens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
         # here we use int32
@@ -961,6 +983,35 @@ class NPUModelRunner(GPUModelRunner):
         # This can be removed after the upstream fix is merged.
         req_data = scheduler_output.scheduled_cached_reqs
 
+        if replayssm_sd_enabled(self.vllm_config):
+            for req_id in scheduler_output.finished_req_ids:
+                self._replayssm_sd_deferred_state.pop(req_id, None)
+            assert self._replayssm_sd_ring_slots is not None
+            self._replayssm_sd_ring_slots.release(scheduler_output.finished_req_ids)
+            self._replayssm_sd_ring_slots.release(scheduler_output.preempted_req_ids or ())
+            scheduled = scheduler_output.num_scheduled_tokens.keys()
+            resumed = req_data.resumed_req_ids
+            self._replayssm_sd_ring_slots.release(resumed)
+            unscheduled = self.input_batch.req_id_to_index.keys() - (scheduled - resumed)
+            unscheduled -= scheduler_output.finished_req_ids
+            preempted = (scheduler_output.preempted_req_ids or set()) | resumed
+            for req_id in preempted:
+                self._replayssm_sd_deferred_state.pop(req_id, None)
+            deferred = unscheduled - preempted
+            if deferred and not self.use_async_scheduling and self.num_accepted_tokens_event is not None:
+                self._wait_num_accepted_tokens()
+            for req_id in deferred:
+                row = self.input_batch.req_id_to_index[req_id]
+                accepted = (
+                    self.num_accepted_tokens.gpu[row].clone()
+                    if self.use_async_scheduling
+                    else int(self.input_batch.num_accepted_tokens_cpu[row])
+                )
+                self._replayssm_sd_deferred_state[req_id] = (
+                    int(self.input_batch.replayssm_decode_base[row]),
+                    accepted,
+                )
+
         if self.use_async_scheduling:
             for i, req_id in enumerate(req_data.req_ids):
                 req_state = self.requests.get(req_id)
@@ -991,8 +1042,17 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_block_copies=[],
             )
         sampling_metadata = super()._update_states(scheduler_output)
+        if self._replayssm_sd_ring_slots is not None:
+            self._replayssm_sd_ring_slots.assign(self.input_batch.req_id_to_index)
         self._track_tmp_encoder_cache_refs(scheduler_output)
         return sampling_metadata
+
+    def _wait_num_accepted_tokens(self) -> None:
+        assert self.num_accepted_tokens_event is not None
+        self.num_accepted_tokens_event.synchronize()
+
+    def _publish_accepted_tokens_from_host(self, sampled_token_ids_cpu: torch.Tensor) -> bool:
+        return False
 
     def _update_states_after_model_execute(
         self, output_token_ids: torch.Tensor, scheduler_output: "SchedulerOutput"
@@ -1036,6 +1096,20 @@ class NPUModelRunner(GPUModelRunner):
     def _get_ascend_mamba_state_copy_funcs(self):
         """Bridge the copy-func tuple-to-mapping contract from vLLM #53896."""
         return self._get_mamba_state_copy_funcs()
+
+    def _restore_replayssm_sd_deferred_state(self) -> None:
+        if self._replayssm_sd_deferred_state:
+            for req_id, (decode_base, accepted) in list(self._replayssm_sd_deferred_state.items()):
+                row = self.input_batch.req_id_to_index.get(req_id)
+                if row is None:
+                    continue
+                self.input_batch.replayssm_decode_base[row] = decode_base
+                if isinstance(accepted, int):
+                    self.input_batch.num_accepted_tokens_cpu[row] = accepted
+                    self.num_accepted_tokens.gpu[row].fill_(accepted)
+                else:
+                    self.num_accepted_tokens.gpu[row].copy_(accepted)
+                del self._replayssm_sd_deferred_state[req_id]
 
     def _sync_num_accepted_tokens(self, num_reqs: int, has_prev_mapping: bool) -> None:
         """Publish accepted counts in current request order after the D2H event."""
@@ -1500,6 +1574,8 @@ class NPUModelRunner(GPUModelRunner):
             self.num_accepted_tokens.np.fill(1)
             self.num_accepted_tokens.gpu.fill_(1)
 
+        self._restore_replayssm_sd_deferred_state()
+
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
         # corrects on GPU using the previous step's
@@ -1906,6 +1982,8 @@ class NPUModelRunner(GPUModelRunner):
         aux_hidden_states: torch.Tensor = None,
         sample_hidden_states: torch.Tensor = None,
         target_model_batch_desc: BatchDescriptor = None,
+        *,
+        draft_context_only: bool = False,
     ) -> list[list[int]] | None:
         self._log_propose_draft_token_ids_entry(spec_decode_metadata, num_scheduled_tokens)
 
@@ -2007,6 +2085,38 @@ class NPUModelRunner(GPUModelRunner):
         elif self.speculative_config.use_eagle() or self.speculative_config.uses_draft_model():
             common_attn_metadata = spec_decode_common_attn_metadata
             sampled_token_ids = valid_sampled_token_ids
+
+            can_propose_device_draft = getattr(self.drafter, "can_propose_device_draft", None)
+            if (
+                not draft_context_only
+                and can_propose_device_draft is not None
+                and can_propose_device_draft(target_model_batch_desc, common_attn_metadata, spec_decode_metadata)
+            ):
+                k = self.num_spec_tokens
+                rows = common_attn_metadata.num_reqs
+                count = rows * (k + 1)
+                if (
+                    not isinstance(sampled_token_ids, torch.Tensor)
+                    or sampled_token_ids.shape != (rows, k + 1)
+                    or self.num_discarded_requests
+                    or spec_decode_metadata is None
+                    or any(n != k for n in spec_decode_metadata.num_draft_tokens)
+                ):
+                    raise RuntimeError("310P DFlash device preparation requires complete, uniformly sampled rows")
+                context_hidden = aux_hidden_states if self.use_aux_hidden_state_outputs else hidden_states
+                return self.drafter._propose(
+                    num_speculative_tokens=k,
+                    target_token_ids=self.input_ids.gpu[:count],
+                    target_positions=self._get_positions(count),
+                    target_hidden_states=context_hidden,
+                    next_token_ids=None,
+                    token_indices_to_sample=None,
+                    common_attn_metadata=common_attn_metadata,
+                    target_model_batch_desc=target_model_batch_desc,
+                    sampling_metadata=sampling_metadata,
+                    scheduler_output=scheduler_output,
+                    sampled_token_ids_gpu=sampled_token_ids,
+                )
 
             if self.vllm_config.speculative_config.disable_padded_drafter_batch:
                 # When padded-batch is disabled, the sampled_token_ids should be
@@ -2110,6 +2220,7 @@ class NPUModelRunner(GPUModelRunner):
                 scheduler_output=scheduler_output,
                 num_scheduled_tokens=num_scheduled_tokens,
                 num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                **({"context_only": True} if draft_context_only else {}),
             )
             if hasattr(self.drafter, "take_last_draft_probs"):
                 draft_probs = self.drafter.take_last_draft_probs()
@@ -2204,6 +2315,9 @@ class NPUModelRunner(GPUModelRunner):
         out = super().take_draft_token_ids()
         if out is None:
             return None
+        validate_drafts = getattr(self.drafter, "validate_draft_token_ids", None)
+        if validate_drafts is not None:
+            validate_drafts(out.draft_token_ids)
         dynamic_spec = getattr(self.drafter, "dynamic_spec", None)
         if dynamic_spec is None:
             return out
@@ -2414,6 +2528,7 @@ class NPUModelRunner(GPUModelRunner):
                 pad_attn = cudagraph_mode == CUDAGraphMode.FULL
 
                 # postprocess_mamba runs later in _update_states_after_model_execute.
+                replayssm_sd_cursor_accepted_cpu = None
                 if self.cache_config.mamba_cache_mode == "align":
                     # preprocess_mamba reads req_state.num_computed_tokens (CPU)
                     # to decide copy operations, so we must apply deferred
@@ -2423,6 +2538,10 @@ class NPUModelRunner(GPUModelRunner):
                         deferred_state_corrections_fn = None
                     mamba_bufs = self._get_mamba_bufs()
                     preprocess_bufs = mamba_bufs.preprocess
+                    if self._replayssm_sd_ring_slots is not None:
+                        replayssm_sd_cursor_accepted_cpu = self.input_batch.num_accepted_tokens_cpu_tensor[
+                            :num_reqs
+                        ].clone()
                     mamba_utils.preprocess_mamba(
                         scheduler_output,
                         self.kv_cache_config,
@@ -2443,7 +2562,7 @@ class NPUModelRunner(GPUModelRunner):
                     )
                     self.num_accepted_tokens.copy_to_gpu(num_reqs)
 
-                    if mamba_bufs.postprocess_align is not None:
+                    if mamba_bufs.postprocess_align is not None and replayssm_sd_cursor_accepted_cpu is None:
                         mamba_utils.stage_postprocess_inputs_to_gpu(
                             mamba_bufs.postprocess_align,
                             scheduler_output,
@@ -2504,6 +2623,7 @@ class NPUModelRunner(GPUModelRunner):
                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     cudagraph_runtime_mode=cudagraph_mode,
                     batch_descriptor=batch_desc,
+                    replayssm_sd_cursor_accepted_cpu=replayssm_sd_cursor_accepted_cpu,
                 )
 
                 self._sanitize_placeholder_input_ids_for_forward(
@@ -2608,6 +2728,7 @@ class NPUModelRunner(GPUModelRunner):
 
         with record_function_or_nullcontext("post process"):
             aux_hidden_states = None
+            greedy_target_ids = None
             if self.use_aux_hidden_state_outputs:
                 hidden_states, aux_hidden_states = hidden_states
             if not self.broadcast_pp_output:
@@ -2631,7 +2752,10 @@ class NPUModelRunner(GPUModelRunner):
                     return output
 
                 sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                greedy_target_ids = self._compute_greedy_target_ids(
+                    sample_hidden_states, scheduler_output, spec_decode_metadata
+                )
+                logits = self.model.compute_logits(sample_hidden_states) if greedy_target_ids is None else None
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -2667,6 +2791,7 @@ class NPUModelRunner(GPUModelRunner):
                 ec_connector_output,
                 cudagraph_stats,
                 batch_desc,
+                greedy_target_ids,
             )
             self.kv_connector_output = kv_connector_output
 
@@ -2795,12 +2920,19 @@ class NPUModelRunner(GPUModelRunner):
             ec_connector_output,
             cudagraph_stats,
             batch_desc,
+            greedy_target_ids,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
 
         # Apply structured output bitmasks if present.
         if grammar_output is not None:
+            if greedy_target_ids is not None:
+                # The mask must run on full logits if a caller provides it
+                # after the scheduling decision to project only winners.
+                greedy_target_ids = None
+                logits = self.model.compute_logits(sample_hidden_states)
+            assert logits is not None
             # here we are different from gpu_model_runner,
             # the apply_grammar_bitmask uses torch.compile to optimize this,ascend does not support it now
             logits_dtype = logits.dtype
@@ -2809,7 +2941,10 @@ class NPUModelRunner(GPUModelRunner):
             logits = logits.to(self.device).to(logits_dtype)
 
         with record_function_or_nullcontext("sample_token"):
-            sampler_output = self._sample(logits, spec_decode_metadata)
+            if greedy_target_ids is None:
+                sampler_output = self._sample(logits, spec_decode_metadata)
+            else:
+                sampler_output = self._sample(logits, spec_decode_metadata, greedy_target_ids=greedy_target_ids)
 
         if self.need_accepted_tokens:
             if self.sampling_done_event is None:
@@ -2824,13 +2959,26 @@ class NPUModelRunner(GPUModelRunner):
             spec_decode_common_attn_metadata
         )
 
-        def propose_draft_token_ids(sampled_token_ids):
-            if not input_fits_in_drafter:
+        def copy_draft_token_ids():
+            trace_dflash = getattr(self, "_trace_dflash", None)
+            if trace_dflash is not None:
+                trace_dflash("draft_copy_enqueued_begin")
+            self._copy_draft_token_ids_to_cpu(scheduler_output)
+            if trace_dflash is not None:
+                trace_dflash("draft_copy_enqueued_end")
+
+        def propose_draft_token_ids(sampled_token_ids, *, defer_copy=False):
+            draft_context_only = (
+                not input_fits_in_drafter
+                and spec_decode_common_attn_metadata is not None
+                and getattr(self.drafter, "store_context_on_skip", False)
+            )
+            if not input_fits_in_drafter and not draft_context_only:
                 self._skip_drafting(
                     scheduler_output,
                     sampled_token_ids if use_padded_batch else None,
                 )
-                return
+                return False
             assert spec_decode_common_attn_metadata is not None
             self._draft_token_ids = self.propose_draft_token_ids(
                 sampled_token_ids,
@@ -2844,12 +2992,24 @@ class NPUModelRunner(GPUModelRunner):
                 aux_hidden_states,
                 sample_hidden_states,
                 batch_desc,
+                draft_context_only=draft_context_only,
             )
-            self._copy_draft_token_ids_to_cpu(scheduler_output)
+            if draft_context_only:
+                # Preserve the no-draft scheduler protocol after storing the
+                # evaluated context for future prefix-cache consumers.
+                self._skip_drafting(scheduler_output)
+                return False
+            if not defer_copy:
+                copy_draft_token_ids()
+            return True
 
         output_spec_token_ids = None
+        trace_dflash = getattr(self, "_trace_dflash", None)
         use_padded_batch = False
-        early_pp_padded_drafter = False
+        early_padded_drafter = False
+        sampled_tokens_host = None
+        sampled_tokens_event = None
+        copy_drafts_after_validation = False
         if self.speculative_config:
             use_padded_batch = (
                 self.speculative_config.use_eagle()
@@ -2857,17 +3017,58 @@ class NPUModelRunner(GPUModelRunner):
                 or self.speculative_config.uses_extract_hidden_states()
                 or self.speculative_config.use_ngram_gpu()
             ) and not self.speculative_config.disable_padded_drafter_batch
-            early_pp_padded_drafter = (
-                use_pp_spec_decode
-                and not self.use_async_scheduling
-                and use_padded_batch
+            can_propose_device_draft = getattr(self.drafter, "can_propose_device_draft", None)
+            early_device_draft = (
+                can_propose_device_draft is not None
+                and input_fits_in_drafter
+                and grammar_output is None
+                and self.num_discarded_requests == 0
+                and self.input_batch.sampling_metadata.all_greedy
+                and sampler_output.logprobs_tensors is None
+                and can_propose_device_draft(batch_desc, spec_decode_common_attn_metadata, spec_decode_metadata)
             )
-            if early_pp_padded_drafter:
+            early_padded_drafter = (
+                (use_pp_spec_decode or early_device_draft) and not self.use_async_scheduling and use_padded_batch
+            )
+            if early_padded_drafter:
+                if early_device_draft:
+                    sampled = sampler_output.sampled_token_ids
+                    sampled_tokens_host = torch.empty(sampled.shape, dtype=sampled.dtype, pin_memory=True)
+                    output_stream = self.draft_token_ids_copy_stream
+                    assert output_stream is not None
+                    output_stream.wait_stream(torch.npu.current_stream())
+                    with torch.npu.stream(output_stream):
+                        sampled_tokens_host.copy_(sampled, non_blocking=True)
+                        sampled_tokens_event = torch.npu.Event()
+                        sampled_tokens_event.record()
                 self._draft_token_ids = None
                 self._draft_token_req_ids = None
+                order_draft_reuse = getattr(self, "_order_dflash_draft_buffer_reuse", None)
+                defer_copy = order_draft_reuse is not None and order_draft_reuse()
                 with record_function_or_nullcontext("draft_token"):
-                    propose_draft_token_ids(sampler_output.sampled_token_ids)
+                    produced = propose_draft_token_ids(sampler_output.sampled_token_ids, defer_copy=defer_copy)
+                    copy_drafts_after_validation = produced and defer_copy
 
+        bookkeeping_output = sampler_output
+        if sampled_tokens_event is not None:
+            if trace_dflash is not None:
+                trace_dflash("sampled_token_host_wait_begin")
+            sampled_tokens_event.synchronize()
+            if trace_dflash is not None:
+                trace_dflash("sampled_token_host_wait_end")
+            assert sampled_tokens_host is not None
+            bookkeeping_output = SamplerOutput(sampled_tokens_host, None)
+
+        finish_draft_validation = getattr(self, "_finish_dflash_draft_validation", None)
+        if finish_draft_validation is not None:
+            # The previous draft copy and the sampled-token copy use the same
+            # stream. Waiting for the latter already fences the former.
+            finish_draft_validation(sampled_copy_ready=sampled_tokens_event is not None)
+        if copy_drafts_after_validation:
+            copy_draft_token_ids()
+
+        if trace_dflash is not None:
+            trace_dflash("sampled_bookkeeping_begin")
         (
             num_nans_in_logits,
             num_nans_device,
@@ -2879,19 +3080,21 @@ class NPUModelRunner(GPUModelRunner):
             invalid_req_indices,
         ) = self._bookkeeping_sync(
             scheduler_output,
-            sampler_output,
+            bookkeeping_output,
             logits,
             hidden_states,
             scheduler_output.total_num_scheduled_tokens,
             spec_decode_metadata,
         )
+        if trace_dflash is not None:
+            trace_dflash("sampled_bookkeeping_end")
 
         with record_function_or_nullcontext("draft_token"):
             if self.speculative_config:
-                if not early_pp_padded_drafter:
+                if not early_padded_drafter:
                     self._draft_token_ids = None
                     self._draft_token_req_ids = None
-                if use_padded_batch and not early_pp_padded_drafter:
+                if use_padded_batch and not early_padded_drafter:
                     # EAGLE speculative decoding can use the GPU sampled tokens
                     # as inputs, and does not need to wait for bookkeeping to finish.
                     propose_draft_token_ids(sampler_output.sampled_token_ids)
@@ -2922,6 +3125,11 @@ class NPUModelRunner(GPUModelRunner):
                         for req_id in req_ids_output_copy
                     ]
 
+        if output_spec_token_ids is None:
+            device_draft_slots = getattr(self, "_device_draft_slots_for_output", None)
+            if device_draft_slots is not None:
+                output_spec_token_ids = device_draft_slots(req_ids_output_copy)
+
         model_runner_output = ModelRunnerOutput(
             req_ids=req_ids_output_copy,
             req_id_to_index=req_id_to_index_output_copy,
@@ -2940,7 +3148,9 @@ class NPUModelRunner(GPUModelRunner):
 
         self._finalize_dump_data()
 
-        if self.need_accepted_tokens:
+        if self.need_accepted_tokens and (
+            sampled_tokens_host is None or not self._publish_accepted_tokens_from_host(sampled_tokens_host)
+        ):
             assert self.sampling_done_event is not None
             with (
                 record_function_or_nullcontext("async_state_update"),
@@ -2950,6 +3160,8 @@ class NPUModelRunner(GPUModelRunner):
                 self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
 
         if not self.use_async_scheduling:
+            if trace_dflash is not None:
+                trace_dflash("sampled_result_ready")
             return model_runner_output
 
         # R3 is served by the V2 runner through vLLM's AuxOutput connector.
@@ -2968,8 +3180,18 @@ class NPUModelRunner(GPUModelRunner):
         )
         return async_output
 
+    def _compute_greedy_target_ids(
+        self,
+        hidden_states: torch.Tensor,
+        scheduler_output: SchedulerOutput,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> torch.Tensor | None:
+        """Let a runner supply argmax IDs when it can skip full logits."""
+        return None
+
     # overwrite _sample for lmhead_tp_enable and need_accepted_tokens
-    def _sample(self, logits, spec_decode_metadata):
+    def _sample(self, logits, spec_decode_metadata, *, greedy_target_ids=None):
+        assert greedy_target_ids is None
         # Sample the next token and get logprobs if needed.
         self.input_batch.update_async_output_token_ids()
         sampling_metadata = self.input_batch.sampling_metadata
@@ -3468,6 +3690,7 @@ class NPUModelRunner(GPUModelRunner):
         cudagraph_runtime_mode: CUDAGraphMode | None = None,
         batch_descriptor: BatchDescriptor | None = None,
         offload_dummy: bool = False,
+        replayssm_sd_cursor_accepted_cpu: torch.Tensor | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
         :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
@@ -3616,6 +3839,25 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_cpu = None
             num_computed_tokens_cpu = None
 
+        replayssm_decode_base_cpu = None
+        replayssm_sd_ring_slots_cpu = None
+        if self.cache_config.use_replayssm or replayssm_sd_enabled(self.vllm_config):
+            replayssm_decode_base_cpu = prepare_replayssm_decode_base_cpu(
+                self.input_batch.replayssm_decode_base_cpu_tensor[:num_reqs_padded],
+                is_dummy_run=offload_dummy,
+            )
+        if self._replayssm_sd_ring_slots is not None:
+            # Request IDs, unlike batch rows or physical KV blocks, remain
+            # stable when vLLM reorders the batch or copies a checkpoint.
+            assert self._replayssm_sd_ring_slots_cpu is not None
+            ring_ids = self._replayssm_sd_ring_slots_cpu[:num_reqs_padded]
+            ring_ids.zero_()
+            if not offload_dummy:
+                for req_id, row in self.input_batch.req_id_to_index.items():
+                    if row < num_reqs_padded:
+                        ring_ids[row] = self._replayssm_sd_ring_slots.slot_for(req_id)
+            replayssm_sd_ring_slots_cpu = ring_ids
+
         req_doc_ranges = None
         if self.is_mm_prefix_lm:
             req_doc_ranges = {}
@@ -3665,6 +3907,9 @@ class NPUModelRunner(GPUModelRunner):
             # proposer checks to distinguish async/non-async behavior.
             _seq_lens_cpu=self.optimistic_seq_lens_cpu[:num_reqs_padded],
             seq_lens_cpu_upper_bound=self.optimistic_seq_lens_cpu[:num_reqs_padded],
+            replayssm_decode_base_cpu=replayssm_decode_base_cpu,
+            replayssm_sd_ring_slots_cpu=replayssm_sd_ring_slots_cpu,
+            replayssm_sd_cursor_accepted_cpu=replayssm_sd_cursor_accepted_cpu,
             # TODO
             seq_lens_cpu=seq_lens_cpu,
             # TODO
@@ -3765,7 +4010,7 @@ class NPUModelRunner(GPUModelRunner):
             if isinstance(builder, GDNAttentionMetadataBuilder) and not is_gdn_noop:
                 assert ubid is None, "UBatching not supported with GDN yet"
                 extra_attn_metadata_args["num_actual_reqs"] = num_reqs
-                if use_spec_decode:
+                if use_spec_decode or replayssm_sd_enabled(self.vllm_config):
                     extra_attn_metadata_args.update(
                         num_accepted_tokens=self.num_accepted_tokens.gpu[:num_reqs_padded],
                         num_decode_draft_tokens_cpu=self.num_decode_draft_tokens.cpu[:num_reqs_padded],
@@ -4580,6 +4825,54 @@ class NPUModelRunner(GPUModelRunner):
 
         self.debugger.step(**kwargs)
 
+    def initialize_replayssm_sd_ring(self) -> int:
+        """Reserve per-request d/k/g storage before KV block profiling.
+
+        The allocation is graph-stable and shared across all calls of each
+        GDN layer. It is intentionally outside the block-indexed Mamba spec.
+        """
+        slots = self._replayssm_sd_ring_slots
+        if slots is None or self._replayssm_sd_ring_bytes:
+            return self._replayssm_sd_ring_bytes
+        ring_len = replayssm_sd_ring_len(
+            self.cache_config.replayssm_buffer_len,
+            self.speculative_config.num_speculative_tokens,
+        )
+        total = 0
+        for module in self.model.modules():
+            if not getattr(module, "use_replayssm_sd", False):
+                continue
+            value_heads = module.num_v_heads // module.tp_size
+            key_heads = module.num_k_heads // module.tp_size
+            shapes = (
+                (slots.capacity + 1, value_heads, ring_len, module.head_v_dim),
+                (slots.capacity + 1, key_heads, ring_len, module.head_k_dim),
+                (slots.capacity + 1, value_heads, ring_len),
+            )
+            for name, shape, dtype in zip(
+                ("_replayssm_sd_d_ring", "_replayssm_sd_k_ring", "_replayssm_sd_g_ring"),
+                shapes,
+                (torch.float16, torch.float16, torch.float32),
+            ):
+                if name not in module._buffers:
+                    module.register_buffer(
+                        name,
+                        torch.empty(shape, dtype=dtype, device=module.A_log.device),
+                        persistent=False,
+                    )
+                tensor = module._buffers[name]
+                total += tensor.numel() * tensor.element_size()
+        if total == 0:
+            raise RuntimeError("ReplaySSM SD enabled, but no GDN layers were found for independent ring allocation")
+        self._replayssm_sd_ring_bytes = total
+        logger.info(
+            "ReplaySSM SD independent request ring: capacity=%d, bytes_per_rank=%d, layers=%d",
+            slots.capacity,
+            total,
+            sum(bool(getattr(m, "use_replayssm_sd", False)) for m in self.model.modules()),
+        )
+        return total
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -4594,6 +4887,7 @@ class NPUModelRunner(GPUModelRunner):
             KV backing allocations.
         """
         kv_cache_config = deepcopy(kv_cache_config)
+        self.initialize_replayssm_sd_ring()
         self.kv_cache_config = kv_cache_config
         self._mamba_bufs = None
         self._mamba_copy_bufs = None
@@ -6181,6 +6475,7 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_groups=kv_cache_config.kv_cache_groups,
                 cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
                 reasoning_config = getattr(self.vllm_config, "reasoning_config", None),
+                use_replayssm=self.cache_config.use_replayssm or replayssm_sd_enabled(self.vllm_config),
             )
 
     def initialize_attn_backend(self, kv_cache_config: KVCacheConfig) -> None:

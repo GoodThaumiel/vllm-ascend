@@ -1,6 +1,7 @@
 import vllm.envs as envs
 from vllm.config.vllm import VllmConfig
 
+from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 
@@ -57,6 +58,17 @@ _original_get_v1_model_runner_unsupported_features = VllmConfig._get_v1_model_ru
 
 def _patched_get_v1_model_runner_unsupported_features(self) -> list[str]:
     unsupported = _original_get_v1_model_runner_unsupported_features(self)
+    spec = self.speculative_config
+    mixed_dflash = "mixed sliding/full dflash drafts"
+    if (
+        mixed_dflash in unsupported
+        and spec is not None
+        and spec.method == "dflash"
+        and 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS
+        and self.parallel_config.tensor_parallel_size == 2
+        and get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY)
+    ):
+        unsupported.remove(mixed_dflash)
     return [feature for feature in unsupported if feature not in _ASCEND_V1_SUPPORTED_FEATURES]
 
 
