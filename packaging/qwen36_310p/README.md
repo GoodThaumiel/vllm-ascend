@@ -2,7 +2,32 @@
 
 目标镜像 `quay.io/ascend/vllm-ascend:v0.30.0-310p`，Linux AArch64、Python 3.12、CANN 9.2.1、torch 2.10.0、torch_npu 2.10.0.post7。使用 vLLM 和 vLLM-Ascend 0.30.0。建议独立容器，不叠加早期 RGDR 插件。
 
-### 直接使用
+### 从 Git 安装（推荐）
+
+在上述镜像的容器内执行。需要 Git 和 Python 的 wheel 包。浅克隆已经包含算子库，不依赖历史提交和旧 wheel。只安装子目录，仓库根目录的 pip install 会触发完整的 vLLM-Ascend 构建。
+
+```bash
+cd /opt
+git clone --depth 1 --single-branch --branch qwen36-310p-delta \
+  https://github.com/GoodThaumiel/vllm-ascend.git qwen36-310p-delta
+python3 -m pip install --no-build-isolation --no-deps --no-cache-dir --force-reinstall \
+  ./qwen36-310p-delta/packaging/qwen36_310p
+
+python3 - <<'PYTHON'
+from importlib import metadata, util
+print("patch", metadata.version("qwen36-310p-patch"))
+for name in ("vllm_ascend", "vllm_ascend._310p.qwen36_defaults", "vllm_ascend.vllm_ascend_C"):
+    path = util.find_spec(name).origin
+    print(name, path)
+    assert ("qwen36_310p_patch_runtime" in path) == (name != "vllm_ascend")
+PYTHON
+```
+
+在克隆目录外启动原来的服务，避免当前工作目录遮蔽镜像里的基础包。更新时在 /opt 执行 `git -C qwen36-310p-delta pull --ff-only`，再执行同一安装命令并重启服务。
+
+若将源码合入自己的 0.30.0 仓库，可用 `git diff c09d3e20b9c45c80b34ae3781440d90904a44023 HEAD -- vllm_ascend` 导出增量。深度为 1 的克隆先在分支仓库执行 `git fetch --depth=1 https://github.com/vllm-project/vllm-ascend.git refs/tags/v0.30.0:refs/tags/v0.30.0` 取得基线。合入后确保 Python 解析到合入后的源码，并给上面的 pip 命令加 `--config-settings=native-only=1` 即可只安装原生扩展和配套算子。新增服务模块时同步更新 `modules.txt`。
+
+### 使用预组装 wheel
 
 在交付目录用下面第一条命令即可。已安装的同名 0.1.0 会升级。重启服务后生效。
 
