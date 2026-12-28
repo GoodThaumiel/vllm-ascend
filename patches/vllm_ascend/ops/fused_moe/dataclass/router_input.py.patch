@@ -1,0 +1,10 @@
+diff --git a/vllm_ascend/ops/fused_moe/dataclass/router_input.py b/vllm_ascend/ops/fused_moe/dataclass/router_input.py
+index 6f3422f8e..8c069df53 100644
+--- a/vllm_ascend/ops/fused_moe/dataclass/router_input.py
++++ b/vllm_ascend/ops/fused_moe/dataclass/router_input.py
+@@ -37,3 +37,5 @@ class MoeRouterInput:
+     apply_router_weight_on_input: bool
+     log2phy: torch.Tensor | None = None
+     pertoken_scale: torch.Tensor | None = None
++    # 310P full-expert W8A8 prefill passes INT8 activations and row scales to GMM1.
++    prequantize_gmm1: bool = False

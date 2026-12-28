@@ -1,0 +1,95 @@
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 4bb9e8a2d..431416ad7 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -23,7 +23,7 @@ import os
+ from statistics import NormalDist
+ from typing import TYPE_CHECKING, Any, ClassVar, Literal
+ 
+-from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
++from pydantic import ConfigDict, StrictBool, TypeAdapter, field_validator, model_validator
+ from pydantic_core import ArgsKwargs
+ from vllm.logger import logger
+ from vllm.utils.math_utils import cdiv
+@@ -421,6 +421,33 @@ class AscendConfig:
+         {
+             "refresh": false,
+             "enable_cpu_binding": true,
++            "replayssm_sd": false,
++            "replayssm_sd_ring_capacity": null,
++            "dflash_device_handoff": false,
++            "dflash_target_handoff": false,
++            "dflash_device_draft_ids": false,
++            "dflash_mixed_device_draft_ids": false,
++            "dflash_inline_draft_slots": false,
++            "dflash_fuse_sampled_prepare": false,
++            "dflash_prepare_target_inputs": false,
++            "dflash_sharded_target_argmax": false,
++            "dflash_probe_screened_topk": false,
++            "dflash_timing_trace": false,
++            "decode_probe_gmm1": false,
++            "decode_probe_gmm2": false,
++            "decode_probe_moe_router": false,
++            "decode_probe_replayssm_cube_history": false,
++            "decode_probe_replayssm_candidate_pairs": false,
++            "prefill_qkvz_nz": false,
++            "prefill_qkvz_pad_row": false,
++            "prefill_output_proj_split": false,
++            "prefill_attn_q_norm": false,
++            "prefill_moe_route_metadata": false,
++            "prefill_moe_exact_small_mixed": false,
++            "prefill_gdn_flat_cat": false,
++            "prefill_wy_raw_input": false,
++            "prefill_gdn_index_ops": false,
++            "prefill_splitfuse_query_split": false,
+             "multistream_dsv4_dsa_overlap": true,
+             "multistream_engram_overlap": true,
+             "enable_prefill_mc2": false,
+@@ -563,13 +590,45 @@ class AscendConfig:
+ 
+     # ---- user-input switches: bool/int/list/str, auto type validation ----
+     enable_cpu_binding: bool = True
++    replayssm_sd: bool = False
++    # None uses max_num_seqs; the request-ring allocator validates the
++    # effective capacity against max_num_seqs before allocating its buffers.
++    replayssm_sd_ring_capacity: int | None = None
++    # The 310P runner reads these switches from the original additional_config.
++    dflash_device_handoff: StrictBool = False
++    dflash_target_handoff: StrictBool = False
++    dflash_device_draft_ids: StrictBool = False
++    dflash_mixed_device_draft_ids: StrictBool = False
++    dflash_inline_draft_slots: StrictBool = False
++    dflash_fuse_sampled_prepare: StrictBool = False
++    dflash_prepare_target_inputs: StrictBool = False
++    dflash_sharded_target_argmax: StrictBool = False
++    dflash_probe_screened_topk: StrictBool = False
++    dflash_timing_trace: StrictBool = False
++    decode_probe_gmm1: StrictBool = False
++    decode_probe_gmm2: StrictBool = False
++    decode_probe_moe_router: StrictBool = False
++    decode_probe_replayssm_cube_history: StrictBool = False
++    decode_probe_replayssm_candidate_pairs: StrictBool = False
++    # Opt-in online activation packing for the 310P3 large-prefill QKVZ projection.
++    prefill_qkvz_nz: bool = False
++    prefill_qkvz_pad_row: bool = False
++    prefill_output_proj_split: StrictBool = False
++    prefill_attn_q_norm: bool = False
++    prefill_moe_route_metadata: bool = False
++    prefill_moe_exact_small_mixed: StrictBool = False
++    prefill_gdn_flat_cat: bool = False
++    prefill_wy_raw_input: StrictBool = False
++    prefill_gdn_index_ops: bool = False
++    prefill_splitfuse_query_split: bool = False
+     multistream_dsv4_dsa_overlap: bool = True
+     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
+     # FULL graphs wait on descriptor-specific external events at consumers.
+     # Default to overlap on A5 only; explicit settings override this policy.
+     multistream_engram_overlap: bool = dataclasses.field(
+-        default_factory=lambda: get_current_hardware_profile().device_adaptor_family
+-        == DeviceAdaptorFamily.FP8_OPTIMIZED
++        default_factory=lambda: (
++            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
++        )
+     )
+     enable_prefill_mc2: bool = False
+     multistream_overlap_shared_expert: bool = False

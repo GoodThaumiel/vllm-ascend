@@ -1,0 +1,34 @@
+{
+  "source_commit": "2bd0efc0cfbc353936e5d6d3c267e3aaabf76734",
+  "cann": "9.2.1",
+  "base_versions": {
+    "vllm": "0.30.0+empty",
+    "vllm-ascend": "0.30.0",
+    "torch": "2.10.0+cpu",
+    "torch-npu": "2.10.0.post7"
+  },
+  "sha256": {
+    "libdflash_310p_torch.so": "6326d00cd8c87aa904ca3451ec35379eab74e61013e26574bf88d2fb2c64347c",
+    "lib/libdflash_310p_kernel.so": "3d05e7ebf8bcb91c15257c4567f1f49c0c46cf6e025c45c592e4a51c5ae01c48",
+    "librgdr_v310_cube_fp16_torch.so": "950be82b7ff6cfecce89caf6acb387d5e243e9e361b618558dcb144b98644fcd",
+    "lib/librgdr_v310_cube_fp16_kernel.so": "385109d478aa14453d20679129e4ec5fce2302126e8ea9460d1766d05fb6a15d",
+    "libreplayssm_310p_compute_wy.so": "86243180e12e1909e8b7029e305a9a4ad4ad08802f987d5faa6f1998d991ed32",
+    "lib/libreplayssm_310p_compute_wy_kernel.so": "1d951de33467b10afcfd1dd67cf70d2f6be2c3cc313023a279eeab38918b0c8f",
+    "libprefill_310p_conv.so": "a4de8cd4b4ecc27322bd4ac3efbd5710ca539d905969963c8e558601bca22625",
+    "lib/libprefill_310p_conv_kernel.so": "4cc266abb005bf52b6a0371cdd2138053f11cb55adbd94d55861432327e3a3df",
+    "libreplayssm_310p_prefill_gmm_torch.so": "a42e12f13f9b33b97c7bf63cc7f2f45731207d07b80eec240f79ce21a80ae269",
+    "lib/libreplayssm_310p_prefill_gmm_kernel.so": "a86810769f0e4ef151fe0a4c56b2cc6abdbe65d8738e18eec07d1a99aecc9284",
+    "libprefill_310p_route_torch.so": "2024948bc3a42cf9078fbbdd15d8c3c135eeacdf573b6ab75e1083b355274b31",
+    "lib/libprefill_310p_route_kernel.so": "176ece219bed4cb70add6e25c734fa53f8d9841c4368044a3a43c5c3ce2bd982",
+    "libprefill_310p_q_norm.so": "bc90e114ad27c3576a906dc8cbc25634c05a8d8cffa58b3fa07da9f795374b5e",
+    "lib/libprefill_310p_q_norm_kernel.so": "65e93e44990eb72b5a4363fa956629b5470206e5b9643a0c58a24f27082001a1",
+    "libprefill_310p_hidden_norm.so": "39fe4f033610033914938c4a347001d4722132036bdcb18062f0aecab637bd81",
+    "lib/libprefill_310p_hidden_norm_kernel.so": "2f4ead6a8af7ae802b93905640561f3889b3587d92edd59e8bf4a385ce0ded67",
+    "libprefill_310p_gated_norm.so": "361125626d70a8d7d20c099eea3b75c0543346e75218f4b780a4b4c1500bc0c1",
+    "lib/libprefill_310p_gated_norm_kernel.so": "0083ea8216e4a9c9fa44b5caaf95adec1afed5025f14c2141f9f28596725d6e9",
+    "libreplayssm_310p_gmm1_exact_torch.so": "77e469d612781f4e44362494d1a766899d24f8d1274a2d7aeaa823d2e093c386",
+    "lib/libreplayssm_310p_gmm1_exact_kernel.so": "49964b18d668c12f1150ddd09c30ca34df81d98e388aabc14be188c9adabfee0",
+    "libreplayssm_sd_310p_torch.so": "8f26e58a8d1c8eb54912bb23926d8970d7fddd4e8c571567c7741cab3258838e",
+    "lib/libreplayssm_sd_310p_kernel.so": "e7325d83d16c544874ad30e85285b1a778f7c6357756a593bb8a215055ba6242"
+  }
+}

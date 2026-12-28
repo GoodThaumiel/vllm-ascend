@@ -1,0 +1,13 @@
+diff --git a/vllm_ascend/ops/fused_moe/dataclass/token_dispatcher.py b/vllm_ascend/ops/fused_moe/dataclass/token_dispatcher.py
+index 4b6f9ed06..6de9cb15d 100644
+--- a/vllm_ascend/ops/fused_moe/dataclass/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/dataclass/token_dispatcher.py
+@@ -82,6 +82,8 @@ class MoETokenDispatchOutput(Generic[TMoECombineMetadata]):
+     combine_metadata: TMoECombineMetadata
+     dynamic_scale: torch.Tensor | None = None
+     topk_scales: torch.Tensor | None = None
++    # A sorted row indexes a unique hidden_states row in indexed 310P GMM1.
++    gmm1_source_rows: torch.Tensor | None = None
+ 
+ 
+ def build_token_dispatch_input(

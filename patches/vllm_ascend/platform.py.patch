@@ -1,0 +1,105 @@
+diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
+index 8868f0f7c..56cf83e35 100644
+--- a/vllm_ascend/platform.py
++++ b/vllm_ascend/platform.py
+@@ -354,6 +354,11 @@ class NPUPlatform(Platform):
+     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+         """Apply Ascend-specific defaults."""
+ 
++        if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
++            from vllm_ascend._310p.qwen36_defaults import apply_qwen36_310p_defaults
++
++            apply_qwen36_310p_defaults(vllm_config)
++
+         # TODO: Remove this memory-saving capture-size override and its ceiling
+         # restoration once MC2 is no longer used.
+         reduced_cg_cap = _get_reduced_cg_cap(vllm_config)
+@@ -400,6 +405,13 @@ class NPUPlatform(Platform):
+             return
+ 
+         super()._align_hybrid_block_size(vllm_config, backend_cls)
++        if not vllm_config.use_v2_model_runner and get_current_hardware_profile().supports(
++            HardwareCapability.GDN_COMPATIBILITY
++        ):
++            from vllm_ascend._310p.dflash_config import dflash_prefix_align_enabled, pad_dflash_prefix_pages
++
++            if dflash_prefix_align_enabled(vllm_config.speculative_config, vllm_config.cache_config):
++                pad_dflash_prefix_pages(vllm_config)
+ 
+     @classmethod
+     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
+@@ -494,6 +506,74 @@ class NPUPlatform(Platform):
+             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
+             return
+ 
++        # vLLM 0.30 validates use_replayssm + MTP as KDA RecoverSSM after
++        # this platform hook. Keep the GDN SD opt-in separate from that flag;
++        # the Ascend model/cache/runner paths read additional_config directly.
++        from vllm_ascend.ops.replayssm.cache import (
++            REPLAYSSM_SD_310P_SPEC_TOKENS,
++            replayssm_sd_enabled,
++            replayssm_sd_ring_capacity,
++            replayssm_sd_ring_len,
++        )
++
++        if replayssm_sd_enabled(vllm_config):
++            spec = vllm_config.speculative_config
++            is_310p = get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY)
++            if spec is None:
++                raise ValueError("additional_config.replayssm_sd requires speculative decoding")
++            method = spec.method
++            if not is_310p:
++                raise ValueError("ReplaySSM SD in this package requires 310P")
++            from vllm_ascend._310p.dflash_config import DFLASH_MAX_DRAFT_TOKENS, dflash_prefix_align_enabled
++
++            if vllm_config.parallel_config.tensor_parallel_size != 2:
++                raise ValueError("310P ReplaySSM SD pilot requires TP2")
++            if method == "dflash":
++                if not 1 <= spec.num_speculative_tokens <= DFLASH_MAX_DRAFT_TOKENS:
++                    raise ValueError("310P ReplaySSM SD supports DFlash K=1–7")
++            elif method != "mtp" or spec.num_speculative_tokens not in REPLAYSSM_SD_310P_SPEC_TOKENS:
++                raise ValueError("310P ReplaySSM SD supports MTP3/7 and DFlash K=1–7")
++            if vllm_config.model_config.architecture not in (
++                "Qwen3_5MoeForCausalLM",
++                "Qwen3_5MoeForConditionalGeneration",
++            ):
++                raise ValueError("310P ReplaySSM SD pilot requires Qwen3.5 MoE")
++            if vllm_config.scheduler_config.async_scheduling is not False:
++                raise ValueError("310P ReplaySSM SD pilot requires --no-async-scheduling")
++            prefix_align = (
++                dflash_prefix_align_enabled(spec, vllm_config.cache_config)
++                and vllm_config.kv_transfer_config is None
++            )
++            if vllm_config.cache_config.enable_prefix_caching and not prefix_align:
++                raise ValueError("310P ReplaySSM SD prefix caching requires local DFlash K=1–7 and Mamba align")
++            if enable_sp(vllm_config):
++                raise ValueError("310P ReplaySSM SD pilot requires sequence parallelism disabled")
++            replayssm_sd_ring_len(vllm_config.cache_config.replayssm_buffer_len, spec.num_speculative_tokens)
++            replayssm_sd_ring_capacity(vllm_config)
++            dtype_name = "float16"
++            if vllm_config.model_config.dtype != getattr(torch, dtype_name):
++                raise ValueError(f"Ascend ReplaySSM SD requires {dtype_name} model dtype")
++            if (
++                vllm_config.cache_config.mamba_cache_dtype != dtype_name
++                or vllm_config.cache_config.mamba_ssm_cache_dtype != dtype_name
++            ):
++                raise ValueError(f"Ascend ReplaySSM SD requires {dtype_name} mamba cache and SSM state")
++            if vllm_config.parallel_config.pipeline_parallel_size != 1:
++                raise ValueError("Ascend ReplaySSM SD currently requires PP=1")
++            if vllm_config.use_v2_model_runner:
++                raise ValueError("Ascend ReplaySSM SD currently requires V1 model runner")
++            if vllm_config.cache_config.use_replayssm:
++                raise ValueError("Use additional_config.replayssm_sd without --use-replayssm on vLLM 0.30")
++            if vllm_config.cache_config.mamba_cache_mode != "none" and not prefix_align:
++                raise ValueError("Ascend ReplaySSM SD requires Mamba none or the 310P DFlash prefix-align path")
++            logger.info(
++                "Enabled Ascend ReplaySSM SD for %s K=%d with %s checkpoint and %d-entry ring",
++                method,
++                spec.num_speculative_tokens,
++                dtype_name,
++                replayssm_sd_ring_len(vllm_config.cache_config.replayssm_buffer_len, spec.num_speculative_tokens),
++            )
++
+         _validate_model_runner_config(vllm_config)
+         cls._validate_indexer_pp_config(vllm_config)
+ 

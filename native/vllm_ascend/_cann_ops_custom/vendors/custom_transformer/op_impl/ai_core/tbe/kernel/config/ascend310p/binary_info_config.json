@@ -1,0 +1,727 @@
+{
+  "CausalConv1dV310": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "weight",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "bias",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "convStates",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "queryStartLoc",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cacheIndices",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "initialStateMode",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "numAcceptedTokens",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "activationMode"
+        },
+        {
+          "name": "padSlotId"
+        },
+        {
+          "name": "runMode"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "CausalConv1dV310/d=0,p=1/1,2/1,2/1,2/1,2",
+          "CausalConv1dV310/d=0,p=0/1,2/1,2/1,2/1,2",
+          "CausalConv1dV310/d=1,p=1/1,2/1,2/1,2/1,2",
+          "CausalConv1dV310/d=1,p=0/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/causal_conv1d_v310/CausalConv1dV310_f8799e506fced51951fa40429a30b893.o",
+        "jsonPath": "ascend310p/causal_conv1d_v310/CausalConv1dV310_f8799e506fced51951fa40429a30b893.json"
+      }
+    ]
+  },
+  "ChunkFwdO": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "h",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "chunk_offsets",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "o",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "scale"
+        },
+        {
+          "name": "chunk_size"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdO/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdO/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdO/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdO/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o/ChunkFwdO_468be93dec9481966e0177cfd499986d.o",
+        "jsonPath": "ascend310p/chunk_fwd_o/ChunkFwdO_468be93dec9481966e0177cfd499986d.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdO/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdO/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdO/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdO/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o/ChunkFwdO_707498c78530a537f88ab9f335b99816.o",
+        "jsonPath": "ascend310p/chunk_fwd_o/ChunkFwdO_707498c78530a537f88ab9f335b99816.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdO/d=0,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdO/d=0,p=0/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdO/d=1,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdO/d=1,p=0/1,2/1,2/1,2/1,2/0,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o/ChunkFwdO_a2e54254f74a60f6f1ddea6fa0e1bf0e.o",
+        "jsonPath": "ascend310p/chunk_fwd_o/ChunkFwdO_a2e54254f74a60f6f1ddea6fa0e1bf0e.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdO/d=0,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdO/d=0,p=0/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdO/d=1,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdO/d=1,p=0/27,2/27,2/27,2/27,2/0,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o/ChunkFwdO_d4fc774159b2651ab5cc995d4a7d029b.o",
+        "jsonPath": "ascend310p/chunk_fwd_o/ChunkFwdO_d4fc774159b2651ab5cc995d4a7d029b.json"
+      }
+    ]
+  },
+  "ChunkFwdOVllm": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "h",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "chunk_offsets",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "o",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "scale"
+        },
+        {
+          "name": "chunk_size"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdOVllm/d=0,p=0/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdOVllm/d=1,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdOVllm/d=1,p=0/1,2/1,2/1,2/1,2/0,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_18ccd6fd68d0f13e24d81b6b45b8ea53.o",
+        "jsonPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_18ccd6fd68d0f13e24d81b6b45b8ea53.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdOVllm/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdOVllm/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdOVllm/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_3199c7952c2f632bcaf5360f2a7f314a.o",
+        "jsonPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_3199c7952c2f632bcaf5360f2a7f314a.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdOVllm/d=0,p=0/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdOVllm/d=1,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdOVllm/d=1,p=0/27,2/27,2/27,2/27,2/0,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_779d5cc3a57004328591f44772fc01b8.o",
+        "jsonPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_779d5cc3a57004328591f44772fc01b8.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdOVllm/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdOVllm/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdOVllm/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_a64f986ebe20f72e8e871957ec3f3b0a.o",
+        "jsonPath": "ascend310p/chunk_fwd_o_vllm/ChunkFwdOVllm_a64f986ebe20f72e8e871957ec3f3b0a.json"
+      }
+    ]
+  },
+  "ChunkGatedDeltaRuleFwdH": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "k",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "w",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "u",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "inital_state",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "chunk_indices",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "h",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_new",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "final_state",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "output_final_state"
+        },
+        {
+          "name": "chunk_size"
+        },
+        {
+          "name": "inital_state_stride0"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_0c6d721f948d07280ddb3f78c8ee264f.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_0c6d721f948d07280ddb3f78c8ee264f.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2/0,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_17f9487b3624265312502db640f0e3cb.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_17f9487b3624265312502db640f0e3cb.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/1,2/1,2/1,2/0,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/1,2/1,2/1,2/0,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/1,2/1,2/1,2/0,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/1,2/1,2/1,2/0,2/1,2/1,2/0,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_7de42a0daa64bba8f188684b09dbd9e6.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_7de42a0daa64bba8f188684b09dbd9e6.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/27,2/27,2/27,2/0,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/27,2/27,2/27,2/0,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/27,2/27,2/27,2/0,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/27,2/27,2/27,2/0,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_7e558339de2b775a637749a2f058423b.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_7e558339de2b775a637749a2f058423b.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/1,2/1,2/1,2/0,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/1,2/1,2/1,2/0,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/1,2/1,2/1,2/0,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/1,2/1,2/1,2/0,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_c90ea72048d28d09e09d67b3c1510fd4.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_c90ea72048d28d09e09d67b3c1510fd4.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_d0451c0b964d491017d89040847e9615.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_d0451c0b964d491017d89040847e9615.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/27,2/27,2/27,2/0,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/27,2/27,2/27,2/0,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/27,2/27,2/27,2/0,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/27,2/27,2/27,2/0,2/27,2/27,2/0,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_da7b8be16b2775c80bb697533cd61607.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_da7b8be16b2775c80bb697533cd61607.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdH/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdH/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2/0,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_e0b93aa62ba111fcf82ba1c4780d7ea1.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h/ChunkGatedDeltaRuleFwdH_e0b93aa62ba111fcf82ba1c4780d7ea1.json"
+      }
+    ]
+  },
+  "ChunkGatedDeltaRuleFwdHVllm": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "k",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "w",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "u",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "gk",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "inital_state",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "chunk_indices",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "h",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_new",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "final_state",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "output_final_state"
+        },
+        {
+          "name": "chunk_size"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/1,2/1,2/1,2/1,2/1,2/0,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_19fc4be369d63985b4ec5647a0933b43.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_19fc4be369d63985b4ec5647a0933b43.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_697b00ca76a27640a52cd32c3ee23de6.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_697b00ca76a27640a52cd32c3ee23de6.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_b7d4fb53873673469181120e94891830.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_b7d4fb53873673469181120e94891830.json"
+      },
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/27,2/27,2/27,2/27,2/27,2/0,2"
+        ],
+        "binPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_cb18b540a6af979d8765a3622f83dc41.o",
+        "jsonPath": "ascend310p/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_cb18b540a6af979d8765a3622f83dc41.json"
+      }
+    ]
+  },
+  "RecurrentGatedDeltaRuleV310": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "value",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "beta",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "actual_seq_lengths",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ssm_state_indices",
+          "index": 6,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "gk",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "num_accepted_tokens",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "scale_value"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 1,
+        "simplifiedKey": [
+          "RecurrentGatedDeltaRuleV310/d=0,p=1/1,2/1,2/1,2/1,2/1,2/3,2/3,2/1,2/1,2",
+          "RecurrentGatedDeltaRuleV310/d=0,p=0/1,2/1,2/1,2/1,2/1,2/3,2/3,2/1,2/1,2",
+          "RecurrentGatedDeltaRuleV310/d=1,p=1/1,2/1,2/1,2/1,2/1,2/3,2/3,2/1,2/1,2",
+          "RecurrentGatedDeltaRuleV310/d=1,p=0/1,2/1,2/1,2/1,2/1,2/3,2/3,2/1,2/1,2"
+        ],
+        "binPath": "ascend310p/recurrent_gated_delta_rule_v310/RecurrentGatedDeltaRuleV310_6aff7d75e8b2117fc8ad1f974495c0d0.o",
+        "jsonPath": "ascend310p/recurrent_gated_delta_rule_v310/RecurrentGatedDeltaRuleV310_6aff7d75e8b2117fc8ad1f974495c0d0.json"
+      }
+    ]
+  }
+}

@@ -1,0 +1,47 @@
+diff --git a/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py b/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py
+index b46efef38..0a31ac5e0 100644
+--- a/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py
++++ b/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py
+@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
+     MambaSpec,
+     UniformTypeKVCacheSpecs,
+ )
++from vllm.v1.request import Request
+ 
+ from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+ 
+@@ -206,11 +207,15 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
+                 for g in kv_cache_config.kv_cache_groups
+                 if is_prefix_cacheable(g.kv_cache_spec)
+             ), "block_size must be divisible by hash_block_size"
+-        self.enable_partial_hash_hits = dcp_world_size == 1 and any(
+-            isinstance(g.kv_cache_spec, MambaSpec)
+-            and g.kv_cache_spec.mamba_cache_mode == "align"
+-            and g.kv_cache_spec.block_size > hash_block_size
+-            for g in kv_cache_config.kv_cache_groups
++        self.enable_partial_hash_hits = (
++            not getattr(kv_cache_config, "dflash_310p_prefix_align", False)
++            and dcp_world_size == 1
++            and any(
++                isinstance(g.kv_cache_spec, MambaSpec)
++                and g.kv_cache_spec.mamba_cache_mode == "align"
++                and g.kv_cache_spec.block_size > hash_block_size
++                for g in kv_cache_config.kv_cache_groups
++            )
+         )
+         self.verify_and_split_kv_cache_groups()
+ 
+@@ -250,6 +255,13 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
+             return lcm(self.hash_block_size, tail_alignment)
+         return lcm(self.scheduler_block_size or self.lcm_block_size, tail_alignment)
+ 
++    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
++        if getattr(self.kv_cache_config, "dflash_310p_prefill_only_prefix", False):
++            # Generated GDN history can still live only in a private Replay ring.
++            alignment = self._cache_hit_alignment_tokens
++            num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens) // alignment * alignment
++        super().cache_blocks(request, num_computed_tokens)
++
+     def _get_effective_block_size(self, kv_cache_spec: KVCacheSpec) -> int:
+         block_size = kv_cache_spec.block_size
+         if isinstance(kv_cache_spec, MambaSpec) and self.enable_caching:

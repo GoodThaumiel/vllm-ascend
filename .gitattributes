@@ -1,0 +1,5 @@
+# Preserve checksums of native assets and context lines in upstream diffs.
+native/** -text
+*.patch -text
+*.py text eol=lf
+*.sh text eol=lf

@@ -1,0 +1,27 @@
+diff --git a/vllm_ascend/ops/linear.py b/vllm_ascend/ops/linear.py
+index 495349d86..41ff8892b 100644
+--- a/vllm_ascend/ops/linear.py
++++ b/vllm_ascend/ops/linear.py
+@@ -136,7 +136,21 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
++        weight = layer.weight
++        if bias is None and x.device.type == "npu" and not torch.compiler.is_compiling():
++            if getattr(layer, "prefix", "").endswith(".in_proj_qkvz"):
++                from vllm_ascend._310p.ops.prefill_qkvz import prepare_qkvz_input
++
++                prepared = prepare_qkvz_input(x, weight, tp_size=getattr(layer, "tp_size", None))
++                out = torch.ops.vllm.unquantized_gemm(prepared, weight, bias)
++                return out[: x.shape[0]] if prepared.shape != x.shape else out
++            if isinstance(layer, AscendRowParallelLinear):
++                from vllm_ascend._310p.ops.prefill_output_proj import split_prefill_output_projection
++
++                out = split_prefill_output_projection(layer, x)
++                if out is not None:
++                    return out
++        return torch.ops.vllm.unquantized_gemm(x, weight, bias)
+ 
+ 
+ # TODO(realliujiaxu): Remove this class after linear of vllm supports custom comm group
