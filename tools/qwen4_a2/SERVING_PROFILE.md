@@ -1,0 +1,89 @@
+# 910B4 上的 Qwen4 服务化 Profiling
+
+适用于单机 B4、Qwen4-35B-A3B 的 40 层整网、BF16、MTP3 和纯 TP。支持 V3 的 TP2、TP4、TP8，也支持旧 full 和 V2 的 TP4、TP8。首轮建议 TP4 C5/C8。若已在本分支编译所选档位，采集和分析只增加 Python 脚本，拉取后重启自己的测试服务即可。未安装 V3 时先看 [构建说明](README.md)。沿用配套 A2 CANN、torch_npu 与 vLLM 65ada0c40，离线导出还需要镜像中的 msprof。
+
+## 1. 启动独立服务
+
+在同一容器、同一用户下开两个终端，均从仓库根目录执行。只用分给本次测试的设备，以下示例假设可用设备为 0–3。请在有足够空间的本地盘上选专用目录。目录不存在会自动创建，已有目录需权限 700。
+
+```bash
+git switch qwen4-a2-tp4
+git pull --ff-only origin qwen4-a2-tp4
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+bash tools/qwen4_a2/run.sh full --tp 4 --b4-v3 \
+  --model /home/Qwen4-35B-A3B --benchmark --profile-dir /data/q4prof
+```
+
+- `--benchmark` 启用本机开发接口，采集依赖缓存重置与 worker RPC。只允许隔离测试服务，保持绑定 127.0.0.1，不对外代理这些接口。测试期间保持唯一客户端。
+- 不要加 `--verify-step` 或同时启动 `/start_profile`、外部 msprof 或其他 profiler。采集器自己在每个 rank 控制连续采样窗口。
+- TP2 和 TP8 同时改设备列表、服务端和客户端的 TP。B4 TP2 必须带 `--b4-v3`，且要确认 BF16 整网能装下。可增加 `--no-b4-moe` 做消融，V2 将 `--b4-v3` 换成 `--b4-v2`。改服务参数时重新启动自己的测试服务。
+
+## 2. 采集真实 Query Rewrite
+
+等服务就绪后在第二个终端执行。使用原始扁平化消息数组，内容只留在内网。输出目录必须是服务端 `--profile-dir` 下尚不存在的一级子目录。默认端口 18791，两端都可用 `--port` 改端口。
+
+```bash
+out=/data/q4prof/tp4-v3-01
+python3 tools/qwen4_a2/serve_profile.py /data/flat.json \
+  --out "$out" --tp 4 --concurrency 1 5 8 --trace-steps 8
+```
+
+三轮分别回放相同请求序列。服务端套原生模板、关闭思考、温度 0、自然 EOS，输出上限轮换 100/200/300/400/500。每波先清 PC，检查请求和缓存计数。一次短预热后，每档每轮默认取前 `min(C × 10, 320)` 条，C1/C5/C8 各 10/50/80 请求。支持 1–64 的并发，参数 `--requests N` 可固定每档的请求数，N 至少等于最大并发。重跑用新目录。
+
+| 波次 | 要看什么 | 影响 |
+| --- | --- | --- |
+| clean | HTTP 流式请求 E2E、P95、首个非空内容 TTFT、TPOT、TPS、输出长度、PC、MTP、有效自停与截断，服务端 Queue、Prefill、Decode | 所有档先跑完，再装计时钩子。此时未启动 profiler。这里每档只有一波，正式验收仍用原 `replay.py --qr-v3` 正反序复验 |
+| events | 整波每步实际批量、输入行、padding、草稿数、图模式、Host 调用及当前流 NPU Event | 有插桩开销。结束后同步读取，内部没有主动逐步同步 |
+| trace | 各 rank 的 CPU 与 NPU 连续窗口、Level1、PipeUtilization、算子形状和通信 | 窗口两端同步，计时会扰动调度。默认先参考 events 波选连续 8 步，优先覆盖多阶段。实际阶段以 trace 波为准，不逐步强配不同波 |
+
+### 常用变体
+
+```bash
+# 首先低成本扫描全矩阵
+python3 tools/qwen4_a2/serve_profile.py /data/flat.json \
+  --out /data/q4prof/tp4-events --tp 4 --concurrency 1 4 5 8 32 --events-only
+
+# 指定从第 40 步开始，步号从 0 起算
+python3 tools/qwen4_a2/serve_profile.py /data/flat.json \
+  --out /data/q4prof/tp4-c8 --tp 4 --concurrency 8 --start-step 40 --trace-steps 6
+
+# 少量请求全程重采样。先确认剩余磁盘空间
+python3 tools/qwen4_a2/serve_profile.py /data/flat.json \
+  --out /data/q4prof/tp4-c5-whole --tp 4 --concurrency 5 --requests 5 --trace-steps 0
+```
+
+`--trace-steps 0` 会从选定步一直采到波末。完整 trace 的大小随层数、步数和 TP 增长很快，TP8 尤其明显。若准备做全波采集，先做一次短跑检查盘占用和导出内存。C1 通常没有 Mix。窗口缺少目标阶段时先看 `steps.csv` 的 events 记录，按实际步号换一个窗口，或适当增加连续步数。
+
+## 3. 离线导出和分析
+
+客户端显示 Saved 后，可先退出本次测试服务释放 NPU。仍在配套的 B4 开发容器里，用同一份输出目录执行。无需加载模型，按 rank 串行导出，保留原始数据。
+
+```bash
+out=/data/q4prof/tp4-v3-01
+python3 tools/qwen4_a2/serve_report.py "$out" --export
+```
+
+如果只采了 events，或已导出 CANN 文本，省略 `--export` 即可在只有 Python 标准库的机器上重新分析。已生成的报告文件会刷新。原始数据和输出必须来自可信的本次测试目录。
+
+| 位置 | 内容 |
+| --- | --- |
+| `report/report.html` | 离线打开，按 E2E、分阶段、各 rank 通信、算子和 Host API 阅读 |
+| `report/key.json` | 汇总版，含输入文件哈希、版本、TP、分阶段指标、各 rank 主干通信、前八热点、命中计数与告警 |
+| `plan.json` | 三轮各自的 HTTP 汇总、采集范围和完成标志，便于量化观测开销 |
+| `report/clean.csv`、`phases.csv`、`steps.csv` | 无插桩请求汇总、整波分阶段统计、每 rank 每步的几何信息与 Host/Event 时间 |
+| `report/counters.csv` | V2/V3 整波加速输入、采样和 fallback 次数，trace 波也按全波计数 |
+| `report/segments.csv`、`communication.csv` | 逐段时间覆盖、HCCL 各调用的 Wait、Transit、Synchronization、Idle，以及段内 AllReduce 序号 |
+| `report/operators.csv`、`runtime.csv` | 逐步算子类型、核类型、形状、分核数、流水占比、Host API 次数与时长 |
+| `report/audit.csv` | 时钟对齐误差、被排除的任务与 AIV、AllReduce AICPU 行数等证据 |
+| `c5/trace/rank0/*ascend_pt/ASCEND_PROFILER_OUTPUT/` | 示例原始时间线目录。用内网的 MindStudio Insight 打开 `trace_view.json`，搜索 `QR_STAGE_`。同目录另有 `kernel_details.csv` 和可选的 `communication.json` |
+
+没有相应采样时不会生成对应 CSV。只方便回传少量数据时，优先每个 TP 一份 `report/key.json`，注明启动档位。若文件仍大，可从中摘取 `clean`、`phases`、`target_ranks`、`warnings`。需要定位特定通信等待时再补相应并发和 rank 的 `segments.csv`、`communication.csv` 中的相关行。脚本不写原始请求、生成正文或逐请求摘要到报告。原始 trace 可能含内部路径、设备与进程信息，保留在内网，分享前检查版本和哈希等元数据。
+
+## 4. 如何判断瓶颈
+
+1. 同一 TP 先比较 clean 的 E2E、Queue、生成长度、PC、MTP 和有效自停。Queue 等来自 Prometheus 计数增量，单位换算为每请求毫秒。TTFT 使用流式客户端首个非空内容。TPOT 沿用原回放定义，按首末非空内容间隔除以输出 token 数减一。MTP 一次可输出多个 token，单个流式块时 TPOT 留空。TPS 为生成 token 总数除以整波时间。
+2. 以每步实际 `is_prefilling_np` 区分全 Prefill、Mix、纯 Decode。并发 C、活跃请求 n、实际行 actual、补齐后 padded 和草稿数 draft 分开看。按 `route` 区分 full、piecewise 和 eager。一个 HTTP 请求可以跨多个步骤，服务端请求级 Prefill/Decode 与批次级步骤不能直接相加。
+3. `execute_ms` 包含输入准备、注意力元数据和目标 forward。`sample_tokens_ms` 包含采样、状态更新和 MTP。`worker_ms` 是这两段首尾之间的当前流 Event 时间。子阶段有嵌套，Host 与 NPU 可重叠。API 按开始时间归入最内层已记录的 Host 区间，时间会包含下发和阻塞。不能将 API 累计时长直接解释为 CPU 瓶颈。
+4. 设备 trace 以 Event 关联校时，按 target、sample、mtp、after_mtp 切段，sample 包括 execute 结束到 MTP 开始之间的间隔。算子与通信按中点归属，覆盖时间按窗口裁剪并求区间并集。计算独占、通信独占、重叠、未覆盖四项之和为窗口时长。未覆盖可能来自未统计的 AI CPU、拷贝、等待或下发空洞，不能直接判作硬件空闲。AIC 和 AIV 流水比按各自采到的核时间加权，可能相互重叠。
+5. 先核对 HCCL 匹配数。重复或缺失标识对应的细项留空，已匹配项按实测汇总。主干每步前两次 AllReduce 单列，仅两次字段均齐全时计算。比较各 rank 同一步的等待与传输，再看对应 Host API 和算子。AIV 同时长同时间戳的重复行只计一次。无法对齐事件或缺 rank 时，该档 trace 不汇总，其他独立波次保留。报告头部和终端会显示告警。
+6. 若客户端异常退出且 `*_pending.json` 仍在，请保留目录和日志。先确认没有未完成的请求。若 worker 仍为 busy，退出自己这次的隔离测试服务再重启，不要叠加 profiler。若仅导出失败，在同一容器复查 msprof、可用空间、权限和配套 torch_npu，保留原始目录后重试分析。

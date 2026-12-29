@@ -133,13 +133,16 @@ def send(port, i, messages, barrier):
     )
 
 
-def wave(port, c, data):
+def wave(port, c, data, *, count=None):
     metrics(port)
     with request(port, "reset_prefix_cache", {}) as response:
         if not json.load(response).get("success"):
             raise RuntimeError("Cache reset failed")
     before = metrics(port)
-    count = max(c, 4) if isinstance(data[0], dict) else min(c * 10, 320)
+    if count is None:
+        count = max(c, 4) if isinstance(data[0], dict) else min(c * 10, 320)
+    if not c <= count <= len(data):
+        raise ValueError("Need one input per scheduled request")
     barrier = threading.Barrier(c)
     with concurrent.futures.ThreadPoolExecutor(max_workers=c) as pool:
         rows = list(pool.map(lambda i: send(port, i, data[i], barrier if i < c else None), range(count)))

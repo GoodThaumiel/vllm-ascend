@@ -33,10 +33,10 @@ LEVELS = {1, 4, 5, 8, 32}
 TOLERANCE_MS = 0.01
 
 PINS = {
-    "launch": "8cbbdbd35f534dc64e82e03bbea063949f643fd5599399634856c538f3a84617",
+    "launch": "4e6d2d8876f41f2f8042ef86f958303446bf28cf730f73ce1a135f8edea07078",
     "b4_window": "5f1d7af435186651c2cc4b9ff23bf44d7401e9b207f32ebb19493629d86ab1eb",
     "prompt_window": "d29b1dd39872a812e27e030c5143f81947a4ea27c6f0c7fccc5b9e29a55f9e60",
-    "replay": "04777ac08fe7b55944dee9fa0e2f6280c6af6187b24729dddbafa0de282cdf6e",
+    "replay": "a04d541d9f2181ad4000ba7230378c5a0e5891f5280974c94ff8474abeb30067",
 }
 
 

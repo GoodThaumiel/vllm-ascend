@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B 的 full 档位
 
+[910B4 服务化 Profiling 与离线分析](SERVING_PROFILE.md) 覆盖 TP2/4/8、真实 HTTP 回放、Prefill / Mix / Decode、HCCL、Host API、算子热点和离线 HTML 报告。已有对应 full 构建时无需重新编译。
+
 ## B4 V3 纯 TP2 / TP4 / TP8 验证版
 
 使用 `full --b4-v3`。保留 BF16、MTP3、MNBT 16384、最大上下文 17408、最多 64 个序列、PP1、DP1。未开启 EP。B4 实机编译、显存、逐层精度和 E2E 仍待验证。建议从 TP4 开始。若单卡可用显存只有 32 GiB，两卡容纳 35B BF16 权重已很困难，另需 KV、图和运行时空间。算子检查通过不代表整网能装下。

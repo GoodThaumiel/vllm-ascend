@@ -31,6 +31,17 @@ def b4(args):
 
 def validate_b4(args):
     v3 = getattr(args, "b4_v3", False)
+    folder = getattr(args, "profile_dir", None)
+    if folder is not None and (
+        not folder.is_absolute()
+        or not bundled(args)
+        or not args.benchmark
+        or (args.tp == 2 and not v3)
+        or getattr(args, "verify_step", False)
+    ):
+        raise ValueError(
+            "--profile-dir needs an absolute directory, B4 full --benchmark, no --verify-step and V3 for TP2"
+        )
     if getattr(args, "no_b4_moe", False) and not v3:
         raise ValueError("--no-b4-moe requires --b4-v3")
     if v3 and getattr(args, "b4_v2", False):
@@ -137,6 +148,24 @@ def command(args):
                 "decode_cudagraph_capture_request_sizes": DECODE,
             }
         )
+    folder = getattr(args, "profile_dir", None)
+    if folder is not None:
+        cmd.extend(
+            [
+                "--worker-extension-cls",
+                "serve_worker.ServiceProfile",
+                "--profiler-config",
+                json.dumps(
+                    dict(
+                        profiler="torch",
+                        torch_profiler_dir=str(folder),
+                        ignore_frontend=True,
+                        torch_profiler_with_stack=False,
+                        torch_profiler_record_shapes=True,
+                    )
+                ),
+            ]
+        )
     return cmd
 
 
@@ -197,6 +226,7 @@ def main():
     parser.add_argument(
         "--verify-step", action="store_true", help="Compare each accelerated B4 step to MRV2 before use"
     )
+    parser.add_argument("--profile-dir", type=Path, help="Enable local B4 serving trace collection via worker RPC")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
@@ -274,6 +304,10 @@ def main():
         os.environ.pop("VLLM_SERVER_DEV_MODE", None)
     os.environ["VLLM_CACHE_ROOT"] = tempfile.mkdtemp(prefix=f"q4-tp{args.tp}-{args.mode}-")
     print("Cache directory", os.environ["VLLM_CACHE_ROOT"], flush=True)
+    if args.profile_dir is not None:
+        args.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if args.profile_dir.is_symlink() or args.profile_dir.stat().st_mode & 0o077:
+            parser.error("Use a dedicated private --profile-dir (mode 700)")
     os.execvp(cmd[0], cmd)
 
 
