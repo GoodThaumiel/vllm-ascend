@@ -1,6 +1,60 @@
 # Qwen4-35B-A3B 的 full 档位
 
-## B4 TP4 / TP8 增量验证版
+## B4 V3 纯 TP2 / TP4 / TP8 验证版
+
+使用 `full --b4-v3`。保留 BF16、MTP3、MNBT 16384、最大上下文 17408、最多 64 个序列、PP1、DP1。未开启 EP。B4 实机编译、显存、逐层精度和 E2E 仍待验证。建议从 TP4 开始。若单卡可用显存只有 32 GiB，两卡容纳 35B BF16 权重已很困难，另需 KV、图和运行时空间。算子检查通过不代表整网能装下。
+
+### 编译一次
+
+使用配套 A2 开发镜像、vLLM 65ada0c40 和 CANN 9.3.0.P253。已有 B4 full 或 V2 的私有安装时，先结束自己使用该安装的旧服务。首次安装按后文准备好核心并先执行 `bash tools/qwen4_a2/build.sh all`。增量构建只刷新受支持的 Python 文件并重编译 B4 step 和 8 个 MoE 扩展，不重编译整套 vllm-ascend。三个 TP 共用这些库。
+
+```bash
+git switch qwen4-a2-tp4
+git pull --ff-only origin qwen4-a2-tp4
+bash tools/qwen4_a2/build.sh b4-v3
+```
+
+### 每档独立验证
+
+在当前进程只暴露已分配的设备。示例使用 0–3，改 TP 时同步调整设备列表，TP2 例如 0,1，TP8 例如 0,1,2,3,4,5,6,7。容器可挂载更多设备。每次只启动一个服务。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+tp=4
+model=/home/Qwen4-35B-A3B
+runner=tools/qwen4_a2/run.sh
+bash "$runner" check --b4-v3 --tp "$tp" --kernel gmm_nz --kernel textgr --kernel hc_vector
+bash "$runner" full --b4-v3 --tp "$tp" --model "$model" --verify-step
+```
+
+1. 检查每个 rank 的 `B4_STEP_OK` 和单卡 `B4_MOE_OK` 的 4、8、12、16、20、24、28、32 行。后者以相同输入和权重核对常规逐层投影、排序、原生 GMM 与合并的 BF16 结果。
+2. 在验证服务上发若干温度 0、关闭思考、自然 EOS、无需 logprobs 的请求，包含单并发和多并发。应有各 rank 的 `B4_DRAFT_CAPTURE`（QSA=84）、`B4_STEP_READY`、`B4_INPUT_HIT` 和 `B4_PICK_HIT`。若只看见 `B4_PICK_FALLBACK`，采样快路径尚未命中。
+3. 检查 `B4_MOE_CAPTURE` 的 `layers_by_rows`，理想值是上述各行数均有 40 层。它表示捕获，不能证明每个请求都命中。空字典或 `B4_MOE_FALLBACK` 表示该路径没有启用。验证模式会在命中图里额外跑原 MoE，逐层按位核对归约前两路输出，沿用原结果，每步同步检查。如果失败请保留报错和各 rank 日志，用 `--no-b4-moe` 同时重跑检查和服务以隔离问题。验证不覆盖所有 QSA 结果或业务质量。
+
+### 正式计时
+
+先结束自己的验证服务。测速去掉 `--verify-step`，避免重复计算和同步。仅在隔离测试服务上用 `--benchmark` 开放缓存重置。
+
+```bash
+bash "$runner" full --b4-v3 --tp "$tp" --model "$model" --benchmark
+```
+
+另一终端运行下列命令，修改 TP 标记与服务匹配。保留内部同一份扁平化输入、原生模板、关闭思考、自然 EOS、100–500 上限轮换和逐档缓存重置。`--qr-v3` 使用 C32 预热后按 C1/4/5/8/32 正反序各一轮，C5 每轮 50 请求。省略它可复现包含 C16 的旧版矩阵。不同矩阵的 ALL 不可直接比较。
+
+```bash
+tp=4
+python3 tools/qwen4_a2/replay.py /data/flat.json "/tmp/qr-b4-v3-tp$tp-$(date +%s)" --qr-v3
+```
+
+优先看各档 E2E 和 P95，同时保留 TTFT、TPOT、生成长度、PC、MTP、有效自停比例和截断数。TP4/8 的对照用下方 V2 同档、相同回放参数。TP2 必须保留 `--b4-v3` 才选择 A2，去掉它会选择 910C。三档都可追加 `--no-b4-moe` 对照其余 V3 改动。
+
+### 移植范围
+
+- 异步 MRV2、单批待验证、按未缓存行数调节低负载准入、896 块与 1792 保留间隔、单请求冷启动切分、1616 与 2432 的选择性 Mix 图、两步各 21 档草稿 QSA、跨 rank MTP3 采样。
+- 小批纯 Decode 目标图使用本地路由、共享投影拆分和尾部合并。TP2 的 256 宽分片使用专用 AscendC W13/W2 和 4 行特化。TP4/8 分别为 128/64 宽，使用普通专家计数和 CANN GMM。TP 归约仍由现有 runner 执行。其他形状保留原路径。
+- 未移植 910C 特有的整图状态提交、GDN 分页和部分 HC 融合，不将 910C 成绩外推到 B4。旧版 V2、A3 TP2 命令保留。
+
+## B4 V2 TP4 / TP8 增量验证版
 
 已有上一版 A2 `full` 时，先停掉自己使用该目录的旧测试，在配套 vLLM 65ada0c40、CANN 9.3.0.P253 A2 开发镜像里执行。全新安装先按下文运行 `build.sh all`。已分配设备必须独占，运行时可见设备数与所选 TP 一致。两种 TP 共用一次增量编译，保留旧插件和旧内核。
 

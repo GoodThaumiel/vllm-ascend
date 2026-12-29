@@ -193,9 +193,12 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--port", type=int, default=18791)
+    parser.add_argument("--qr-v3", action="store_true", help="Use Query Rewrite C1/4/5/8/32 in both directions")
     parser.add_argument("--wide", action="store_true", help="Also test C64 with the first 320 requests")
     args = parser.parse_args()
-    levels = (*LEVELS, 64) if args.wide else LEVELS
+    levels = (1, 4, 5, 8, 32) if args.qr_v3 else LEVELS
+    if args.wide:
+        levels = (*levels, 64)
     raw = args.data.read_bytes()
     data = json.loads(raw)
     if not isinstance(data, list) or len(data) < 320 or not all(isinstance(v, list) and v for v in data[:320]):

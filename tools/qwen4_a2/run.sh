@@ -7,7 +7,7 @@ if [[ ${1:-} == refresh ]]; then
 fi
 layout=q4a2
 unset Q4_A3_LAYOUT
-if [[ ${1:-} == full ]]; then
+if [[ ${1:-} == full && " $* " != *" --b4-v3 "* ]]; then
     prev=
     for arg in "$@"; do
         if [[ "$arg" == --tp=2 || ( "$prev" == --tp && "$arg" == 2 ) ]]; then

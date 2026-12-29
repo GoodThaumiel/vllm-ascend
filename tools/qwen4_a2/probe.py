@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TP4/TP8 HCCL smoke test, followed by optional isolated operator checks on rank 0."""
+"""TP2/TP4/TP8 HCCL smoke test, followed by optional isolated operator checks on rank 0."""
 
 import tempfile
 from datetime import timedelta
@@ -109,10 +109,13 @@ def _gmm(tp):
 
     width = 512 // tp
     weight = _rand(256, 2048, 2 * width)
+    down = _rand(256, width, 2048) if tp == 2 else None
     layer = SimpleNamespace(
         moe_config=SimpleNamespace(tp_size=tp),
         w13_weight=torch.nn.Parameter(weight, requires_grad=False),
-        w2_weight=torch.empty(256, width, 2048, dtype=torch.bfloat16, device="meta"),
+        w2_weight=torch.nn.Parameter(down, requires_grad=False)
+        if tp == 2
+        else torch.empty(256, width, 2048, dtype=torch.bfloat16, device="meta"),
     )
     if not _pack_gate_up_nz(layer):
         raise RuntimeError(f"TP{tp} GMM probe did not pack W13")
@@ -126,6 +129,16 @@ def _gmm(tp):
             for w in (weight, layer.w13_weight.data)
         ]
         _equal(*results)
+        if tp == 2:
+            act = torch_npu.npu_swiglu(results[0], dim=-1)
+            _equal(
+                *[
+                    torch_npu.npu_grouped_matmul(
+                        x=[act], weight=[w], bias=None, split_item=2, group_list_type=1, group_type=0, group_list=counts
+                    )[0]
+                    for w in (down, layer.w2_weight.data)
+                ]
+            )
         print("GMM NZ OK", rows, flush=True)
 
 
@@ -139,3 +152,53 @@ def check(kernels, tp, b4_v2=False):
         if name == "qsa":
             raise ValueError("QSA needs full-model replay; no isolated probe")
         {"hc_vector": _hc, "gmm_nz": lambda: _gmm(tp), "textgr": _textgr}[name]()
+
+
+@torch.inference_mode()
+def check_experts(tp):
+    """Test the local expert pair separately from distributed sampling."""
+    from b4_experts import Shard, gmm, load
+
+    from vllm_ascend.ops.fused_moe.routed_experts import _pack_gate_up_nz
+
+    load(tp)
+    w = 512 // tp
+    router, gu, gate, down = (_rand(k, 2048) * 0.02 for k in (256, 2 * w, 1, w))
+    down = down.t().contiguous()
+    wu, wd = _rand(256, 2048, 2 * w) * 0.02, _rand(256, w, 2048) * 0.02
+    layer = SimpleNamespace(
+        moe_config=SimpleNamespace(tp_size=tp),
+        w13_weight=torch.nn.Parameter(wu, requires_grad=False),
+        w2_weight=torch.nn.Parameter(wd, requires_grad=False),
+    )
+    if not _pack_gate_up_nz(layer):
+        raise RuntimeError("Could not construct packed TP weights")
+    shard = Shard(tp, router, gu, gate, down, layer.w13_weight, layer.w2_weight)
+    for m in range(4, 33, 4):
+        h = _rand(m, 2048)
+        got = shard(h)
+        logits = torch.mm(h, router.t(), out_dtype=torch.float32)
+        prob, ids, _ = torch_npu.npu_moe_gating_top_k(
+            logits,
+            k=8,
+            k_group=1,
+            group_count=1,
+            group_select_mode=1,
+            renorm=1,
+            norm_type=0,
+            out_flag=False,
+            routed_scaling_factor=1.0,
+            eps=1e-20,
+            bias=None,
+        )
+        flat = ids.cpu().long().flatten()
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=256).to(h.device)
+        z = h.index_select(0, (order // 8).to(h.device))
+        y = gmm(torch_npu.npu_swiglu(gmm(z, wu, counts), dim=-1), wd, counts)
+        inv = order.argsort().int().to(h.device)
+        routed = torch_npu.npu_moe_token_unpermute(permuted_tokens=y, sorted_indices=inv, probs=prob.to(h.dtype))
+        shared = torch.nn.functional.linear(torch_npu.npu_swiglu(torch.nn.functional.linear(h, gu), dim=-1), down)
+        _equal(torch.sigmoid(torch.nn.functional.linear(h, gate)) * shared, got[0])
+        _equal(routed, got[1])
+        print(f"B4_MOE_OK TP{tp} rows={m}", flush=True)

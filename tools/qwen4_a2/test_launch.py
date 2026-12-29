@@ -55,7 +55,7 @@ class TestLaunch(unittest.TestCase):
                 patch.object(launch, "check_install") as check_install,
             ):
                 launch.main()
-            check_install.assert_called_once_with(tp)
+            check_install.assert_called_once_with(tp, False)
             probe.check.assert_called_once_with(["gmm_nz"], tp)
 
     def test_kernel_selection(self):

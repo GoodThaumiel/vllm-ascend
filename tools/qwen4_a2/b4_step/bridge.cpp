@@ -67,7 +67,7 @@ void prepare(const Tensor& rows, const Tensor& computed, const Tensor& last, con
 }
 void partial(const Tensor& x, const Tensor& parts) {
   TORCH_CHECK(x.dim() == 2 && x.size(0) % 4 == 0 && x.size(0) > 0 && x.size(0) <= 256 &&
-              (x.size(1) == 62080 || x.size(1) == 31040) && x.stride(1) == 1);
+              (x.size(1) == 124160 || x.size(1) == 62080 || x.size(1) == 31040) && x.stride(1) == 1);
   TORCH_CHECK(x.stride(0) >= x.size(1) && x.stride(0) <= 524288 && x.stride(0) % 16 == 0);
   TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kBFloat16);
   const auto n = x.size(0) / 4;
@@ -80,7 +80,7 @@ void partial(const Tensor& x, const Tensor& parts) {
 }
 void finish(const Tensor& pairs, const Tensor& ids, const Tensor& out, const Tensor& num, const Tensor& rej,
             int64_t tp) {
-  TORCH_CHECK(tp == 4 || tp == 8);
+  TORCH_CHECK(tp == 2 || tp == 4 || tp == 8);
   TORCH_CHECK(reinterpret_cast<uintptr_t>(pairs.data_ptr()) % 32 == 0);
   auto n = num.numel();
   TORCH_CHECK(n > 0 && n <= 64 && pairs.numel() == 256 * n);

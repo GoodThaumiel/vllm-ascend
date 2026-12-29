@@ -78,6 +78,108 @@ class TestB4(unittest.TestCase):
             self.assertIn("qsa_serve.PackWideWorker", plain)
             launch.validate_b4(cli(tp, mode="check"))
 
+    def test_v3(self):
+        for tp in cfg.TP_SIZES:
+            for verify in (True, False):
+                for native in (True, False):
+                    args = cli(tp, b4_v2=False, b4_v3=True, verify_step=verify, no_b4_moe=native)
+                    cmd = launch.command(args)
+                    name = "b4_runtime.B4V3" + ("Native" if native else "") + ("Verify" if verify else "") + "Worker"
+                    self.assertIn(name, cmd)
+                    self.assertIn("b4_window.B4V3Window", cmd)
+                    self.assertIn("--async-scheduling", cmd)
+                    self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], str(tp))
+                    self.assertNotIn("--enable-expert-parallel", cmd)
+                    self.assertEqual(cmd[cmd.index("--prefix-cache-retention-interval") + 1], "1792")
+                    grid = json.loads(cmd[cmd.index("--compilation-config") + 1])
+                    self.assertEqual(grid["prefill_cudagraph_capture_token_sizes"], [512, 896, 1616, 1792, 2432])
+                    self.assertEqual(grid["decode_cudagraph_capture_request_sizes"], list(cfg.DECODE))
+            launch.validate_b4(cli(tp, mode="check", b4_v2=False, b4_v3=True))
+        self.assertEqual(len(set(cfg.DRAFT_V3)), 21)
+        self.assertEqual(cfg.DRAFT_V3[-1], 64)
+        for obj in (cli(b4_v3=True), cli(no_b4_moe=True), cli(b4_v2=False, b4_v3=True, mode="scheduled")):
+            with self.assertRaises(ValueError):
+                launch.validate_b4(obj)
+
+    def test_graph_policy(self):
+        from b4_graph import bucket
+
+        for n in (1, 2, 8, 64):
+            for m in (897, 1615, 1616, 1792, 1793, 1945, 1946, 2432, 2433):
+                if m <= 1616:
+                    self.assertEqual(bucket(n, m, False), 1616 if n == 1 and m == 1616 else 1792)
+                    self.assertEqual(bucket(n, m, True), 1792)
+                elif 1792 < m <= 2432:
+                    self.assertEqual(bucket(n, m, False), 2432 if n >= 2 and m >= 1946 else 0)
+                    self.assertEqual(bucket(n, m, True), 2432)
+                else:
+                    self.assertIsNone(bucket(n, m, False))
+
+    def test_admission(self):
+        window = object.__new__(scheduler().B4V3Window)
+        window.kv_holding_waiting = window.async_kv_waiting = window.num_waiting_for_streaming_input = 0
+        window._deferred_steps = 1
+        window.kv_cache_manager = NS(get_num_cached_tokens=lambda req: 1792)
+        window.running = [NS(is_prefill_chunk=False)] * 4
+        req = NS(resumable=False, num_computed_tokens=0, num_prompt_tokens=1792 + 700)
+        window.waiting = [req]
+        self.assertEqual(window._admission(4, 1), (2, True))
+        window._deferred_steps = 0
+        self.assertEqual(window._admission(4, 1), (2, False))
+        req.num_prompt_tokens = 3000
+        self.assertEqual(window._admission(4, 1), (3, False))
+        window.async_kv_waiting = 1
+        self.assertEqual(window._admission(4, 1), (2, False))
+
+    def test_boundary(self):
+        from b4_boundary import boundary
+
+        req = NS(
+            request_id="A",
+            num_output_placeholders=0,
+            num_output_placeholder_steps=0,
+            resumable=False,
+            num_prompt_tokens=3408,
+            num_tokens=3408,
+            num_computed_tokens=0,
+            shared_prefix_boundary=0,
+            is_prefill_chunk=True,
+        )
+        self.assertEqual(boundary(req, 896, 3408, 2688, 0, 0, True, None), 1)
+        req.num_computed_tokens = 1792
+        self.assertEqual(boundary(req, 896, 1616, 896, 0, 0, False, "A"), 2)
+        self.assertEqual(boundary(req, 896, 1616, 896, 0, 0, False, "B"), 0)
+        req.resumable = True
+        self.assertEqual(boundary(req, 896, 1616, 896, 0, 0, False, "A"), 0)
+
+    def test_local_expert_variants(self):
+        from unittest.mock import MagicMock
+
+        import b4_experts as be
+
+        for tp in cfg.TP_SIZES:
+            for m in (4, 8, 32):
+                ops = MagicMock()
+                jump = tp == 2 and m == 4
+                route = ops.q4_joint_jump if jump else ops.q4_joint_four
+                route.run.return_value = ("z", "inv", "counts")
+                op = MagicMock()
+                h = NS(shape=(m, 2048))
+                with patch.dict(sys.modules, {"torch_npu": op}), patch.object(be.torch, "ops", ops):
+                    _, inv = be.experts(h, "ids", "wu", "wd", tp)
+                    self.assertEqual(inv, "inv")
+                    route.run.assert_called_once_with(h, "ids", tp == 2)
+                    if tp == 2:
+                        (ops.q4_up_jump if jump else ops.q4_up_four).run.assert_called_once_with("z", "wu", "counts", 9)
+                        (ops.q4_down_jump if jump else ops.q4_down_four).run.assert_called_once()
+                        op.npu_grouped_matmul.assert_not_called()
+                    else:
+                        self.assertEqual(op.npu_grouped_matmul.call_count, 2)
+                        self.assertEqual(be.units(tp), ("pack", "route", "tail"))
+                        for call in op.npu_grouped_matmul.call_args_list:
+                            self.assertEqual(call.kwargs["group_list_type"], 1)
+                            self.assertEqual(call.kwargs["group_list"], "counts")
+
     def test_invalid(self):
         for obj in (
             cli(2),
@@ -94,10 +196,10 @@ class TestB4(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.validate_b4(obj)
         with self.assertRaises(ValueError):
-            cfg.geometry(2)
+            cfg.geometry(1)
 
     def test_shape(self):
-        for tp, cols, tiles in ((4, 62080, 8), (8, 31040, 4)):
+        for tp, cols, tiles in ((2, 124160, 16), (4, 62080, 8), (8, 31040, 4)):
             self.assertEqual(cfg.geometry(tp), (cols, tiles))
             self.assertEqual((cols % cfg.TILE) % 16, 0)
             for n in range(1, 65):
@@ -129,7 +231,7 @@ class TestB4(unittest.TestCase):
         import torch
         from b4_probe import sample_case
 
-        for tp in (4, 8):
+        for tp in cfg.TP_SIZES:
             for n, dtype in ((1, torch.float32), (5, torch.bfloat16), (16, torch.float32), (64, torch.bfloat16)):
                 best = []
                 indices = []

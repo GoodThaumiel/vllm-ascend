@@ -810,7 +810,7 @@ class AscendConfig:
         model = vc.model_config
         architectures = getattr(model.hf_config, "architectures", None) or ()
         profile = get_current_hardware_profile()
-        valid_tp = (pc.tensor_parallel_size in (4, 8) and profile.supports(HardwareCapability.TP_KERNEL_TRIAL)) or (
+        valid_tp = (pc.tensor_parallel_size in (2, 4, 8) and profile.supports(HardwareCapability.TP_KERNEL_TRIAL)) or (
             pc.tensor_parallel_size == 2 and profile.supports(HardwareCapability.QWEN4EXP_TP2_TRIAL)
         )
         if not (
@@ -823,7 +823,7 @@ class AscendConfig:
             and any(name.startswith("Qwen4") for name in architectures)
         ):
             raise ValueError(
-                "tp_kernel_overrides requires A2 TP4/TP8 or A3 TP2 Qwen4 BF16, PP1, no EP/quantization/fused MC2"
+                "tp_kernel_overrides requires A2 TP2/TP4/TP8 or A3 TP2 Qwen4 BF16, PP1, no EP/quantization/fused MC2"
             )
         logger.info("Qwen4 TP%d kernel trials requested: %s", pc.tensor_parallel_size, self.tp_kernel_overrides)
 

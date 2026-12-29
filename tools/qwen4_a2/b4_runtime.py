@@ -6,7 +6,7 @@ from functools import wraps
 
 import numpy as np
 import torch
-from b4_contract import DRAFT, VOCAB, geometry, library
+from b4_contract import DRAFT, DRAFT_V3, VOCAB, geometry, library
 from qsa_fast import DecodeMetadata
 from qsa_serve import PackWideWorker
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
@@ -16,7 +16,7 @@ from vllm_ascend.worker.v2 import model_runner as mr
 
 
 @contextmanager
-def draft_capture(runner, rank):
+def draft_capture(runner, rank, widths=DRAFT):
     """Specialize only the two one-token draft graphs. Do not change eager or target warmup."""
     from vllm.models.qwen4_exp.common import qsa_indexer as qsa
 
@@ -33,7 +33,7 @@ def draft_capture(runner, rank):
         or "_build_attn_metadata" in vars(spec)
         or qsa.build_qsa_metadata is not qsa._build_qsa_metadata_torch
     ):
-        raise RuntimeError("Unexpected B4 MTP3 runner. Use unmodified full without --b4-v2")
+        raise RuntimeError("Unexpected B4 MTP3 runner. Check the pinned core and MTP configuration")
     original = spec._build_attn_metadata
     old = qsa.build_qsa_metadata
     fast = DecodeMetadata(old, wide=True)
@@ -51,7 +51,7 @@ def draft_capture(runner, rank):
             ring = bool(extra.get("circular_buffer_size", 0))
             n = meta.num_reqs
             if (
-                n not in DRAFT
+                n not in widths
                 or n != meta.num_actual_tokens
                 or slots.numel() != 16384
                 or (not ring and extra["compress_ratio"] != 4)
@@ -76,7 +76,7 @@ def draft_capture(runner, rank):
         yield
     finally:
         del spec._build_attn_metadata
-    expected = {(i, n, k) for i in (1, 2) for n in DRAFT for k in ("ring", "compressed")}
+    expected = {(i, n, k) for i in (1, 2) for n in widths for k in ("ring", "compressed")}
     if captured != expected:
         raise RuntimeError(f"Incomplete B4 draft QSA capture, missing {sorted(expected - captured)}")
     print(f"B4_DRAFT_CAPTURE rank={rank} QSA={len(captured)}", flush=True)
@@ -93,6 +93,7 @@ class B4Step:
     def __init__(self, runner, rank, check):
         self.r = runner
         self.rank = rank
+        self.verify_experts = None
         self.check = check
         self.original = runner._prepare_inputs_impl
         self.orig_sample = runner.sample
@@ -112,17 +113,17 @@ class B4Step:
             or mr.lmhead_tp_enable()
             or self.ref is None
         ):
-            raise RuntimeError("B4 V2 expects standard TP, MTP3, PP1/DP1, no LoRA")
+            raise RuntimeError("B4 expects standard TP, MTP3, PP1/DP1, no LoRA")
         self.skip = runner._can_skip_spec_cpu_length_sync()
         if not self.skip:
-            raise RuntimeError("B4 V2 needs MRV2 device lengths. Use full without --b4-v2")
+            raise RuntimeError("B4 needs MRV2 device lengths. Check the pinned core and async configuration")
         models = [
             m
             for m in runner.model.modules()
             if hasattr(m, "lm_head") and hasattr(m, "logits_processor") and hasattr(m, "get_mtp_target_hidden_states")
         ]
         if len(models) != 1:
-            raise RuntimeError("B4 V2 expected one Qwen4 target head")
+            raise RuntimeError("B4 expected one Qwen4 target head")
         self.head = h = models[0].lm_head
         self.proc = p = models[0].logits_processor
         if not (
@@ -136,7 +137,7 @@ class B4Step:
             and p.scale == 1.0
             and p.org_vocab_size == VOCAB
         ):
-            raise RuntimeError("B4 V2 requires the original unpadded 248320-token head")
+            raise RuntimeError("B4 requires the original unpadded 248320-token head")
         print(f"B4_STEP_READY TP{self.tp} rank={rank} shard={self.cols} tiles={self.tiles} verify={check}", flush=True)
 
     def prepare(self, scheduler_output, batch_req_state, batch_desc):
@@ -199,6 +200,8 @@ class B4Step:
         )
 
     def sample(self, hidden_states, input_batch, grammar_output):
+        if self.verify_experts is not None:
+            self.verify_experts()
         b = input_batch
         current = self.current
         self.current = None
@@ -349,11 +352,12 @@ class B4Step:
 
 
 class B4Worker(PackWideWorker):
+    draft_widths = DRAFT
     verify_step = False
 
     def compile_or_warm_up_model(self):
         torch.ops.load_library(str(library()))
-        with draft_capture(self.model_runner, self.rank):
+        with draft_capture(self.model_runner, self.rank, self.draft_widths):
             result = super().compile_or_warm_up_model()
         self.b4step = B4Step(self.model_runner, self.rank, self.verify_step)
         self.model_runner._prepare_inputs_impl = self.b4step.prepare
@@ -373,4 +377,36 @@ class B4Worker(PackWideWorker):
 
 
 class B4VerifyWorker(B4Worker):
+    verify_step = True
+
+
+class B4V3NativeWorker(B4Worker):
+    draft_widths = DRAFT_V3
+
+    def compile_or_warm_up_model(self):
+        from b4_graph import attach
+
+        result = super().compile_or_warm_up_model()
+        attach(self.model_runner.cudagraph_manager)
+        attach(self.model_runner.speculator.prefill_cudagraph_manager, draft=True)
+        return result
+
+
+class B4V3NativeVerifyWorker(B4V3NativeWorker):
+    verify_step = True
+
+
+class B4V3Worker(B4V3NativeWorker):
+    def compile_or_warm_up_model(self):
+        from b4_experts import Capture
+
+        self.experts = Capture(self.model_runner, self.rank, self.verify_step)
+        with self.experts.during():
+            result = super().compile_or_warm_up_model()
+        if self.experts.errors is not None:
+            self.b4step.verify_experts = self.experts.check
+        return result
+
+
+class B4V3VerifyWorker(B4V3Worker):
     verify_step = True

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local Qwen4 serving on dedicated A2 TP4/8 or A3 TP2 devices."""
+"""Local Qwen4 serving on dedicated A2 TP2/4/8 or A3 TP2 devices."""
 
 import argparse
 import json
@@ -25,15 +25,24 @@ def options(args):
     return wide, window, decode, metadata, pack
 
 
+def b4(args):
+    return getattr(args, "b4_v2", False) or getattr(args, "b4_v3", False)
+
+
 def validate_b4(args):
-    if getattr(args, "verify_step", False) and (not getattr(args, "b4_v2", False) or args.mode != "full"):
-        raise ValueError("--verify-step requires full --b4-v2")
-    if not getattr(args, "b4_v2", False):
+    v3 = getattr(args, "b4_v3", False)
+    if getattr(args, "no_b4_moe", False) and not v3:
+        raise ValueError("--no-b4-moe requires --b4-v3")
+    if v3 and getattr(args, "b4_v2", False):
+        raise ValueError("Select one B4 version")
+    if getattr(args, "verify_step", False) and (not b4(args) or args.mode != "full"):
+        raise ValueError("--verify-step requires full --b4-v2 or --b4-v3")
+    if not b4(args):
         return
-    if args.tp not in (4, 8) or args.mode not in ("check", "full"):
-        raise ValueError("--b4-v2 requires check or full with B4 TP4/8")
+    if args.tp not in ((2, 4, 8) if v3 else (4, 8)) or args.mode not in ("check", "full"):
+        raise ValueError("B4 requires check or full with V2 TP4/8 or V3 TP2/4/8")
     if any(getattr(args, k, False) for k in ("stock_graph", "legacy_full", "no_qsa_pack", "qsa_decode")):
-        raise ValueError("--b4-v2 requires integrated full graphs and wide QSA packing")
+        raise ValueError("B4 requires integrated full graphs and wide QSA packing")
 
 
 def command(args):
@@ -104,24 +113,34 @@ def command(args):
         else:
             worker = "WideQsaWorker" if wide_kernel else "QsaWorker"
         cmd.extend(["--worker-cls", "hybrid_tp2.HybridWorker" if args.tp == 2 else "qsa_serve." + worker])
-    if getattr(args, "b4_v2", False):
-        from b4_contract import DECODE, PREFILL
+    if b4(args):
+        from b4_contract import DECODE, PREFILL, PREFILL_V3
+
+        v3 = getattr(args, "b4_v3", False)
 
         cmd[cmd.index("--no-async-scheduling")] = "--async-scheduling"
-        cmd[cmd.index("--scheduler-cls") + 1] = "b4_window.B4Window"
+        cmd[cmd.index("--scheduler-cls") + 1] = "b4_window.B4V3Window" if v3 else "b4_window.B4Window"
         cmd[cmd.index("--worker-cls") + 1] = (
             "b4_runtime.B4VerifyWorker" if getattr(args, "verify_step", False) else "b4_runtime.B4Worker"
         )
+        if v3:
+            cmd.extend(["--prefix-cache-retention-interval", "1792"])
+            name = "b4_runtime.B4V3"
+            if getattr(args, "no_b4_moe", False):
+                name += "Native"
+            cmd[cmd.index("--worker-cls") + 1] = name + (
+                "VerifyWorker" if getattr(args, "verify_step", False) else "Worker"
+            )
         cmd[cmd.index("--compilation-config") + 1] = json.dumps(
             {
-                "prefill_cudagraph_capture_token_sizes": PREFILL,
+                "prefill_cudagraph_capture_token_sizes": PREFILL_V3 if v3 else PREFILL,
                 "decode_cudagraph_capture_request_sizes": DECODE,
             }
         )
     return cmd
 
 
-def check_install(tp):
+def check_install(tp, b4_v3=False):
     import torch
     import torch_npu
     import vllm
@@ -129,11 +148,12 @@ def check_install(tp):
     from vllm_ascend import _build_info
     from vllm_ascend.device.device_config import check_ascend_device_type
 
-    platform = "A3" if tp == 2 else "A2"
-    site = (Path(__file__).resolve().parents[2] / ("build/q4a3/site" if tp == 2 else "build/q4a2/site")).resolve()
+    a3 = tp == 2 and not b4_v3
+    platform = "A3" if a3 else "A2"
+    site = (Path(__file__).resolve().parents[2] / ("build/q4a3/site" if a3 else "build/q4a2/site")).resolve()
     if not Path(_build_info.__file__).resolve().is_relative_to(site) or _build_info.__device_type__ != platform:
         raise RuntimeError(f"Wrong {platform} installation: {_build_info.__file__}")
-    if tp in (2, 8):
+    if tp in (2, 8) or b4_v3:
         from refresh import verify
 
         verify(site)
@@ -144,7 +164,7 @@ def check_install(tp):
         )
     for index in range(tp):
         name = torch.npu.get_device_name(index)
-        if not name.lower().startswith(("ascend910_93", "ascend910c") if tp == 2 else "ascend910b4"):
+        if not name.lower().startswith(("ascend910_93", "ascend910c") if a3 else "ascend910b4"):
             raise RuntimeError(f"Unexpected TP{tp} hardware, got {name}")
         print(index, name, flush=True)
     check_ascend_device_type()
@@ -169,6 +189,10 @@ def main():
     group.add_argument("--qsa-wide", action="store_true", help="Enable QSA for variable-width batches up to 16K rows")
     group.add_argument("--qsa-decode", action="store_true", help="Enable the optional AscendC decode metadata worker")
     parser.add_argument("--benchmark", action="store_true", help="Enable cache reset only for the isolated test server")
+    parser.add_argument(
+        "--no-b4-moe", action="store_true", help="Disable the small target decode TP expert path in B4 V3"
+    )
+    parser.add_argument("--b4-v3", action="store_true", help="A2 B4 TP2/4/8 async MTP3 with extended graphs")
     parser.add_argument("--b4-v2", action="store_true", help="Enable B4 TP4/8 async scheduling and fused MTP3 steps")
     parser.add_argument(
         "--verify-step", action="store_true", help="Compare each accelerated B4 step to MRV2 before use"
@@ -179,12 +203,12 @@ def main():
         validate_b4(args)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.tp == 2:
+    if args.tp == 2 and not args.b4_v3:
         os.environ["Q4_A3_LAYOUT"] = "1"
     else:
         os.environ.pop("Q4_A3_LAYOUT", None)
     wide, window, decode, metadata, pack = options(args)
-    if args.tp == 2 and (not bundled(args) or not metadata or not pack):
+    if args.tp == 2 and not args.b4_v3 and (not bundled(args) or not metadata or not pack):
         parser.error("TP2 requires the integrated A3 full worker")
     if (args.legacy_full or args.stock_graph or args.no_qsa_pack) and args.mode != "full":
         parser.error("Full override requested for a different mode")
@@ -193,14 +217,18 @@ def main():
     if (args.qsa_decode or args.qsa_wide or args.qsa_pack) and args.mode != "full":
         parser.error("QSA worker options require full mode")
     if args.mode == "check":
-        check_install(args.tp)
+        check_install(args.tp, args.b4_v3)
         from probe import check
 
-        if args.b4_v2:
+        if b4(args):
             from b4_contract import library
 
             library()
             check(args.kernel, args.tp, b4_v2=True)
+            if args.b4_v3 and not args.no_b4_moe:
+                from probe import check_experts
+
+                check_experts(args.tp)
         else:
             check(args.kernel, args.tp)
         return
@@ -212,15 +240,17 @@ def main():
         return
     if not args.model.is_absolute() or not (args.model / "config.json").is_file():
         parser.error("Provide an absolute local model path with config.json")
-    check_install(args.tp)
-    if args.b4_v2:
+    check_install(args.tp, args.b4_v3)
+    if b4(args):
         from b4_contract import library
 
         library()
     if bundled(args):
         from refresh import verify
 
-        site = Path(__file__).resolve().parents[2] / ("build/q4a3/site" if args.tp == 2 else "build/q4a2/site")
+        site = Path(__file__).resolve().parents[2] / (
+            "build/q4a3/site" if args.tp == 2 and not args.b4_v3 else "build/q4a2/site"
+        )
         verify(site)
         ext = site / "vllm_ascend/models/qwen4_exp/_textgr"
         if not all((ext / name).is_file() for name in ("bridge.so", "Dnkv.so", "Pgv.so", "M64.so")):

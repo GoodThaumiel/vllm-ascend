@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 full serving with the pinned MRV2 engine and one pending verification batch."""
 
+import math
+import time
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 
+from b4_boundary import boundary
 from b4_contract import TP_SIZES
 from prompt_window import PromptWindow
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -63,9 +66,9 @@ class B4Window(PromptWindow, AsyncScheduler):
             and cfg.max_concurrent_batches == 2
             and cfg.speculative_config.num_speculative_tokens == 3
         ):
-            raise RuntimeError("B4 V2 requires async MTP3, TP4/8, PP1 DP1 and two physical slots")
+            raise RuntimeError("B4 requires async MTP3, TP2/4/8, PP1 DP1 and two physical slots")
         if sha256(Path(core.__file__).read_bytes()).hexdigest() != ENGINE_SHA:
-            raise RuntimeError("B4 relay requires vLLM 65ada0c40 unmodified core.py. Omit --b4-v2 for stock full")
+            raise RuntimeError("B4 relay requires vLLM 65ada0c40 unmodified core.py. Check the pinned core version")
         old = core.EngineCore.step_with_batch_queue
         if getattr(old, "b4_relay", False) or old is not core.EngineCoreProc.step_with_batch_queue:
             raise RuntimeError("Unexpected engine dispatch")
@@ -102,3 +105,119 @@ class B4Window(PromptWindow, AsyncScheduler):
         return super()._mamba_block_aligned_split(
             request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
         )
+
+
+class B4V3Window(B4Window):
+    """Use uncached prompt rows to bound low-load admission delay."""
+
+    _initial = False
+    _cold_rid = None
+
+    def _configure_rewrite(self):
+        super()._configure_rewrite()
+        co = self.kv_cache_manager.coordinator
+        if not (
+            self.cache_config.prefix_cache_retention_interval == co.retention_interval == 1792
+            and co.scheduler_block_size == 896
+        ):
+            raise RuntimeError("B4 V3 requires 1792 retention with 896-token blocks")
+
+    def _mamba_block_aligned_split(
+        self, request, num_new_tokens, num_new_local_computed_tokens=0, num_external_computed_tokens=0
+    ):
+        args = (request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens)
+        clipped = super()._mamba_block_aligned_split(*args)
+        action = boundary(
+            request,
+            self.block_size,
+            num_new_tokens,
+            clipped,
+            num_new_local_computed_tokens,
+            num_external_computed_tokens,
+            self._initial,
+            self._cold_rid,
+        )
+        if action == 1:
+            self._cold_rid = request.request_id
+            return 2 * self.block_size
+        if action == 2:
+            self._omitted[request.request_id] = (2, 3)
+            return num_new_tokens
+        return clipped
+
+    def _admission(self, running, waiting):
+        total = running + waiting
+        target = min(14, max(2, round(total * 0.47)))
+        if (
+            not running
+            or not waiting
+            or total > 8
+            or self.kv_holding_waiting
+            or self.async_kv_waiting
+            or self.num_waiting_for_streaming_input
+            or len(self.waiting) != waiting
+            or any(req.is_prefill_chunk for req in self.running)
+            or any(req.resumable or req.num_computed_tokens for req in self.waiting)
+        ):
+            return target, False
+        rows = running * 4 + sum(
+            max(1, req.num_prompt_tokens - self.kv_cache_manager.get_num_cached_tokens(req)) for req in self.waiting
+        )
+        if rows < 512 or rows > 896:
+            target = max(target, min(4, math.ceil(total * 0.55)))
+        return target, 640 <= rows <= 896 and self._deferred_steps > 0
+
+    def schedule(self, throttle_prefills=False):
+        if not hasattr(self, "_state_groups"):
+            self._configure_rewrite()
+        running, waiting = self.get_request_counts()
+        now = time.monotonic()
+        self._initial = not running and waiting == 1
+        if not running:
+            self._cold_rid = None
+        target, stop = self._admission(running, waiting)
+        eligible = (
+            running > 0
+            and 0 < waiting < target
+            and not self.kv_holding_waiting
+            and not self.async_kv_waiting
+            and not any(req.is_prefill_chunk for req in self.running)
+        )
+        if eligible and self._first_defer is None:
+            self._first_defer = now
+        defer = eligible and not stop and self._deferred_steps < 6 and now - self._first_defer < 0.340
+        previous = self.max_num_active_reqs
+        self._omitted = {}
+        self.max_num_active_reqs = self._window(running, waiting, previous)
+        if defer:
+            # Temporarily disallow new admissions. Backlogged KV loads and
+            # in-progress prefill chunks have priority over this optimization.
+            self._deferred_steps += 1
+            self.max_num_active_reqs = min(self.max_num_active_reqs, running)
+        else:
+            self._deferred_steps = 0
+            self._first_defer = None
+        try:
+            output = AsyncScheduler.schedule(self, throttle_prefills=throttle_prefills)
+        finally:
+            self.max_num_active_reqs = previous
+        # Check before executing the batch. Never publish a recurrent checkpoint
+        # for a boundary where the forward has not actually written a state.
+        for rid, (lo, hi) in self._omitted.items():
+            if rid not in output.num_scheduled_tokens:
+                continue
+            for manager in self._state_groups:
+                slots = manager.req_to_blocks[rid]
+                if len(slots) <= hi or slots[hi].is_null or not all(slots[j].is_null for j in range(lo, hi)):
+                    raise RuntimeError("Unexpected recurrent checkpoint allocation")
+        if self._cold_rid is not None:
+            rid = self._cold_rid
+            tokens = output.num_scheduled_tokens.get(rid, 0)
+            if self._initial and tokens:
+                if tokens != 1792 or any(
+                    not g.req_to_blocks[rid][0].is_null or g.req_to_blocks[rid][1].is_null for g in self._state_groups
+                ):
+                    raise RuntimeError("Invalid initial recurrent checkpoint")
+            elif tokens or self._initial:
+                self._cold_rid = None
+        return output

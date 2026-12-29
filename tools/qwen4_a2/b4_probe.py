@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Distributed preflight for the two B4 shard geometries. All reference tensors stay on CPU."""
+"""Distributed preflight for all three B4 shard geometries. All reference tensors stay on CPU."""
 
 import torch
 import torch.distributed as dist
