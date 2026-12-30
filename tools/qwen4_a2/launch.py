@@ -32,6 +32,13 @@ def b4(args):
 def validate_b4(args):
     v3 = getattr(args, "b4_v3", False)
     folder = getattr(args, "profile_dir", None)
+    pending = getattr(args, "pending", None)
+    probe = getattr(args, "engine_probe", False)
+    if pending is not None or probe:
+        if not v3 or args.mode != "full" or pending not in (None, 1, 2):
+            raise ValueError("--pending and --engine-probe require full --b4-v3")
+        if probe and folder is None:
+            raise ValueError("--engine-probe requires --benchmark --profile-dir")
     if folder is not None and (
         not folder.is_absolute()
         or not bundled(args)
@@ -135,6 +142,10 @@ def command(args):
             "b4_runtime.B4VerifyWorker" if getattr(args, "verify_step", False) else "b4_runtime.B4Worker"
         )
         if v3:
+            pending = getattr(args, "pending", None) or 1
+            probe = getattr(args, "engine_probe", False)
+            scheduler = "B4V3" + ("Two" if pending == 2 else "") + ("Probe" if probe else "") + "Window"
+            cmd[cmd.index("--scheduler-cls") + 1] = "b4_window." + scheduler
             cmd.extend(["--prefix-cache-retention-interval", "1792"])
             name = "b4_runtime.B4V3"
             if getattr(args, "no_b4_moe", False):
@@ -221,6 +232,8 @@ def main():
     parser.add_argument(
         "--no-b4-moe", action="store_true", help="Disable the small target decode TP expert path in B4 V3"
     )
+    parser.add_argument("--pending", type=int, choices=(1, 2), help="B4 V3 outstanding batch cap (default 1)")
+    parser.add_argument("--engine-probe", action="store_true", help="Time EngineCore during the events wave only")
     parser.add_argument("--b4-v3", action="store_true", help="A2 B4 TP2/4/8 async MTP3 with extended graphs")
     parser.add_argument("--b4-v2", action="store_true", help="Enable B4 TP4/8 async scheduling and fused MTP3 steps")
     parser.add_argument(

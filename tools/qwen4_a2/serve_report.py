@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from statistics import mean, median
 
+import b4_engine_report as engine_report
 import b4_profile_check as check
 import b4_step_gaps as gaps
 import serve_trace as tr
@@ -202,6 +203,8 @@ tr:hover{background:#c1e9e7}h2{margin-top:32px}b{color:#993414}</style>""",
         f"<h1>Qwen4 · 910B4 TP{key['tp']} · {fmt(key['worker'])}</h1>",
         "<p>BF16 · MTP3 · Query Rewrite · 毫秒。PC、MTP、valid_stop 为 0–1 比例。空值表示未采到。</p>",
     ]
+    if key.get("engine_probe"):
+        parts.append(f"<p>EngineCore · pending={key['pending']} · 详见 engine.json 和 engine_gaps.csv。</p>")
     parts.extend("<p><b>" + fmt(w) + "</b></p>" for w in key["warnings"])
     for title, desc, rows, fields in [
         (
@@ -276,6 +279,7 @@ def report(base, do_export=False):
     warnings = []
     if not plan.get("complete"):
         warnings.append("采集未完整结束，仅报告已保存波次")
+    engines = {}
     checks = check.header(plan)
     intervals = gaps.header(plan)
     tables["clean"] = [run["clean"] for run in plan["runs"]]
@@ -309,6 +313,20 @@ def report(base, do_export=False):
                     row[f"{kind}_{p}_ms"] = t
             tables["step_gaps"].append(row)
         if wave == "events":
+            if plan.get("engine_probe"):
+                try:
+                    if not item["all_recorded_batches_paired"] or item["unexplained_steps"]:
+                        raise ValueError("unpaired batches")
+                    summary, joined = engine_report.join(c, read(folder / "engine.json"), records, plan["pending"])
+                    engines[str(c)] = summary
+                    tables["engine_gaps"].extend(joined)
+                    if plan["pending"] == 2 and not summary["queued_targets"]:
+                        warnings.append(f"C{c} pending=2 未观察到第二批在途")
+                    if summary["final_queue"]:
+                        warnings.append(f"C{c} 插桩结束时仍有在途批次，尾部回收未完整记录")
+                except (KeyError, ValueError, TypeError, OSError) as exc:
+                    engines[str(c)] = {"error": str(exc) if type(exc) is ValueError else type(exc).__name__}
+                    warnings.append(f"C{c} EngineCore 无法配对，请查看 report/engine.json")
             for phase, g in item.get("paired_only", {}).items():
                 tables["graph_hits"].append(
                     dict(
@@ -369,6 +387,8 @@ def report(base, do_export=False):
         clean=tables["clean"],
         wave_counters=tables["counters"],
         audit=tables["audit"],
+        pending=plan.get("pending"),
+        engine_probe=plan.get("engine_probe", False),
         graph_hits=tables["graph_hits"],
         step_gaps=tables["step_gaps"],
         phases=tables["phases"],
@@ -388,11 +408,17 @@ def report(base, do_export=False):
         "steps",
         "audit",
         "graph_hits",
+        "engine_gaps",
         "step_gaps",
         *detail_names,
         *("partial_" + k for k in detail_names),
     ):
         save(folder, name, tables[name])
+    if engines:
+        data = dict(pending=plan["pending"], stats="p50,p95,max in ms", runs=engines)
+        (folder / "engine.json").write_text(json.dumps(data, allow_nan=False) + "\n", encoding="utf-8")
+    else:
+        (folder / "engine.json").unlink(missing_ok=True)
     for name, data in (("check", checks), ("gaps", intervals)):
         (folder / f"{name}.json").write_text(
             json.dumps(data, allow_nan=False, ensure_ascii=False) + "\n", encoding="utf-8"

@@ -84,6 +84,14 @@ def capture(opts):
         raise RuntimeError("Check TP, idle workers, and --out directly under the server's --profile-dir")
     if len({x["worker"] for x in info}) != 1:
         raise RuntimeError("Worker class differs across ranks")
+    settings = {(x.get("engine_probe", False), x.get("pending")) for x in info}
+    if len(settings) != 1:
+        raise RuntimeError("Inconsistent EngineCore settings")
+    probe, pending = settings.pop()
+    if getattr(opts, "expect_pending", None) is not None and (not probe or pending != opts.expect_pending):
+        raise RuntimeError("Check server --engine-probe and --pending against --expect-pending")
+    if probe:
+        print("EngineCore probe enabled for events, pending", pending, flush=True)
     opts.out.mkdir(mode=0o700)
     plan = dict(
         schema="q4_serving_1",
@@ -94,6 +102,8 @@ def capture(opts):
         input_sha256=hashlib.sha256(source).hexdigest(),
         concurrency=opts.concurrency,
         worker=info[0]["worker"],
+        engine_probe=probe,
+        pending=pending,
         devices=[item["device"] for item in info],
         versions={k: info[0][k] for k in ("torch", "torch_npu", "vllm")},
         runs=[],
@@ -107,6 +117,16 @@ def capture(opts):
         n = opts.requests or min(c * 10, 320)
         (opts.out / f"c{c}").mkdir()
         clean = replay.wave(opts.port, c, data, count=n)
+        if probe:
+            # Only the offline pair checker reads this private file. Never include
+            # individual hashes, input text or output text in the shared summary.
+            write(
+                opts.out / f"c{c}/clean_local.json",
+                [
+                    {k: r[k] for k in ("i", "cap", "digest", "intent", "finish", "out", "cached", "n")}
+                    for r in clean["rows"]
+                ],
+            )
         row = dict(c=c, requests=n, clean=replay.summarize([clean], c))
         plan["runs"].append(row)
         write(opts.out / "plan.json", plan)
@@ -120,6 +140,8 @@ def capture(opts):
             return replay.wave(opts.port, c, data, count=n)
 
         wave, count = run_capture(opts.port, folder, opts.tp, "events", 0, 0, send)
+        if probe and not (folder / "events/engine.json").is_file():
+            raise RuntimeError("Missing EngineCore events file")
         batches = json.loads((folder / "events/rank0/boundaries.json").read_text())["batches"]
         row["events"] = dict(captured=count, metrics=replay.summarize([wave], c))
         write(opts.out / "plan.json", plan)
@@ -148,6 +170,7 @@ def main():
     p.add_argument("--requests", type=int, help="Per wave, defaults to min(10*C,320)")
     p.add_argument("--start-step", type=int, help="Zero-based step, defaults to automatic selection")
     p.add_argument("--trace-steps", type=int, default=8, help="Continuous steps, 0 profiles the entire wave")
+    p.add_argument("--expect-pending", type=int, choices=(1, 2), help="Require this server probe setting before replay")
     p.add_argument("--events-only", action="store_true", help="Skip the heavy CPU/NPU trace")
     a = p.parse_args()
     if (

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 full serving with the pinned MRV2 engine and one pending verification batch."""
+"""Qwen4 full serving with the pinned MRV2 engine and a selectable verification queue depth."""
 
 import math
 import time
@@ -53,6 +53,9 @@ def relay(scheduler, original):
 class B4Window(PromptWindow, AsyncScheduler):
     """Reuse the regular full prompt policy, then dispatch through AsyncScheduler."""
 
+    pending = 1
+    engine_probe = False
+
     def __init__(self, *args, **kwargs):
         from vllm.v1.engine import core
 
@@ -75,8 +78,17 @@ class B4Window(PromptWindow, AsyncScheduler):
         super().__init__(*args, **kwargs)
         # Local serve starts one engine per process. Remove this adapter when
         # upstream separates the physical queue size from the submission cap.
-        core.EngineCore.step_with_batch_queue = relay(self, old)
-        print(f"B4_RELAY TP{p.tensor_parallel_size} slots=2 pending=1", flush=True)
+        if self.pending == 1:
+            core.EngineCore.step_with_batch_queue = relay(self, old)
+        # pending=2 retains the unmodified vLLM two-slot method, including
+        # deferred steps and queue draining. No change to physical buffers.
+        if self.engine_probe:
+            from b4_engine_probe import install
+
+            install(core.EngineCore, self, cfg.profiler_config.torch_profiler_dir, self.pending)
+        print(
+            f"B4_RELAY TP{p.tensor_parallel_size} slots=2 pending={self.pending} probe={self.engine_probe}", flush=True
+        )
 
     def _configure_rewrite(self):
         state = [m for m in self.kv_cache_manager.coordinator.single_type_managers if isinstance(m, MambaManager)]
@@ -221,3 +233,15 @@ class B4V3Window(B4Window):
             elif tokens or self._initial:
                 self._cold_rid = None
         return output
+
+
+class B4V3TwoWindow(B4V3Window):
+    pending = 2
+
+
+class B4V3ProbeWindow(B4V3Window):
+    engine_probe = True
+
+
+class B4V3TwoProbeWindow(B4V3TwoWindow):
+    engine_probe = True

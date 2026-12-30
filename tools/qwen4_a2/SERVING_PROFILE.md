@@ -109,3 +109,40 @@ python3 tools/qwen4_a2/b4_step_gaps.py "$out" > gaps.json
 - `alignment=all` 表示全部标记通过校验。内层标记冲突时，`stage` 只校验切段所需的 execute、sample_tokens、mtp 起止和必要的零点参考，保留首次失败原因。两条路径都要求时间严格递增，最大误差不超过 2 μs，中位误差不超过 0.5 μs。阶段边界无法匹配时不插值。
 - `gaps.json` 仅在连续有效步间计算 sample_tokens 结束到下一次 execute 开始的间隔。先在单个 rank 内计算，再逐步取各 rank 中位数，最后按转换类型汇总 P50、P95 和最大值。F、P、E 分别表示 FULL、PIECEWISE 和 Eager。保留负数并计数以便诊断时钟异常。两个时钟的差值不可相加。
 - `segments.csv` 的 `to_next_step` 表示前一步结束后的设备窗口。用同一步 `runtime.csv` 的 `to_next_step` 检查此间启动的 Host API。两者可能异步重叠。详细 trace 窗口和整波 events 独立采集，不能逐步强配。
+
+## 6. EngineCore 轻量插桩与 pending 对照
+
+已有 B4 V3 完整编译产物时只需拉取代码并重启测试服务。支持 TP2、TP4、TP8。默认 `pending=1` 保持现有策略。实验档 `pending=2` 使用固定版本 vLLM 的原生双槽队列。两者均开启异步调度，保留物理双缓冲、MTP3、图档位、KV 和准入策略。不要在同一进程内热切换。
+
+在专用测试资源上依次运行两组，两组都使用相同的可见卡、权重和请求顺序。示例沿用已经设置的设备列表。先在服务端终端设置 `p=1`，第二次仅改成 `p=2`。使用已有服务的本地权重路径。
+
+```bash
+p=1
+bash tools/qwen4_a2/run.sh full --tp 4 --b4-v3 --benchmark \
+    --model /home/Qwen4-35B-A3B --profile-dir /tmp/q4prof \
+    --pending "$p" --engine-probe
+```
+
+确认日志出现 `B4_RELAY TP4 slots=2 pending=1 probe=True` 或相应的 2。服务就绪后在第二个终端设置相同的 p。输出目录必须是新的。不要加 `--verify-step`。启用开发接口的服务只绑定本机，采集时不要接入其他客户端。
+
+```bash
+p=1
+out=/tmp/q4prof/pending-$p
+python3 tools/qwen4_a2/serve_profile.py /data/flat.json \
+    --tp 4 --out "$out" --expect-pending "$p" --concurrency 1 5 8 --events-only
+python3 tools/qwen4_a2/serve_report.py "$out"
+```
+
+收到 Saved 后可退出本组测试服务。重复以上两段并在两个终端都设置 `p=2`。两组跑完后本地汇总。
+
+```bash
+python3 tools/qwen4_a2/b4_engine_report.py \
+    /tmp/q4prof/pending-1 /tmp/q4prof/pending-2 > pending.json
+```
+
+- `--expect-pending` 在发请求前验证实际服务的档位与插桩开关。只在 events 波挂钩，结束后恢复。无逐步设备同步或逐步写文件。clean 波用于 E2E、P95、TTFT、TPOT、TPS、PC、MTP、停止质量和长度；events 波用于解释机制。首轮每档仅一波，建议再逆序复验。
+- 只需回传 `pending.json`。其中 `clean_change_pct` 为 2 相对 1 的 E2E 变化，负值表示降低。按相同请求位置统计输出文本、长度、停止原因和缓存量的一致数。意图仅比较双方有效的意图字段。仅用于本地配对的 `c*/clean_local.json` 含逐请求哈希，保留在内网。脚本会检查数据集、顺序、环境版本、TP 和设备型号，实际权重、物理设备和机器负载需自行保持一致。
+- `peak` 含空调用，`queued_targets` 统计上一个有效批次尚在队列时提交下个有效批次的次数。这不能证明两个 NPU forward 并行。若为 0，不能宣称已实现目标批次重叠。检查 `final_queue` 判断尾部是否尚未完成回收。
+- `report/engine.json` 含每个阶段的调用次数、墙钟及执行线程 CPU 时长，数组按 P50、P95、最大值排列，单位 ms。schedule、execute、sample、wait、update、enqueue、post、inputs 分别记录调度、两次异步提交、结果等待、状态更新、输出入队、步后处理和输入队列处理。wait 可能包含运行中的设备工作和新请求处理，enqueue 只覆盖本进程入队。GC 计时可与其他阶段重叠。
+- `report/engine_gaps.csv` 将同机 EngineCore 调用裁剪到各 rank 的 Host 步间窗口。仅连接相邻有效步。按调度对象和 Future 关联回收步，另核对 worker 步号、请求数和实际行数。每个转换先按 rank 取中位数。`ge5` 指设备 Event 间隔至少 5 ms 的次数。`next_submit_ms` 是前一步 worker 采样返回至下次提交开始的有符号间隔，负值表示提前提交。`submit_to_worker_ms` 含排队、传递和 worker 等待，不能当作纯 IPC。`wait_ms` 等为与该 Host 窗口的交集，各阶段不能直接换算成可节省的设备时间。
+- 若配对失败，保留 `plan.json` 和 `report/engine.json` 的错误信息。此前没有开启 EngineCore 插桩的采集无法补算这些阶段。新实验不需要 CANN 导出。
