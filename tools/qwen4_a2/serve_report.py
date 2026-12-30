@@ -8,9 +8,12 @@ import json
 import math
 import os
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 from statistics import mean, median
 
+import b4_profile_check as check
+import b4_step_gaps as gaps
 import serve_trace as tr
 
 
@@ -39,39 +42,6 @@ def save(folder, name, rows):
         w = csv.DictWriter(f, fields)
         w.writeheader()
         w.writerows(rows)
-
-
-def load_wave(folder, tp, expected):
-    data = []
-    baseline = None
-    for rank in range(tp):
-        rank_dir = folder / f"rank{rank}"
-        record = read(rank_dir / "boundaries.json")
-        batches = record["batches"]
-        if (
-            record["rank"] != rank
-            or not batches
-            or len(batches) != expected
-            or (baseline is not None and batches != baseline)
-        ):
-            raise ValueError(f"{folder.name} rank {rank}: missing steps or different batch geometry")
-        baseline = [dict(b) for b in batches]
-        ids = [b["step"] for b in batches]
-        if ids != list(range(ids[0], ids[0] + len(ids))):
-            raise ValueError("Discontinuous batch steps")
-        keyed = groups(record["parts"], "step")
-        if set(keyed) != {(s,) for s in ids}:
-            raise ValueError("Incomplete worker timing")
-        for b in batches:
-            parts = keyed[b["step"],]
-            names = [x["part"] for x in parts]
-            if names.count("execute") != 1 or names.count("sample_tokens") != 1:
-                raise ValueError("Incomplete execute/sample pair")
-            b["route"] = "full" if "full" in names else "piecewise" if "piece" in names else "eager"
-            if not 0 <= b["pre"] <= b["n"] or b["n"] < 1 or not 0 < b["actual"] <= b["padded"]:
-                raise ValueError("Bad MRV2 geometry")
-        data.append((rank_dir, record))
-    return data
 
 
 def events(c, wave, rank, record):
@@ -109,21 +79,16 @@ def phases(rows):
         yield row
 
 
-def export(folder, enabled):
-    if enabled:
-        from torch_npu.profiler.profiler import analyse
-
-        if not list(folder.rglob("kernel_details.csv")) or not list(folder.rglob("trace_view.json")):
-            analyse(str(folder), max_process_number=1, export_type="text")
-    files = list(folder.rglob("kernel_details.csv"))
-    if len(files) != 1 or not (files[0].parent / "trace_view.json").is_file():
-        raise ValueError("Missing or ambiguous CANN export. Run serve_report.py with --export in the A2 image")
-    return files[0].parent
-
-
 def api_rows(c, r, record, apis):
     batches = {b["step"]: b for b in record["batches"]}
-    scopes = sorted((p["start_ns"], p["end_ns"], p["step"], p["part"]) for p in record["parts"])
+    scopes = [(p["start_ns"], p["end_ns"], p["step"], p["part"]) for p in record["parts"] if p["step"] in batches]
+    starts = {step: a for a, _, step, name in scopes if name == "execute"}
+    scopes.extend(
+        (b, starts[step + 1], step, "to_next_step")
+        for _, b, step, name in list(scopes)
+        if name == "sample_tokens" and step + 1 in starts and b < starts[step + 1]
+    )
+    scopes.sort()
     buckets = defaultdict(list)
     active = []
     cursor = 0
@@ -156,20 +121,19 @@ def reduction(rows):
     return result
 
 
-def details(c, record, tasks, device, apis, tables):
+def details(c, trace, record, apis, segments, err):
     rank = record["rank"]
     batches = {b["step"]: b for b in record["batches"]}
-    windows, err = tr.intervals(record["parts"], device)
-    if not tasks or not any(windows[0][2] <= x.start < windows[-1][3] for x in tasks):
-        raise ValueError("No device tasks in the aligned interval")
+    tables = defaultdict(list)
     tables["runtime"].extend(api_rows(c, rank, record, apis))
-    for step, key, span, items in tr.segments(tasks, windows):
+    for step, key, span, items in segments:
         row = dict(c=c, rank=rank, **batches[step], scope=key)
         comm = list(tr.links(items))
         tables["communication"].extend({**row, **link} for link in comm)
         tables["operators"].extend({**row, **op} for op in tr.operators(items))
         tables["segments"].append(dict(**row, **span, **reduction(comm), alignment_error_us=err))
-    return err
+    for name, rows in tables.items():
+        trace[name].extend(rows)
 
 
 def aggregate(rows):
@@ -248,6 +212,25 @@ tr:hover{background:#c1e9e7}h2{margin-top:32px}b{color:#993414}</style>""",
             "prefill_ms decode_ms tps output_tokens pc mtp valid_stop capped",
         ),
         (
+            "主模型图命中",
+            "整波 events 的跨 rank 配对步数。命中含 FULL 和 PIECEWISE。Eager 时间占比按 rank 0 主模型 execute 计算。",
+            key["graph_hits"],
+            "c phase steps full piecewise eager hit_pct eager_execute_pct_rank0",
+        ),
+        (
+            "相邻步骤间隔",
+            "sample_tokens 结束到下一步 execute 开始。先取各 rank 中位数。Event 和 Host 不相加，间隔不等同于空闲。",
+            key["step_gaps"],
+            "c wave transition count event_p50_ms event_p95_ms event_max_ms "
+            "host_p50_ms host_p95_ms host_max_ms event_ge_5ms",
+        ),
+        (
+            "逐 rank 设备对齐",
+            "stage 仅使用分段所需的标记。未对齐的 rank 不计入设备统计。部分结果另存 partial_*.csv。",
+            key["audit"],
+            "c rank status alignment matched_edges expected_edges alignment_error_us tasks",
+        ),
+        (
             "分阶段与各 rank",
             "整波 Event 诊断。mean_ms 和 p95_ms 为 worker 步时延，子阶段存在包含关系。",
             key["phases"],
@@ -288,55 +271,87 @@ tr:hover{background:#c1e9e7}h2{margin-top:32px}b{color:#993414}</style>""",
 
 def report(base, do_export=False):
     plan = read(base / "plan.json")
-    if plan["schema"] != "q4_serving_1" or plan["tp"] not in (2, 4, 8):
-        raise ValueError("Expected q4_serving_1 and TP2/4/8")
     tp = plan["tp"]
     tables = defaultdict(list)
     warnings = []
     if not plan.get("complete"):
         warnings.append("采集未完整结束，仅报告已保存波次")
-    for run in plan["runs"]:
-        c = int(run["c"])
-        tables["clean"].append(run["clean"])
-        for wave in ("events", "trace"):
-            if wave not in run:
+    checks = check.header(plan)
+    intervals = gaps.header(plan)
+    tables["clean"] = [run["clean"] for run in plan["runs"]]
+    for c, wave, folder, item, records in check.waves(base, plan):
+        name = f"c{c}_{wave}"
+        checks["waves"][name] = item
+        intervals[name] = gaps.entry(records, item, wave == "trace")
+        if not item["all_recorded_batches_paired"]:
+            warnings.append(f"C{c} {wave} 只配对 {item['paired']}/{item['captured']} 个有效步，请核对 check.json")
+        if wave == "trace" and item["captured"] < item["requested"]:
+            warnings.append(f"C{c} trace 计划 {item['requested']} 次调用，记录 {item['captured']} 个有效批次")
+        if item.get("unexplained_steps"):
+            warnings.append(f"C{c} {wave} 有无法解释的缺步或孤立记录，命中率仅针对已配对批次")
+        if any(a.get("outside_batches", 0) for a in item["rank_audit"]):
+            warnings.append(f"C{c} {wave} 已排除不带 batch 的调用，详见 check.json")
+        for rank, record in enumerate(records):
+            tables["steps"].extend(events(c, wave, rank, record))
+            if record.get("wave_counters"):
+                tables["counters"].append(dict(c=c, wave=wave, rank=rank, **record["wave_counters"]))
+        missing = {"prefill", "mix", "decode"} - set(item.get("paired_only", {}))
+        if c == 1:
+            missing.discard("mix")
+        if missing:
+            warnings.append(f"C{c} {wave} 未覆盖 {', '.join(sorted(missing))}")
+        for transition, g in intervals[name].items():
+            if not isinstance(g, dict):
                 continue
-            if wave == "trace" and 0 < run[wave]["captured"] < run[wave]["requested"]:
-                warnings.append(f"C{c} trace 提前结束，按实际采样步数统计")
-            try:
-                data = load_wave(base / f"c{c}" / wave, tp, run[wave]["captured"])
-            except (KeyError, ValueError, OSError) as exc:
-                print("Wave error", str(exc))
-                warnings.append(f"C{c} {wave} 无法配对，{type(exc).__name__}")
-                continue
-            for rank, (_, record) in enumerate(data):
-                tables["steps"].extend(events(c, wave, rank, record))
-                if record.get("wave_counters"):
-                    tables["counters"].append(dict(c=c, wave=wave, rank=rank, **record["wave_counters"]))
-            missing = {"prefill", "mix", "decode"} - {b["phase"] for b in data[0][1]["batches"]}
-            if c == 1:
-                missing.discard("mix")
-            if missing:
-                warnings.append(f"C{c} {wave} 未覆盖 {', '.join(sorted(missing))}")
-            if wave != "trace":
-                continue
-            trace = defaultdict(list)
-            for rank, (folder, record) in enumerate(data):
-                try:
-                    out = export(folder, do_export)
-                    tasks, skip = tr.read_tasks(out)
-                    device, apis = tr.read_clock(out / "trace_view.json")
-                    error = details(c, record, tasks, device, apis, trace)
-                    tables["audit"].append(dict(c=c, rank=rank, alignment_error_us=error, tasks=len(tasks), **skip))
-                    print("trace", c, rank, len(tasks), "max error (us)", error, flush=True)
-                    del tasks, device, apis
-                except (KeyError, ValueError, RuntimeError, ImportError, OSError) as exc:
-                    print("Trace error", str(exc))
-                    warnings.append(f"C{c} rank {rank} 解析失败，整档不汇总设备 trace。{type(exc).__name__}")
-                    break
+            row = dict(c=c, wave=wave, transition=transition, count=g["count"], event_ge_5ms=g["event_ge_5ms"])
+            for kind in ("event", "host"):
+                for p, t in zip(("p50", "p95", "max"), g[kind + "_ms"]):
+                    row[f"{kind}_{p}_ms"] = t
+            tables["step_gaps"].append(row)
+        if wave == "events":
+            for phase, g in item.get("paired_only", {}).items():
+                tables["graph_hits"].append(
+                    dict(
+                        c=c,
+                        phase=phase,
+                        steps=g["steps"],
+                        hit_pct=g["hit_pct"],
+                        eager_execute_pct_rank0=g["eager_execute_pct_rank0"],
+                        **{k: g["routes"].get(k, 0) for k in ("full", "piecewise", "eager")},
+                    )
+                )
+            continue
+        trace = defaultdict(list)
+        check.check_trace(folder, item, records, do_export, partial(details, c, trace))
+        aligned = []
+        for a in item["rank_audit"]:
+            rank = a["rank"]
+            d = a["device"]
+            tables["audit"].append(
+                dict(
+                    c=c,
+                    rank=rank,
+                    alignment_error_us=d.get("worst_error_us"),
+                    **{
+                        k: d.get(k)
+                        for k in ("status", "tasks", "alignment", "matched_edges", "expected_edges", "all_edges_error")
+                    },
+                    **d.get("skipped", {}),
+                )
+            )
+            if d["status"] == "aligned":
+                aligned.append(rank)
             else:
-                for name, rows in trace.items():
-                    tables[name].extend(rows)
+                warnings.append(f"C{c} rank {rank} 设备解析失败，{d['status']}")
+        prefix = (
+            ""
+            if len(aligned) == tp and item["all_recorded_batches_paired"] and not item.get("unexplained_steps")
+            else "partial_"
+        )
+        if prefix and aligned:
+            warnings.append(f"C{c} 仅保留部分设备明细，rank {aligned}，见 partial_*.csv，不纳入完整 TP 汇总")
+        for table, rows in trace.items():
+            tables[prefix + table].extend(rows)
     tables["phases"] = list(phases([x for x in tables["steps"] if x["wave"] == "events"]))
     seg = aggregate(tables["segments"])
     if any(x["matched_wait"] != x["collectives"] or x["matched_transit"] != x["collectives"] for x in seg):
@@ -354,6 +369,8 @@ def report(base, do_export=False):
         clean=tables["clean"],
         wave_counters=tables["counters"],
         audit=tables["audit"],
+        graph_hits=tables["graph_hits"],
+        step_gaps=tables["step_gaps"],
         phases=tables["phases"],
         segments=seg,
         target_ranks=rank_summary(tables["segments"]),
@@ -363,8 +380,23 @@ def report(base, do_export=False):
     )
     folder = base / "report"
     folder.mkdir(exist_ok=True)
-    for name in ("clean", "counters", "phases", "steps", "communication", "runtime", "operators", "segments", "audit"):
+    detail_names = ("communication", "runtime", "operators", "segments")
+    for name in (
+        "clean",
+        "counters",
+        "phases",
+        "steps",
+        "audit",
+        "graph_hits",
+        "step_gaps",
+        *detail_names,
+        *("partial_" + k for k in detail_names),
+    ):
         save(folder, name, tables[name])
+    for name, data in (("check", checks), ("gaps", intervals)):
+        (folder / f"{name}.json").write_text(
+            json.dumps(data, allow_nan=False, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
     (folder / "key.json").write_text(
         json.dumps(key, allow_nan=False, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

@@ -6,8 +6,8 @@ from __future__ import annotations
 import csv
 import json
 import math
-import re
-from bisect import bisect_left
+import string
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from decimal import Decimal
 from statistics import median
@@ -31,7 +31,10 @@ def number(v):
 
 
 def safe(s):
-    return s if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:.<>-]{0,255}", s) else "other"
+    first = string.ascii_letters + "_"
+    if 1 <= len(s) <= 256 and s[0] in first and all(ch in first + string.digits + ":.<>-" for ch in s):
+        return s
+    return "other"
 
 
 def communications(file):
@@ -85,7 +88,7 @@ def read_tasks(folder):
                     continue
                 tasks.append(Task(a, d, safe(name.split("__")[0]), core, comm=comm.get(name)))
             else:
-                shape = re.sub("[^0-9,;]", "", row.get("Input Shapes", ""))[:128]
+                shape = "".join(c for c in row.get("Input Shapes", "") if c in "0123456789,;")[:128]
                 pipes = tuple(number(row.get(k + "_time(us)")) for k in PIPES)
                 tasks.append(Task(a, d, safe(op), core, shape, number(row.get("Block Num")), pipes))
     seen = Counter((x.start, x.length) for x in tasks if x.core == "COMMUNICATION")
@@ -103,10 +106,11 @@ def trace_events(file):
         buf = stream.read(1 << 20).lstrip()
         if buf.startswith("{"):
             # Chrome object wrapper. Exporters normally write a bare array.
-            match = re.search(r'"traceEvents"\s*:\s*\[', buf)
-            if not match:
+            _, _, rest = buf.partition('"traceEvents"')
+            separator, _, array = rest.partition(":")
+            buf = array.lstrip()
+            if separator.strip() or not buf.startswith("["):
                 raise ValueError("Missing traceEvents array")
-            buf = buf[match.end() - 1 :]
         if not buf.startswith("["):
             raise ValueError("Unsupported trace_view.json")
         i = 1
@@ -148,7 +152,43 @@ def read_clock(path):
     return sorted(set(t for k in front for t in back[k])), sorted(apis)
 
 
-def align(parts, device):
+MAX_ERROR_NS = 2000
+MEDIAN_ERROR_NS = 500
+
+
+def ordered_edges(pred, device):
+    """Choose strictly ordered real markers with minimum total absolute error.
+
+    Keep only reachable endpoints within tolerance. Each endpoint stores the
+    cheapest predecessor, so two nearby edges cannot reuse the same marker.
+    """
+    paths = [(pred[0], 0, None)]
+    for t in pred[1:]:
+        lo = bisect_left(device, t - MAX_ERROR_NS)
+        hi = bisect_right(device, t + MAX_ERROR_NS)
+        paths_next = []
+        pos = 0
+        best = None
+        for marker in device[lo:hi]:
+            while pos < len(paths) and paths[pos][0] < marker:
+                if best is None or paths[pos][1] < best[1]:
+                    best = paths[pos]
+                pos += 1
+            if best is not None:
+                paths_next.append((marker, best[1] + abs(t - marker), best))
+        if not paths_next:
+            return None
+        paths = paths_next
+    node = min(paths, key=lambda path: path[1])
+    matched = []
+    while node:
+        matched.append(node[0])
+        node = node[2]
+    matched.reverse()
+    return matched
+
+
+def align(parts, device, *, ordered=False):
     """Fit the event clock independently of kernel names and collectives."""
     if not device:
         raise ValueError("No correlated aclrtRecordEvent / EVENT RECORD pairs")
@@ -160,9 +200,32 @@ def align(parts, device):
     expected = sorted(t for p in parts for t in bounds(p))
     if not expected or expected[0] != 0:
         raise ValueError("Missing event zero")
+    if ordered and len(set(expected)) != len(expected):
+        raise ValueError("Indistinguishable required event boundaries")
     # Sample the calibration search for long waves, then verify every edge.
     sample = expected[:: max(1, len(expected) // 96)]
     choices = []
+    if ordered:
+        # Run the full assignment only after the sampled nearest-marker check
+        # shows a candidate can meet the error bound.
+        best = None
+        for origin in device[:10]:
+            for ppm in range(-40, 41):
+                scale = 1 + ppm * 1e-6
+                if any(abs(nearest(t) - t) > MAX_ERROR_NS for t in (origin + round(x * scale) for x in sample)):
+                    continue
+                pred = [origin + round(t * scale) for t in expected]
+                found = ordered_edges(pred, device)
+                if found is None:
+                    continue
+                errors = [abs(a - b) for a, b in zip(pred, found)]
+                if median(errors) <= MEDIAN_ERROR_NS:
+                    candidate = (max(errors), sum(errors), found)
+                    if best is None or candidate < best:
+                        best = candidate
+        if best is None:
+            raise ValueError("No ordered assignment within clock tolerances")
+        return dict(zip(expected, best[2])), best[0] / 1000
     for origin in device[:10]:
         for ppm in range(-40, 41):
             scale = 1 + ppm * 1e-6
@@ -178,7 +241,11 @@ def align(parts, device):
     pred = [origin + round(t * scale) for t in expected]
     matched = [nearest(t) for t in pred]
     errors = [abs(a - b) for a, b in zip(pred, matched)]
-    if any(a >= b for a, b in zip(matched, matched[1:])) or max(errors) > 2000 or median(errors) > 500:
+    if (
+        any(a >= b for a, b in zip(matched, matched[1:]))
+        or max(errors) > MAX_ERROR_NS
+        or median(errors) > MEDIAN_ERROR_NS
+    ):
         raise ValueError(f"Unreliable NPU clock alignment, worst error {max(errors)} ns")
     return dict(zip(expected, matched)), max(errors) / 1000
 
@@ -257,18 +324,47 @@ def links(items):
         yield row
 
 
-def intervals(parts, device):
-    clock, error = align(parts, device)
+def intervals(parts, device, *, steps=None, audit=None):
+    """Calibrate on all marks, retaining execute-only marks for the clock origin.
+
+    Very close nested markers can alias at Event precision. Retry with only
+    the edges used to partition the device timeline, never impute an edge.
+    """
+    stages = [
+        p for p in parts if p["part"] in ("execute", "sample_tokens", "mtp") and (steps is None or p["step"] in steps)
+    ]
+    if not stages:
+        raise ValueError("No usable stage boundaries")
+    try:
+        clock, error = align(parts, device)
+        mode = "all"
+    except ValueError as exc:
+        if audit is not None:
+            audit["all_edges_error"] = str(exc)
+        # If the first execute was empty, retain its time-zero anchor.
+        anchors = list(stages)
+        if not any(bounds(p)[0] == 0 for p in anchors):
+            origin = next((p for p in parts if p["part"] == "execute" and bounds(p)[0] == 0), None)
+            if origin is None:
+                raise
+            anchors.append(origin)
+        clock, error = align(anchors, device, ordered=True)
+        mode = "stage"
+    if audit is not None:
+        audit.update(alignment=mode, matched_edges=len(clock))
     by_step = defaultdict(dict)
-    for p in parts:
-        if p["part"] in ("execute", "sample_tokens", "mtp"):
-            by_step[p["step"]][p["part"]] = tuple(clock[t] for t in bounds(p))
+    for p in stages:
+        if p["part"] in by_step[p["step"]]:
+            raise ValueError("Duplicate stage")
+        by_step[p["step"]][p["part"]] = tuple(clock[t] for t in bounds(p))
     windows = []
     for step, s in sorted(by_step.items()):
         a, m = s["execute"]
         u, b = s["sample_tokens"]
         if not a < m <= u < b or (windows and a < windows[-1][3]):
             raise ValueError("Overlapping or invalid execution windows")
+        if windows and windows[-1][0] + 1 == step and windows[-1][3] < a:
+            windows.append((step - 1, "to_next_step", windows[-1][3], a))
         windows.append((step, "target", a, m))
         if "mtp" in s:
             x, y = s["mtp"]

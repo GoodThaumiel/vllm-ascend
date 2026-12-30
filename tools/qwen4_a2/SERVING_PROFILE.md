@@ -63,11 +63,17 @@ out=/data/q4prof/tp4-v3-01
 python3 tools/qwen4_a2/serve_report.py "$out" --export
 ```
 
+旧版采集也可以执行上面的命令。无需重启服务或重新编译。每个 rank 独立检查，已有唯一且配套的 `kernel_details.csv` 与 `trace_view.json` 时直接复用，缺失时尝试离线导出。某个 rank 导出或对时失败后仍会处理余下的 rank。
+
 如果只采了 events，或已导出 CANN 文本，省略 `--export` 即可在只有 Python 标准库的机器上重新分析。已生成的报告文件会刷新。原始数据和输出必须来自可信的本次测试目录。
 
 | 位置 | 内容 |
 | --- | --- |
 | `report/report.html` | 离线打开，按 E2E、分阶段、各 rank 通信、算子和 Host API 阅读 |
+| `report/check.json` | 各波次有效步、被排除的调用、图命中率、各 rank 对齐状态与最长未覆盖间隔 |
+| `report/gaps.json` | events 和 trace 分开的步间 Event 与 Host 时长，包含各 rank 的样例 |
+| `report/graph_hits.csv`、`step_gaps.csv` | 整波图命中率和分阶段转换的步间统计 |
+| `report/partial_*.csv` | 未通过整组校验时保留的已对齐 rank 明细，只用于诊断 |
 | `report/key.json` | 汇总版，含输入文件哈希、版本、TP、分阶段指标、各 rank 主干通信、前八热点、命中计数与告警 |
 | `plan.json` | 三轮各自的 HTTP 汇总、采集范围和完成标志，便于量化观测开销 |
 | `report/clean.csv`、`phases.csv`、`steps.csv` | 无插桩请求汇总、整波分阶段统计、每 rank 每步的几何信息与 Host/Event 时间 |
@@ -79,11 +85,27 @@ python3 tools/qwen4_a2/serve_report.py "$out" --export
 
 没有相应采样时不会生成对应 CSV。只方便回传少量数据时，优先每个 TP 一份 `report/key.json`，注明启动档位。若文件仍大，可从中摘取 `clean`、`phases`、`target_ranks`、`warnings`。需要定位特定通信等待时再补相应并发和 rank 的 `segments.csv`、`communication.csv` 中的相关行。脚本不写原始请求、生成正文或逐请求摘要到报告。原始 trace 可能含内部路径、设备与进程信息，保留在内网，分享前检查版本和哈希等元数据。
 
+主报告会同时写出 `report/check.json` 和 `report/gaps.json`。也可以只读采集目录，用以下命令单独输出。脚本和同目录依赖一起使用，支持在仓库根目录运行。
+
+```bash
+python3 tools/qwen4_a2/b4_profile_check.py "$out" --trace > check.json
+python3 tools/qwen4_a2/b4_step_gaps.py "$out" > gaps.json
+```
+
+只看路由和记录完整性时省略 `--trace`。两个独立脚本均不触发 CANN 导出。只回传两份小文件时，选 `report/check.json` 和 `report/gaps.json`。
+
 ## 4. 如何判断瓶颈
 
 1. 同一 TP 先比较 clean 的 E2E、Queue、生成长度、PC、MTP 和有效自停。Queue 等来自 Prometheus 计数增量，单位换算为每请求毫秒。TTFT 使用流式客户端首个非空内容。TPOT 沿用原回放定义，按首末非空内容间隔除以输出 token 数减一。MTP 一次可输出多个 token，单个流式块时 TPOT 留空。TPS 为生成 token 总数除以整波时间。
 2. 以每步实际 `is_prefilling_np` 区分全 Prefill、Mix、纯 Decode。并发 C、活跃请求 n、实际行 actual、补齐后 padded 和草稿数 draft 分开看。按 `route` 区分 full、piecewise 和 eager。一个 HTTP 请求可以跨多个步骤，服务端请求级 Prefill/Decode 与批次级步骤不能直接相加。
 3. `execute_ms` 包含输入准备、注意力元数据和目标 forward。`sample_tokens_ms` 包含采样、状态更新和 MTP。`worker_ms` 是这两段首尾之间的当前流 Event 时间。子阶段有嵌套，Host 与 NPU 可重叠。API 按开始时间归入最内层已记录的 Host 区间，时间会包含下发和阻塞。不能将 API 累计时长直接解释为 CPU 瓶颈。
 4. 设备 trace 以 Event 关联校时，按 target、sample、mtp、after_mtp 切段，sample 包括 execute 结束到 MTP 开始之间的间隔。算子与通信按中点归属，覆盖时间按窗口裁剪并求区间并集。计算独占、通信独占、重叠、未覆盖四项之和为窗口时长。未覆盖可能来自未统计的 AI CPU、拷贝、等待或下发空洞，不能直接判作硬件空闲。AIC 和 AIV 流水比按各自采到的核时间加权，可能相互重叠。
-5. 先核对 HCCL 匹配数。重复或缺失标识对应的细项留空，已匹配项按实测汇总。主干每步前两次 AllReduce 单列，仅两次字段均齐全时计算。比较各 rank 同一步的等待与传输，再看对应 Host API 和算子。AIV 同时长同时间戳的重复行只计一次。无法对齐事件或缺 rank 时，该档 trace 不汇总，其他独立波次保留。报告头部和终端会显示告警。
+5. 先核对 HCCL 匹配数。重复或缺失标识对应的细项留空，已匹配项按实测汇总。主干每步前两次 AllReduce 单列，仅两次字段均齐全时计算。比较各 rank 同一步的等待与传输，再看对应 Host API 和算子。AIV 同时长同时间戳的重复行只计一次。无法对齐时，该档不进入完整 TP 汇总，已对齐的设备明细单列在 `partial_*.csv`。缺 rank 的批次元数据时不做跨 rank 配对。报告头部和终端会显示告警。
 6. 若客户端异常退出且 `*_pending.json` 仍在，请保留目录和日志。先确认没有未完成的请求。若 worker 仍为 busy，退出自己这次的隔离测试服务再重启，不要叠加 profiler。若仅导出失败，在同一容器复查 msprof、可用空间、权限和配套 torch_npu，保留原始目录后重试分析。
+
+## 5. 旧版采集的核对方法
+
+- `complete` 只反映采集计划结束。以每波的 `paired`、`captured` 和 `rank_audit` 核实配对。所有 rank 在同一步的形状、阶段和主模型路由必须一致。只有 execute 的调用单独计数，不计入图命中率。未解释的缺步会告警。命中率按有效步的 FULL 加 PIECEWISE 计算，不代表 MTP 图命中率或图内设备耗时比例。
+- `alignment=all` 表示全部标记通过校验。内层标记冲突时，`stage` 只校验切段所需的 execute、sample_tokens、mtp 起止和必要的零点参考，保留首次失败原因。两条路径都要求时间严格递增，最大误差不超过 2 μs，中位误差不超过 0.5 μs。阶段边界无法匹配时不插值。
+- `gaps.json` 仅在连续有效步间计算 sample_tokens 结束到下一次 execute 开始的间隔。先在单个 rank 内计算，再逐步取各 rank 中位数，最后按转换类型汇总 P50、P95 和最大值。F、P、E 分别表示 FULL、PIECEWISE 和 Eager。保留负数并计数以便诊断时钟异常。两个时钟的差值不可相加。
+- `segments.csv` 的 `to_next_step` 表示前一步结束后的设备窗口。用同一步 `runtime.csv` 的 `to_next_step` 检查此间启动的 Host API。两者可能异步重叠。详细 trace 窗口和整波 events 独立采集，不能逐步强配。

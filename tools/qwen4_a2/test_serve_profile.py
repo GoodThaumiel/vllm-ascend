@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
+import b4_profile_check as check
+import b4_step_gaps as gaps
 import launch
 import serve_profile as client
 import serve_report as report
@@ -261,3 +263,125 @@ class ServiceTest(unittest.TestCase):
             self.assertNotIn(tmp, json.dumps(key))
         with self.assertRaises(ValueError):
             trace.intervals(record(0)["parts"], [1, 3, 4])
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        fixture(self.root, 4)
+        self.out = self.root / "report"
+
+    def test_empty_worker_steps_and_nested_marker_collision(self):
+        for path in self.root.rglob("boundaries.json"):
+            rec = report.read(path)
+            # A gap in worker IDs and a final no-forward execute.
+            rec["parts"].append(dict(rec["parts"][0], step=2, offset_ms=0.3))
+            if path.parent.parent.name == "events":
+                rec["batches"].append(dict(rec["batches"][0], step=3))
+                rec["parts"].extend(dict(p, step=3, offset_ms=p["offset_ms"] + 1) for p in rec["parts"][:3])
+                rec["parts"].append(dict(rec["parts"][0], step=4, offset_ms=2))
+            else:
+                rec["parts"].append(dict(rec["parts"][0], part="full", offset_ms=0.0001, event_ms=0.0998))
+            client.write(path, rec)
+        plan = report.read(self.root / "plan.json")
+        plan["runs"][0]["events"]["captured"] = 2
+        plan["runs"][0]["trace"]["requested"] = 2
+        client.write(self.root / "plan.json", plan)
+        key = report.report(self.root)
+        self.assertEqual(key["graph_hits"][0]["steps"], 2)
+        self.assertEqual(key["step_gaps"], [])
+        self.assertTrue(key["segments"])
+        self.assertEqual({x["alignment"] for x in key["audit"]}, {"stage"})
+        self.assertEqual(report.read(self.out / "check.json"), check.inspect(self.root, True))
+        self.assertEqual(report.read(self.out / "gaps.json"), gaps.run(self.root))
+        self.assertEqual(gaps.run(self.root)["c5_events"]["skipped_nonadjacent"], 1)
+
+    def test_partial_rank_and_retry(self):
+        path = next((self.root / "c5/trace/rank0").rglob("trace_view.json"))
+        original = path.read_bytes()
+        client.write(path, [])
+        key = report.report(self.root, True)
+        self.assertFalse(key["segments"])
+        self.assertTrue(key["graph_hits"])
+        self.assertEqual([row["rank"] for row in key["audit"] if row["status"] == "aligned"], [1, 2, 3])
+        self.assertTrue((self.out / "partial_segments.csv").exists())
+        self.assertFalse((self.out / "segments.csv").exists())
+        path.write_bytes(original)
+        self.assertTrue(report.report(self.root)["segments"])
+        self.assertFalse((self.out / "partial_segments.csv").exists())
+
+    def test_export_remaining_ranks(self):
+        # Failed first export must not prevent ranks 1–3 from exporting.
+        raw = {}
+        for path in self.root.rglob("kernel_details.csv"):
+            raw[path.parents[2]] = (path, path.read_bytes())
+            path.unlink()
+
+        def export(path, **opts):
+            if Path(path).name == "rank0":
+                raise RuntimeError("failed export")
+            file, data = raw[Path(path)]
+            file.write_bytes(data)
+
+        module = NS(analyse=MagicMock(side_effect=export))
+        with patch.dict("sys.modules", {"torch_npu.profiler.profiler": module}):
+            key = report.report(self.root, True)
+        self.assertEqual(module.analyse.call_count, 4)
+        self.assertEqual([r["status"] for r in key["audit"]], ["RuntimeError"] + ["aligned"] * 3)
+
+    def test_gap_and_cross_rank_mismatch(self):
+        plan = report.read(self.root / "plan.json")
+        plan["runs"][0]["events"]["captured"] = 2
+        client.write(self.root / "plan.json", plan)
+        for path in (self.root / "c5/events").rglob("boundaries.json"):
+            rec = report.read(path)
+            rec["batches"].append(dict(rec["batches"][0], step=2))
+            rec["parts"].extend(
+                dict(
+                    p,
+                    step=2,
+                    start_ns=p["start_ns"] + 3000000,
+                    end_ns=p["end_ns"] + 3000000,
+                    offset_ms=p["offset_ms"] + 6,
+                )
+                for p in rec["parts"][:]
+            )
+            client.write(path, rec)
+        key = report.report(self.root)
+        self.assertEqual(key["step_gaps"][0]["event_p50_ms"], 5.8)
+        self.assertEqual(key["step_gaps"][0]["host_p50_ms"], 2.8)
+        self.assertEqual(key["step_gaps"][0]["event_ge_5ms"], 1)
+        rec["parts"].append(dict(rec["parts"][0], part="full", step=2))
+        client.write(path, rec)
+        self.assertEqual(gaps.run(self.root)["c5_events"]["batches"], 1)
+        self.assertEqual(check.inspect(self.root)["waves"]["c5_events"]["unpaired_ids"], [2])
+
+    def test_required_marker_missing(self):
+        parts = record(0)["parts"]
+        parts.append(dict(parts[0], part="inputs"))
+        with self.assertRaises(ValueError):
+            trace.intervals(parts, [1000, 101000, 111000, 151000, 201000])
+
+    def test_next_step_interval(self):
+        parts = record(0)["parts"]
+        parts += [dict(p, step=2, offset_ms=p["offset_ms"] + 6) for p in parts]
+        markers = sorted(t + 1000000 for p in parts for t in trace.bounds(p))
+        windows, _ = trace.intervals(parts, markers)
+        self.assertIn((1, "to_next_step", 1200000, 7000000), windows)
+
+    def test_close_events_get_distinct_real_markers(self):
+        # At 100 and 100.2 us nearest lookup reuses the first event. Both
+        # real markers are available within tolerance in chronological order.
+        rec = record(0)
+        rec["parts"][1].update(offset_ms=0.1002, event_ms=0.0998)
+        markers = [1000000, 1100000, 1100700, 1150000, 1190000, 1200000]
+        audit = {}
+        windows, err = trace.intervals(rec["parts"], markers, audit=audit)
+        self.assertEqual(audit["alignment"], "stage")
+        self.assertEqual(audit["matched_edges"], 6)
+        self.assertEqual(windows[0], (1, "target", 1000000, 1100000))
+        self.assertLessEqual(err, 0.5)
+        with self.assertRaises(ValueError):
+            trace.intervals(rec["parts"], markers[:2] + markers[3:])
