@@ -9,6 +9,7 @@ from pathlib import Path
 from statistics import median
 
 import b4_profile_check as check
+import b4_step_gaps as gaps
 
 STAGES = ("schedule", "execute", "grammar", "sample", "wait", "update", "enqueue", "post", "inputs")
 LONG_MS = 5
@@ -22,8 +23,15 @@ def stats(values):
 
 
 def read_calls(raw, pending):
-    if raw["schema"] != "q4_engine_1" or raw["pending"] != pending or raw["dropped"] or raw["initial_queue"]:
-        raise ValueError("Unexpected, truncated or non-idle EngineCore recording")
+    if raw["schema"] != "q4_engine_1":
+        raise ValueError("Unsupported EngineCore schema")
+    if raw["pending"] != pending or pending not in (1, 2):
+        raise ValueError("Recorded pending differs from plan")
+    if raw["dropped"]:
+        raise ValueError("Dropped EngineCore spans")
+    for k in ("initial_queue", "final_queue"):
+        if type(raw[k]) is not int or not 0 <= raw[k] < pending:
+            raise ValueError(f"Invalid {k} for pending={pending}")
     calls = defaultdict(list)
     for values in raw["spans"]:
         if len(values) != len(raw["columns"]):
@@ -33,6 +41,49 @@ def read_calls(raw, pending):
             raise ValueError("Host clock moved backwards")
         calls[x["name"]].append(x)
     return calls
+
+
+def validate_queue(raw, calls, ids):
+    """An already queued future has no observer ID. Require both FIFO observations.
+
+    The pinned EngineCore pops before calling _wait_for_output. No model
+    work is submitted between that wait and update_from_output in QR.
+    """
+    initial, final = raw["initial_queue"], raw["final_queue"]
+    expected = [-1] * initial + ids
+    received = expected[: len(expected) - final]
+    for name in ("wait", "update"):
+        if [x["step"] for x in calls[name]] != received:
+            raise ValueError(f"Output order or future identity mismatch in {name}")
+    # Validate depth against observed submissions, even if the previous
+    # wave drains before the first new schedule. Never shift worker IDs.
+    depth = initial
+    draining = False
+    name_col = raw["columns"].index("name")
+    depth_col = raw["columns"].index("queued")
+    for span in raw["spans"]:
+        name, queued = span[name_col], span[depth_col]
+        if name not in ("execute", "wait", "update"):
+            continue
+        if name == "execute":
+            if draining or queued != depth or depth >= raw["pending"]:
+                raise ValueError("Inconsistent queue at submission")
+            depth += 1
+        elif name == "wait":
+            if draining or depth < 1 or queued != depth - 1:
+                raise ValueError("Inconsistent queue at wait")
+            depth -= 1
+            draining = True
+        else:
+            if not draining or queued != depth:
+                raise ValueError("Inconsistent queue at update")
+            draining = False
+    if draining or depth != final:
+        raise ValueError("Incomplete queue accounting")
+    if initial:
+        for name in ("wait", "update"):
+            calls[name] = calls[name][initial:]
+        calls["enqueue"] = [x for x in calls["enqueue"] if x["step"] >= 0]
 
 
 def join(c, raw, records, pending):
@@ -50,14 +101,11 @@ def join(c, raw, records, pending):
         raise ValueError("Engine and worker batch sizes differ")
     if [x["step"] for x in calls["sample"]] != list(batches):
         raise ValueError("Unexpected sample order or missing target")
-    for name in ("wait", "update"):
-        if [x["step"] for x in calls[name]] != ids[: len(calls[name])]:
-            raise ValueError("Output order or future identity mismatch")
-    if len(calls["wait"]) != len(ids) - raw["final_queue"] or len(calls["wait"]) != len(calls["update"]):
-        raise ValueError("Incomplete queue accounting")
+    validate_queue(raw, calls, ids)
     summary = dict(
         dispatches=len(ids),
         empty=len(ids) - len(batches),
+        initial_queue=raw["initial_queue"],
         final_queue=raw["final_queue"],
         queued_submissions=sum(x["queued"] > 0 for x in submissions),
         queued_targets=sum(submissions[i]["queued"] == 1 and i - 1 in batches for i in batches),
@@ -148,6 +196,44 @@ def transitions(rows):
     return result
 
 
+def arm(root, plan, run):
+    """Clean, worker and engine observations have independent validity."""
+    folder = root / f"c{run['c']}/events"
+    out = dict(clean=run["clean"], event_e2e_ms=run["events"]["metrics"]["e2e_ms"])
+    item, records = check.load_wave(folder, plan["tp"], run["events"]["captured"])
+    out["worker_paired"] = item["paired"]
+    out["worker_captured"] = item["captured"]
+    workers_ok = item["all_recorded_batches_paired"] and not item.get("unexplained_steps")
+    if workers_ok:
+        # This metric uses only the recorded worker clocks. Keep its scope
+        # explicit, even when a separate host join cannot be validated.
+        out["worker_decode_full"] = gaps.analyse(records, False).get("decode.F>decode.F")
+    try:
+        raw = check.read(folder / "engine.json")
+        out["recording"] = {k: raw.get(k) for k in ("schema", "pending", "initial_queue", "final_queue", "dropped")}
+        if not workers_ok:
+            raise ValueError("Unpaired worker records")
+        summary, _ = join(run["c"], raw, records, plan["pending"])
+    except (OSError, KeyError, ValueError, TypeError, IndexError, ArithmeticError) as exc:
+        out["engine_status"] = "unpaired"
+        out["engine_error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
+        return out
+    out.update(
+        engine_status="boundary_recovered" if summary["initial_queue"] else "paired",
+        dispatches=summary["dispatches"],
+        queued=summary["queued_submissions"],
+        queued_targets=summary["queued_targets"],
+        empty=summary["empty"],
+        gc_count=summary["gc_count"],
+        peak=summary["max_outstanding"],
+        final_queue=summary["final_queue"],
+        decode=summary["transitions"].get("decode>decode"),
+        thread_cpu_p95_ms={k: v["cpu_ms"][1] for k, v in summary["stages"].items() if v["cpu_ms"]},
+        stages_p95_ms={k: v["wall_ms"][1] for k, v in summary["stages"].items() if v["count"]},
+    )
+    return out
+
+
 def compare(before, after):
     plans = [check.read(root / "plan.json") for root in (before, after)]
     a, b = plans
@@ -181,25 +267,7 @@ def compare(before, after):
         )
         row["clean_change_pct"] = round(100 * (right["clean"]["e2e_ms"] / left["clean"]["e2e_ms"] - 1), 2)
         for root, plan, run in zip((before, after), plans, (left, right)):
-            folder = root / f"c{c}/events"
-            item, records = check.load_wave(folder, plan["tp"], run["events"]["captured"])
-            if not item["all_recorded_batches_paired"] or item["unexplained_steps"]:
-                raise ValueError("Unpaired worker records")
-            summary, _ = join(c, check.read(folder / "engine.json"), records, plan["pending"])
-            row["p" + str(plan["pending"])] = dict(
-                clean=run["clean"],
-                event_e2e_ms=run["events"]["metrics"]["e2e_ms"],
-                dispatches=summary["dispatches"],
-                queued=summary["queued_submissions"],
-                queued_targets=summary["queued_targets"],
-                empty=summary["empty"],
-                gc_count=summary["gc_count"],
-                peak=summary["max_outstanding"],
-                final_queue=summary["final_queue"],
-                decode=summary["transitions"].get("decode>decode"),
-                thread_cpu_p95_ms={k: v["cpu_ms"][1] for k, v in summary["stages"].items() if v["cpu_ms"]},
-                stages_p95_ms={k: v["wall_ms"][1] for k, v in summary["stages"].items() if v["count"]},
-            )
+            row["p" + str(plan["pending"])] = arm(root, plan, run)
         result["runs"].append(row)
     return result
 

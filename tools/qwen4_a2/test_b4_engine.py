@@ -92,7 +92,7 @@ def exercise(core, pending):
         core.post_step(True)
 
 
-def run_probe(folder, pending, steps=exercise):
+def run_probe(folder, pending, steps=exercise, carry=False):
     class Child(Core):
         pass
 
@@ -105,6 +105,8 @@ def run_probe(folder, pending, steps=exercise):
     engine.collective_rpc("q4_profile_begin", args=(key, "trace", "0", "8"))
     assert engine.scheduler.schedule == before
     engine.collective_rpc("q4_profile_finish", args=(key,))
+    if carry:
+        engine.batch_queue.append((object(), object()))
     engine.collective_rpc("q4_profile_begin", args=(key, "events", "0", "0"))
     assert engine.scheduler.schedule != before
     steps(engine, pending)
@@ -113,9 +115,9 @@ def run_probe(folder, pending, steps=exercise):
     return report.read(folder / key / "engine.json")
 
 
-def fixture(root, pending):
+def fixture(root, pending, carry=False):
     root.mkdir(mode=0o700)
-    raw = run_probe(root, pending)
+    raw = run_probe(root, pending, carry=carry)
     submit = [x for x in raw["spans"] if x[0] == "execute"]
     path = root / "c1/events"
     path.mkdir(parents=True)
@@ -225,8 +227,61 @@ class EngineTests(unittest.TestCase):
             raw = report.read(path)
             next(x for x in raw["spans"] if x[0] == "wait")[1] = 42
             client.write(path, raw)
-            with self.assertRaisesRegex(ValueError, "future identity"):
-                analysis.compare(a, b)
+            partial = analysis.compare(a, b)["runs"][0]
+            self.assertEqual(partial["p1"]["engine_status"], "paired")
+            self.assertEqual(partial["p2"]["engine_status"], "unpaired")
+            self.assertIn("future identity", partial["p2"]["engine_error"])
+            self.assertNotIn("decode", partial["p2"])
+            self.assertEqual(partial["p2"]["worker_decode_full"]["count"], 1)
+            self.assertEqual(partial["p2"]["clean"]["e2e_ms"], 12)
             report.report(b)
             self.assertFalse((b / "report/engine_gaps.csv").exists())
         self.assertEqual(gc.callbacks, callbacks)
+
+    def test_carry_in_and_out(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = Path(temp) / "one", Path(temp) / "two"
+            fixture(a, 1)
+            fixture(b, 2, carry=True)
+            path = b / "c1/events/engine.json"
+            raw = report.read(path)
+            self.assertEqual(raw["initial_queue"], 1)
+            self.assertEqual([x[1] for x in raw["spans"] if x[0] == "wait"], [-1, 0, 1, 2])
+            for tail in (0, 1):
+                with self.subTest(tail=tail):
+                    raw["final_queue"] = tail
+                    if tail:
+                        raw["spans"] = [
+                            x for x in raw["spans"] if not (x[0] in ("wait", "update", "enqueue") and x[1] == 2)
+                        ]
+                    client.write(path, raw)
+                    arm = analysis.compare(a, b)["runs"][0]["p2"]
+                    self.assertEqual(arm["engine_status"], "boundary_recovered")
+                    self.assertEqual(arm["queued_targets"], 1)
+                    self.assertEqual(arm["decode"]["count"], 1)
+                    report.report(b)
+                    stages = report.read(b / "report/engine.json")["runs"]["1"]["stages"]
+                    self.assertEqual(stages["wait"]["count"], 3 - tail)
+                    self.assertEqual(stages["update"]["count"], 3 - tail)
+
+    def test_reject_unproven_boundary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = Path(temp) / "one", Path(temp) / "two"
+            fixture(a, 1)
+            fixture(b, 2, carry=True)
+            path = b / "c1/events/engine.json"
+            raw = report.read(path)
+            for change, msg in (
+                (dict(dropped=1), "Dropped"),
+                (dict(initial_queue=0), "identity"),
+                (dict(schema="bad"), "schema"),
+                (dict(pending=1), "pending"),
+                (dict(final_queue=2), "final_queue"),
+            ):
+                client.write(path, dict(raw, **change))
+                arm = analysis.compare(a, b)["runs"][0]["p2"]
+                self.assertIn(msg, arm["engine_error"])
+                self.assertNotIn("stages_p95_ms", arm)
+            next(x for x in raw["spans"] if x[0] == "wait")[5] = 0
+            client.write(path, raw)
+            self.assertIn("queue at wait", analysis.compare(a, b)["runs"][0]["p2"]["engine_error"])

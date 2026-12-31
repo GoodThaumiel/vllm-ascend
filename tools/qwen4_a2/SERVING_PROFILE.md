@@ -146,3 +146,11 @@ python3 tools/qwen4_a2/b4_engine_report.py \
 - `report/engine.json` 含每个阶段的调用次数、墙钟及执行线程 CPU 时长，数组按 P50、P95、最大值排列，单位 ms。schedule、execute、sample、wait、update、enqueue、post、inputs 分别记录调度、两次异步提交、结果等待、状态更新、输出入队、步后处理和输入队列处理。wait 可能包含运行中的设备工作和新请求处理，enqueue 只覆盖本进程入队。GC 计时可与其他阶段重叠。
 - `report/engine_gaps.csv` 将同机 EngineCore 调用裁剪到各 rank 的 Host 步间窗口。仅连接相邻有效步。按调度对象和 Future 关联回收步，另核对 worker 步号、请求数和实际行数。每个转换先按 rank 取中位数。`ge5` 指设备 Event 间隔至少 5 ms 的次数。`next_submit_ms` 是前一步 worker 采样返回至下次提交开始的有符号间隔，负值表示提前提交。`submit_to_worker_ms` 含排队、传递和 worker 等待，不能当作纯 IPC。`wait_ms` 等为与该 Host 窗口的交集，各阶段不能直接换算成可节省的设备时间。
 - 若配对失败，保留 `plan.json` 和 `report/engine.json` 的错误信息。此前没有开启 EngineCore 插桩的采集无法补算这些阶段。新实验不需要 CANN 导出。
+
+### 采集起点已有在途结果时重新解析
+
+旧版报 `Unexpected, truncated or non-idle EngineCore recording` 时，直接用更新后的 `b4_engine_report.py` 读取原始两组目录。无需重新采集。每个并发和档位独立报告 `engine_status`。
+
+- `paired` 表示本波从空队列开始并通过校验。
+- `boundary_recovered` 表示已核实采集开始前的在途批次。按提交顺序、等待和更新双方的批次编号以及逐步队列深度检查，排除跨波回收的等待和更新。保留本波 Worker 原步号，尾部未回收数见 `final_queue`。
+- `unpaired` 表示无法可靠归因。查看 `engine_error` 和 `recording` 中的起止队列深度、截断计数和版本。仍保留通过独立校验的 clean 对照与 `worker_decode_full`，后者仅含相邻两步均为 FULL Decode 的 Worker 间隔，不含 EngineCore 归因。输入、档位或请求不匹配时仍拒绝整组比较。
