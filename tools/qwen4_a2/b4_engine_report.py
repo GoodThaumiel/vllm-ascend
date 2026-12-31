@@ -102,7 +102,11 @@ def join(c, raw, records, pending):
     if [x["step"] for x in calls["sample"]] != list(batches):
         raise ValueError("Unexpected sample order or missing target")
     validate_queue(raw, calls, ids)
+    wait_ns = sum(x["end_ns"] - x["start_ns"] for x in calls["wait"])
+    wait_cpu_ns = sum(x["cpu_ns"] for x in calls["wait"])
     summary = dict(
+        wait_cpu_ms=round(wait_cpu_ns / 1e6, 3),
+        wait_wall_ms=round(wait_ns / 1e6, 3),
         dispatches=len(ids),
         empty=len(ids) - len(batches),
         initial_queue=raw["initial_queue"],
@@ -196,9 +200,10 @@ def transitions(rows):
     return result
 
 
-def arm(root, plan, run):
+def arm(root, plan, run, *, folder=None):
     """Clean, worker and engine observations have independent validity."""
-    folder = root / f"c{run['c']}/events"
+    if folder is None:
+        folder = root / f"c{run['c']}/events"
     out = dict(clean=run["clean"], event_e2e_ms=run["events"]["metrics"]["e2e_ms"])
     item, records = check.load_wave(folder, plan["tp"], run["events"]["captured"])
     out["worker_paired"] = item["paired"]
@@ -221,6 +226,8 @@ def arm(root, plan, run):
     out.update(
         engine_status="boundary_recovered" if summary["initial_queue"] else "paired",
         dispatches=summary["dispatches"],
+        wait_cpu_ms=summary["wait_cpu_ms"],
+        wait_wall_ms=summary["wait_wall_ms"],
         queued=summary["queued_submissions"],
         queued_targets=summary["queued_targets"],
         empty=summary["empty"],

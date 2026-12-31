@@ -66,7 +66,7 @@ def run_capture(port, folder, tp, mode, start, size, send):
     return result, finished[0]["captured"]
 
 
-def capture(opts):
+def prepare(opts):
     os.umask(0o077)
     source = opts.data.read_bytes()
     data = json.loads(source)
@@ -92,6 +92,8 @@ def capture(opts):
         raise RuntimeError("Check server --engine-probe and --pending against --expect-pending")
     if probe:
         print("EngineCore probe enabled for events, pending", pending, flush=True)
+    if any(x.get("wait_arm", "stock") != "stock" for x in info):
+        raise RuntimeError("Non-stock wait policy left active. Restart the dedicated benchmark server")
     opts.out.mkdir(mode=0o700)
     plan = dict(
         schema="q4_serving_1",
@@ -108,6 +110,12 @@ def capture(opts):
         versions={k: info[0][k] for k in ("torch", "torch_npu", "vllm")},
         runs=[],
     )
+    return data, plan, info
+
+
+def capture(opts):
+    data, plan, _ = prepare(opts)
+    probe = plan["engine_probe"]
     write(opts.out / "plan.json", plan)
     # A separate small warmup precedes all clean waves. No worker hooks
     # or profiler sessions are installed until all clean measurements end.

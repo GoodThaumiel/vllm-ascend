@@ -154,3 +154,33 @@ python3 tools/qwen4_a2/b4_engine_report.py \
 - `paired` 表示本波从空队列开始并通过校验。
 - `boundary_recovered` 表示已核实采集开始前的在途批次。按提交顺序、等待和更新双方的批次编号以及逐步队列深度检查，排除跨波回收的等待和更新。保留本波 Worker 原步号，尾部未回收数见 `final_queue`。
 - `unpaired` 表示无法可靠归因。查看 `engine_error` 和 `recording` 中的起止队列深度、截断计数和版本。仍保留通过独立校验的 clean 对照与 `worker_decode_full`，后者仅含相邻两步均为 FULL Decode 的 Worker 间隔，不含 EngineCore 归因。输入、档位或请求不匹配时仍拒绝整组比较。
+
+## 7. 固定 pending=2 的等待策略实验
+
+在已有 B4 V3 编译产物上拉取最新脚本，重启一次自己的专用服务。沿用第 1 节的隔离、可见设备和权限要求。无需重编译或采集 Level1。保持单客户端，不要加 `--verify-step`。本实验不切换物理队列深度。
+
+```bash
+git pull --ff-only origin qwen4-a2-tp4
+bash tools/qwen4_a2/run.sh full --tp 4 --b4-v3 --benchmark \
+  --model /home/Qwen4-35B-A3B --profile-dir /tmp/q4prof \
+  --pending 2 --engine-probe
+```
+
+服务就绪后在同一容器的第二个终端运行一次。输出目录须为新目录。
+
+```bash
+python3 tools/qwen4_a2/b4_arms.py /data/flat.json --tp 4 \
+  --out /tmp/q4prof/arms-01 --concurrency 1 5 8
+```
+
+| 档位 | EngineCore 等待输出时的行为 |
+| --- | --- |
+| stock | 原生轮询，最长 1 秒，结果可用即返回 |
+| 1ms、100us | 将轮询上限分别改为 1 ms、100 µs，超时后走 Future.result() |
+| direct | 仍检查结果和已到达的输入，跳过主动轮询等待，直接走 Future.result() |
+| nap50us | 保留 1 秒上限，轮询间请求休眠 50 µs，醒来再检查结果和输入。实际休眠可能更长 |
+
+- 只在空闲时切换当前 EngineCore 实例。短轮询可能推迟新请求或取消的处理。底层队列仍可能消耗 CPU。对比 events 中的 `wait_cpu_pct`（观察到的等待线程 CPU 总时间除以对应墙钟总时间）、`wait_cpu_p95_ms` 和 `wait_wall_p95_ms`，同时检查 Queue、TTFT 和 Decode。等待时间包含与设备执行重叠的部分。
+- 一次预热后先完成全部 clean，每档 C1/C5/C8 分别 10/50/80 条，共 700 条，轮换执行顺序。每波重置 PC，使用同一组输入、100 到 500 的输出上限、自然停止、关闭思考。随后另跑 700 条轻量 events，关注 `decode.ge5`、`decode.count` 和 `queued_targets`。可加 `--clean-only` 跳过 events。没有额外的 pending=1 或反向复验。
+- 只需回传 `arms.json`。先核对 `complete` 和 `restored`。以 clean 的每档 E2E 及 `pooled` 全请求均值为主，`change_pct` 相对本次 stock，负值表示降低。结合 P95、PC、MTP、输出长度、有效停止和截断判断。逐请求对齐后，`pair.matched` 统计正文、长度、停止原因与缓存量均相同的请求，`matched_change_pct` 仅用于检查输出变化带来的偏差，样本可能有选择偏差。`same_valid_intent` 统计双方有效且意图字符串一致的请求，不能代替人工质量评估。
+- 结果按波写入本地 `plan.json`，完整并发组进入 `arms.json`。无法关联的 events 单独标为 `unpaired`，不影响已保存的 clean。客户端退出时尝试恢复 stock。若客户端被强杀、RPC 失败或恢复未确认，请重启自己的专用测试服务后再用。

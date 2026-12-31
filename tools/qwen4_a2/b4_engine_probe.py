@@ -6,8 +6,45 @@ import json
 import time
 from functools import wraps
 from pathlib import Path
+from types import FunctionType, MethodType, SimpleNamespace
 
 MAX_SPANS = 500_000
+SPIN_S = {"stock": 1.0, "1ms": 0.001, "100us": 0.0001, "direct": 0.0}
+ARMS = (*SPIN_S, "nap50us")
+
+
+def configure_wait(engine, old, arm):
+    """Only for the hash-checked EngineCoreProc. Remove when vLLM exposes a wait policy."""
+    name = "_wait_for_output"
+    fn = getattr(type(engine), name)
+    key = "_INPUT_SPIN_DURATION_S"
+    if key not in fn.__code__.co_names or fn.__globals__.get(key) != SPIN_S["stock"]:
+        raise RuntimeError("Expected the pinned EngineCoreProc wait loop")
+    if old == "stock" and name in vars(engine):
+        raise RuntimeError("Another wait hook is installed")
+    if arm == "stock":
+        if old != "stock":
+            delattr(engine, name)
+        return
+    if arm == "nap50us":
+        # Keep checking arrivals and aborts even on long prefills. The OS can
+        # oversleep. This is a requested sleep interval, not a latency bound.
+        def nap(pending, deadline):
+            if not pending and time.monotonic() < deadline:
+                time.sleep(0.00005)
+
+        def wait(self, future):
+            if getattr(future, "poll", None) is not None and getattr(future, "wait_briefly", None) is not None:
+                future = SimpleNamespace(result=future.result, poll=future.poll, wait_briefly=nap)
+            return fn(self, future)
+
+    else:
+        # Same input handling, deadline and Future semantics. Never mutate
+        # module globals or the executor's shared-memory response queues.
+        wait = FunctionType(
+            fn.__code__, {**fn.__globals__, key: SPIN_S[arm]}, fn.__name__, fn.__defaults__, fn.__closure__
+        )
+    setattr(engine, name, MethodType(wait, engine))
 
 
 class EngineProbe:
@@ -141,10 +178,12 @@ def install(engine_class, scheduler, root, pending):
     ):
         raise RuntimeError("Expected one probe and a private profile directory")
     active = None
+    arm = "stock"
+    trace = None
 
     @wraps(original)
     def rpc(engine, method, timeout=None, args=(), kwargs=None):
-        nonlocal active
+        nonlocal active, arm, trace
 
         def forward():
             return original(engine, method, timeout, args, kwargs)
@@ -153,7 +192,31 @@ def install(engine_class, scheduler, root, pending):
             return forward()
         if method == "q4_profile_info":
             rows = forward()
-            return [dict(row, engine_probe=True, pending=pending) for row in rows]
+            return [dict(row, engine_probe=True, pending=pending, wait_arm=arm) for row in rows]
+        if method == "q4_profile_arm":
+            if pending != 2 or len(args) != 1 or args[0] not in ARMS or kwargs:
+                raise ValueError("Expected a named wait arm and pending=2")
+            busy = (
+                active is not None
+                or trace is not None
+                or engine.has_work()
+                or engine.deferred_step is not None
+                or bool(engine._deferred_inputs)
+                or not engine.input_queue.empty()
+            )
+            if not busy:
+                configure_wait(engine, arm, args[0])
+                arm = args[0]
+            # This RPC has just one participant, EngineCore, never the workers.
+            return [dict(rank=0, busy=busy, wait_arm=arm)]
+        if method == "q4_profile_begin" and len(args) == 4 and args[1] == "trace":
+            rows = forward()
+            trace = args[0]
+            return rows
+        if method == "q4_profile_finish" and trace is not None and args and args[0] == trace:
+            rows = forward()
+            trace = None
+            return rows
         if method == "q4_profile_begin" and len(args) == 4 and args[1] == "events":
             key = args[0]
             if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
